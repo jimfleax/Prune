@@ -1,0 +1,424 @@
+import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import {
+	chmodSync,
+	existsSync,
+	linkSync,
+	lstatSync,
+	mkdirSync,
+	mkdtempSync,
+	realpathSync,
+	rmSync,
+	symlinkSync,
+	writeFileSync,
+} from "node:fs";
+import { join } from "node:path";
+import {
+	EngineEventBus,
+	JobSupervisor,
+	PrivilegeSessionManager,
+	PruneDatabase,
+	TrashService,
+} from "#bun/engine/index.ts";
+import { AppError, toRpcError } from "#shared/errors.ts";
+import type {
+	MountInfoEntry,
+	SystemCapabilities,
+} from "#shared/schemas/system.ts";
+import { runStorageScan } from "./scanner";
+import { StorageService } from "./service";
+
+describe("Storage scanner & TrashService (sandboxed)", () => {
+	let sandboxDir: string;
+	let origXdgDataHome: string | undefined;
+	let db: PruneDatabase;
+	let bus: EngineEventBus;
+	let supervisor: JobSupervisor;
+	let trashService: TrashService;
+
+	beforeEach(() => {
+		sandboxDir = mkdtempSync("/tmp/prune-sandbox-storage-");
+		writeFileSync(
+			join(sandboxDir, ".prune-test-sandbox"),
+			"PRUNE_TEST_SANDBOX_V1\n",
+		);
+		origXdgDataHome = process.env.XDG_DATA_HOME;
+		process.env.XDG_DATA_HOME = join(sandboxDir, "xdg-data");
+
+		db = new PruneDatabase(join(sandboxDir, "prune.db"));
+		bus = new EngineEventBus();
+		supervisor = new JobSupervisor(db, bus);
+		trashService = new TrashService(db, bus);
+	});
+
+	afterEach(() => {
+		if (origXdgDataHome === undefined) {
+			delete process.env.XDG_DATA_HOME;
+		} else {
+			process.env.XDG_DATA_HOME = origXdgDataHome;
+		}
+		db.close();
+		rmSync(sandboxDir, { recursive: true, force: true });
+	});
+
+	test("walks sandbox tree with hardlink dedup, depth/topN collapsing, snapshot skip, large files, and delta events", async () => {
+		const root = join(sandboxDir, "scan-root");
+		mkdirSync(join(root, "alpha", "deep", "l3", "l4", "l5", "l6"), {
+			recursive: true,
+		});
+		mkdirSync(join(root, ".snapshots", "1"), { recursive: true });
+		mkdirSync(join(root, "many"), { recursive: true });
+
+		// 16 KB file + hardlink in sibling folder (should dedup hardlink to 0 extra bytes!)
+		const origFile = join(root, "alpha", "big-payload.bin");
+		writeFileSync(origFile, Buffer.alloc(16 * 1024, 0x41));
+		linkSync(origFile, join(root, "alpha", "hardlink-copy.bin"));
+
+		// Snapshot dir content must be skipped cleanly
+		writeFileSync(
+			join(root, ".snapshots", "1", "snap.bin"),
+			Buffer.alloc(32 * 1024, 0x42),
+		);
+
+		// Symlink must not be dereferenced
+		symlinkSync(origFile, join(root, "alpha", "symlink-to-big.bin"));
+
+		// 45 small files in many/ -> should collapse > 40 into 'Other (N items)'
+		for (let i = 0; i < 45; i++) {
+			writeFileSync(join(root, "many", `f-${i}.txt`), `item-${i}`);
+		}
+
+		// Restricted directory -> EACCES summary count
+		const lockedDir = join(root, "locked");
+		mkdirSync(lockedDir);
+		writeFileSync(join(lockedDir, "secret.txt"), "hidden");
+		chmodSync(lockedDir, 0o000);
+
+		const deltas: number[] = [];
+		try {
+			const res = await runStorageScan({
+				rootPath: root,
+				basis: "apparent",
+				mounts: [
+					{
+						mountPoint: "/",
+						source: "/dev/sda1",
+						fsType: "ext4",
+						normalizedFs: "ext4",
+						classification: "tier1",
+						isReadOnly: false,
+					},
+				],
+				excludedMounts: [],
+				maxDepth: 5,
+				topN: 40,
+				largeFileMinBytes: 8 * 1024,
+				onDelta: (d) => deltas.push(d.scannedFiles),
+			});
+
+			expect(res.btrfsSnapshotsActive).toBe(true);
+			// Snapshot 32KB excluded + hardlink deduped -> apparent total < 32KB (16KB + 45 tiny files + symlink)
+			expect(res.apparentTotalBytes).toBeGreaterThanOrEqual(16 * 1024);
+			expect(res.apparentTotalBytes).toBeLessThan(24 * 1024);
+			expect(res.largeFiles.length).toBe(1);
+			expect([origFile, join(root, "alpha", "hardlink-copy.bin")]).toContain(
+				res.largeFiles[0]?.path ?? "",
+			);
+			expect(deltas.length).toBeGreaterThanOrEqual(1);
+
+			const manyNode = res.tree.children?.find((c) => c.name === "many");
+			expect(manyNode?.children?.length).toBe(41);
+			expect(manyNode?.children?.[40]?.name).toContain("Other (5 items)");
+
+			// Only count EACCES if not running as uid 0
+			if (process.getuid?.() !== 0) {
+				expect(res.eaccesCount).toBe(1);
+			}
+		} finally {
+			chmodSync(lockedDir, 0o755);
+		}
+	});
+
+	test("blocks excluded and unconfirmed manual-fuse mounts", async () => {
+		const fuseDir = join(sandboxDir, "win-drive");
+		mkdirSync(fuseDir);
+		const manualFuse: MountInfoEntry = {
+			mountPoint: fuseDir,
+			source: "/dev/sdb1",
+			fsType: "fuseblk",
+			normalizedFs: "fuseblk",
+			classification: "manual-fuse",
+			isReadOnly: false,
+		};
+
+		await expect(
+			runStorageScan({
+				rootPath: fuseDir,
+				basis: "allocated",
+				mounts: [],
+				excludedMounts: [manualFuse],
+			}),
+		).rejects.toMatchObject({ code: "ValidationError" });
+
+		const ok = await runStorageScan({
+			rootPath: fuseDir,
+			basis: "allocated",
+			allowManualFuse: true,
+			mounts: [],
+			excludedMounts: [manualFuse],
+		});
+		expect(ok.rootPath).toBe(fuseDir);
+	});
+
+	test("stages user files, refuses protected paths, restores without overwriting, and purges cleanly", async () => {
+		const userFile = join(sandboxDir, "notes.txt");
+		writeFileSync(userFile, "hello prune");
+
+		expect(() => trashService.validateSafeUserTarget("/etc/passwd")).toThrow();
+
+		const now = Date.now();
+		const seedJob = (id: string, domain: "storage" | "cleaner", kind: string) =>
+			db.insertJob({
+				id,
+				domain,
+				kind,
+				lane: "mutation",
+				status: "running",
+				cancelMode: "immediate",
+				progressPct: 0,
+				argvPreview: [],
+				createdAt: now,
+			});
+		seedJob("job_stage_1", "storage", "trash_stage");
+		seedJob("job_restore_1", "cleaner", "trash_restore");
+		seedJob("job_stage_2", "storage", "trash_stage");
+		seedJob("job_purge_1", "cleaner", "trash_purge");
+
+		const staged = trashService.stagePaths("job_stage_1", "storage", [
+			userFile,
+		]);
+		const firstItem = staged.stagedItems[0];
+		expect(firstItem).toBeDefined();
+		if (!firstItem) throw new Error("Expected staged item");
+		expect(existsSync(userFile)).toBe(false);
+		expect(existsSync(firstItem.stagedPath)).toBe(true);
+
+		// Create collision at original path before restoring
+		writeFileSync(userFile, "new file here");
+		const restoreRes = trashService.restoreItems("job_restore_1", [
+			firstItem.id,
+		]);
+		expect(restoreRes.restoredCount).toBe(1);
+		const restoredPath = restoreRes.restoredPaths[0] ?? "";
+		expect(restoredPath).toContain(".restored-");
+		expect(existsSync(restoredPath)).toBe(true);
+
+		// Stage another and purge permanently
+		const tempFile = join(sandboxDir, "old.log");
+		writeFileSync(tempFile, "discard");
+		const staged2 = trashService.stagePaths("job_stage_2", "storage", [
+			tempFile,
+		]);
+		const secondItem = staged2.stagedItems[0];
+		expect(secondItem).toBeDefined();
+		if (!secondItem) throw new Error("Expected second staged item");
+		const purged = trashService.purgeItems("job_purge_1", [secondItem.id]);
+		expect(purged.purgedCount).toBe(1);
+		expect(existsSync(secondItem.stagedPath)).toBe(false);
+	});
+
+	test("StorageService persists scan_snapshots and honors cancelJob", async () => {
+		const root = join(sandboxDir, "svc-root");
+		mkdirSync(root);
+		writeFileSync(join(root, "a.txt"), "hello");
+
+		const caps: SystemCapabilities = {
+			distroId: "fedora",
+			distroName: "Fedora",
+			distroFamily: "fedora",
+			packageManagers: ["dnf"],
+			snapshotTools: [],
+			isImmutableOs: false,
+			hasSystemd: true,
+			hasPolkitAgent: true,
+			hasHelperInstalled: false,
+			hasFwupd: false,
+			hasPkexec: true,
+			hasJournalctl: true,
+			hasSensors: false,
+			mounts: [],
+			excludedMounts: [],
+		};
+
+		const svc = new StorageService({
+			supervisor,
+			db,
+			bus,
+			privilegeSession: new PrivilegeSessionManager(bus),
+			trashService,
+			getCapabilities: () => caps,
+		});
+
+		const submitted = svc.startScan(root, "allocated");
+		await Bun.sleep(60);
+		expect(db.getJob(submitted.jobId)?.status).toBe("succeeded");
+		const cached = svc.getLatestInsights(root);
+		expect(cached?.rootPath).toBe(root);
+	});
+
+	test("stagePaths throws typed confirmLargeCrossFs meta synchronously before queuing job", async () => {
+		const largeFile = join(sandboxDir, "large-cross-fs.iso");
+		writeFileSync(largeFile, "cross-fs-payload");
+		const largeFileCanonical = realpathSync(largeFile);
+		const expectedBytes = 1_500_000_000;
+
+		const crossFsTrash = new TrashService(db, bus, {
+			lstat: (targetPath) => {
+				const st = lstatSync(targetPath);
+				if (targetPath === largeFileCanonical) {
+					return {
+						dev: Number(st.dev) + 1,
+						ino: Number(st.ino),
+						mode: Number(st.mode),
+						blocks: 0,
+						size: expectedBytes,
+						isSymbolicLink: () => false,
+						isDirectory: () => false,
+					};
+				}
+				return st;
+			},
+			availableBytes: () => 10_000_000_000,
+		});
+
+		const caps: SystemCapabilities = {
+			distroId: "fedora",
+			distroName: "Fedora",
+			distroFamily: "fedora",
+			packageManagers: [],
+			snapshotTools: [],
+			isImmutableOs: false,
+			hasSystemd: false,
+			hasPolkitAgent: false,
+			hasHelperInstalled: false,
+			hasFwupd: false,
+			hasPkexec: false,
+			hasJournalctl: false,
+			hasSensors: false,
+			mounts: [],
+			excludedMounts: [],
+		};
+
+		const svc = new StorageService({
+			supervisor,
+			db,
+			bus,
+			privilegeSession: new PrivilegeSessionManager(bus),
+			trashService: crossFsTrash,
+			getCapabilities: () => caps,
+		});
+
+		let caught: unknown;
+		try {
+			svc.stagePaths([largeFile]);
+		} catch (error) {
+			caught = error;
+		}
+
+		expect(caught).toBeInstanceOf(AppError);
+		const appErr = caught as AppError;
+		expect(appErr.code).toBe("ValidationError");
+		expect(appErr.details).toBeUndefined();
+		expect(appErr.recoverable).toBe(true);
+		expect(appErr.meta).toEqual({
+			kind: "confirmLargeCrossFs",
+			crossFsBytes: expectedBytes,
+		});
+		expect(toRpcError(appErr)).toEqual({
+			ok: false,
+			error: {
+				code: "ValidationError",
+				message: appErr.message,
+				details: undefined,
+				recoverable: true,
+				meta: {
+					kind: "confirmLargeCrossFs",
+					crossFsBytes: expectedBytes,
+				},
+			},
+		});
+		expect(db.listJobs()).toHaveLength(0);
+
+		const submitted = svc.stagePaths([largeFile], true);
+		await Bun.sleep(40);
+		expect(db.getJob(submitted.jobId)?.status).toBe("succeeded");
+	});
+
+	test("revealInFileManager validates synthetic #other, missing path, resolves file to dirname, and opens dir via xdg-open", async () => {
+		const subDir = join(sandboxDir, "reveal-dir");
+		mkdirSync(subDir);
+		const filePath = join(subDir, "item.txt");
+		writeFileSync(filePath, "hello");
+
+		const calls: Array<{ argv: string[]; timeoutMs?: number }> = [];
+		const mockRunner = {
+			hasBinary: () => true,
+			run: async (argv: string[], options?: { timeoutMs?: number }) => {
+				calls.push({ argv, timeoutMs: options?.timeoutMs });
+				return { exitCode: 0, stdout: "", stderr: "" };
+			},
+			stream: async () => ({ exitCode: 0, stdout: "", stderr: "" }),
+		};
+
+		const caps: SystemCapabilities = {
+			distroId: "fedora",
+			distroName: "Fedora",
+			distroFamily: "fedora",
+			packageManagers: [],
+			snapshotTools: [],
+			isImmutableOs: false,
+			hasSystemd: false,
+			hasPolkitAgent: false,
+			hasHelperInstalled: false,
+			hasFwupd: false,
+			hasPkexec: false,
+			hasJournalctl: false,
+			hasSensors: false,
+			mounts: [],
+			excludedMounts: [],
+		};
+
+		const svc = new StorageService({
+			supervisor,
+			db,
+			bus,
+			privilegeSession: new PrivilegeSessionManager(bus),
+			trashService,
+			getCapabilities: () => caps,
+			runner: mockRunner,
+		});
+
+		await expect(
+			svc.revealInFileManager(join(subDir, "bucket#other")),
+		).rejects.toMatchObject({ code: "ValidationError" });
+
+		await expect(
+			svc.revealInFileManager(join(subDir, "missing.txt")),
+		).rejects.toMatchObject({ code: "NotFound" });
+
+		expect(calls).toHaveLength(0);
+
+		const fileRes = await svc.revealInFileManager(filePath);
+		expect(fileRes).toEqual({ revealed: true, path: subDir });
+		expect(calls[0]).toEqual({
+			argv: ["xdg-open", subDir],
+			timeoutMs: 4000,
+		});
+
+		const dirRes = await svc.revealInFileManager(subDir);
+		expect(dirRes).toEqual({ revealed: true, path: subDir });
+		expect(calls[1]).toEqual({
+			argv: ["xdg-open", subDir],
+			timeoutMs: 4000,
+		});
+	});
+});

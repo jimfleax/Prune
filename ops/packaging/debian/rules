@@ -1,0 +1,22 @@
+#!/usr/bin/make -f
+%:
+	dh $@
+
+override_dh_auto_install:
+	install -d debian/prune/usr/lib/prune
+	install -m 0755 -o root -g root ops/helper/prune-helper-session debian/prune/usr/lib/prune/prune-helper-session
+	install -m 0755 -o root -g root ops/helper/prune-helper-firmware debian/prune/usr/lib/prune/prune-helper-firmware
+	install -m 0644 -o root -g root ops/helper/prune_helper_core.py debian/prune/usr/lib/prune/prune_helper_core.py
+	install -d debian/prune/usr/share/polkit-1/actions
+	install -m 0644 -o root -g root ops/polkit/dev.prune.linux.policy debian/prune/usr/share/polkit-1/actions/dev.prune.linux.policy
+	install -d debian/prune/usr/lib/prune/app
+	cp -a build/stable-linux-x64/Prune/. debian/prune/usr/lib/prune/app/
+	install -d debian/prune/usr/bin
+	printf '#!/bin/sh\nexec /usr/lib/prune/app/bin/launcher "$$@"\n' > debian/prune/usr/bin/prune
+	chmod 0755 debian/prune/usr/bin/prune
+	install -d debian/prune/usr/share/applications
+	install -m 0644 -o root -g root ops/packaging/linux/prune.desktop debian/prune/usr/share/applications/prune.desktop
+	install -d debian/prune/usr/share/icons/hicolor
+	cp -a ops/packaging/linux/hicolor/. debian/prune/usr/share/icons/hicolor/
+	find debian/prune/usr/share/icons/hicolor -type d -exec chmod 0755 {} +
+	find debian/prune/usr/share/icons/hicolor -type f -exec chmod 0644 {} +

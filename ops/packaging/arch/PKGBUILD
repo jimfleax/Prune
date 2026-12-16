@@ -1,0 +1,39 @@
+pkgname=prune
+pkgver=0.1.0
+pkgrel=1
+pkgdesc="Native Linux system maintenance utility built with Electrobun and WebKitGTK"
+arch=('x86_64')
+url="https://github.com/prune-linux/prune"
+license=('MIT')
+depends=('python' 'polkit' 'libayatana-appindicator' 'webkit2gtk-4.1')
+optdepends=('fwupd: LVFS firmware updates' 'snapper: Btrfs pre/post update snapshots' 'timeshift: system snapshots')
+
+package() {
+  cd "${startdir}/../../.."
+
+  install -d -m 0755 "${pkgdir}/usr/lib/prune"
+  install -m 0755 ops/helper/prune-helper-session "${pkgdir}/usr/lib/prune/prune-helper-session"
+  install -m 0755 ops/helper/prune-helper-firmware "${pkgdir}/usr/lib/prune/prune-helper-firmware"
+  install -m 0644 ops/helper/prune_helper_core.py "${pkgdir}/usr/lib/prune/prune_helper_core.py"
+
+  install -d -m 0755 "${pkgdir}/usr/share/polkit-1/actions"
+  install -m 0644 ops/polkit/dev.prune.linux.policy "${pkgdir}/usr/share/polkit-1/actions/dev.prune.linux.policy"
+
+  install -d -m 0755 "${pkgdir}/usr/lib/prune/app"
+  cp -a build/stable-linux-x64/Prune/. "${pkgdir}/usr/lib/prune/app/"
+
+  install -d -m 0755 "${pkgdir}/usr/bin"
+  cat > "${pkgdir}/usr/bin/prune" << 'EOF'
+#!/bin/sh
+exec /usr/lib/prune/app/bin/launcher "$@"
+EOF
+  chmod 0755 "${pkgdir}/usr/bin/prune"
+
+  install -d -m 0755 "${pkgdir}/usr/share/applications"
+  install -m 0644 ops/packaging/linux/prune.desktop "${pkgdir}/usr/share/applications/prune.desktop"
+
+  install -d -m 0755 "${pkgdir}/usr/share/icons/hicolor"
+  cp -a ops/packaging/linux/hicolor/. "${pkgdir}/usr/share/icons/hicolor/"
+  find "${pkgdir}/usr/share/icons/hicolor" -type d -exec chmod 0755 {} +
+  find "${pkgdir}/usr/share/icons/hicolor" -type f -exec chmod 0644 {} +
+}

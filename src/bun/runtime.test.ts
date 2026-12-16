@@ -1,0 +1,548 @@
+import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import {
+	existsSync,
+	mkdirSync,
+	mkdtempSync,
+	readFileSync,
+	rmSync,
+	statSync,
+	writeFileSync,
+} from "node:fs";
+import { join } from "node:path";
+import {
+	EngineEventBus,
+	type EventBusSink,
+	type HelperInstallerExecutor,
+	type HelperTransport,
+	PrivilegeSessionManager,
+	PruneDatabase,
+} from "#bun/engine/index.ts";
+import type { CommandRunner } from "#bun/platform/exec.ts";
+import type { SystemCapabilities } from "#shared/schemas/system.ts";
+import { BackendRuntime } from "./runtime";
+
+function createBaseCapabilities(
+	overrides: Partial<SystemCapabilities> = {},
+): SystemCapabilities {
+	return {
+		distroId: "fedora",
+		distroName: "Fedora",
+		distroFamily: "fedora",
+		packageManagers: ["dnf"],
+		snapshotTools: [],
+		isImmutableOs: false,
+		hasSystemd: true,
+		hasPolkitAgent: true,
+		hasHelperInstalled: false,
+		hasFwupd: false,
+		hasPkexec: true,
+		hasJournalctl: true,
+		hasSensors: false,
+		mounts: [],
+		excludedMounts: [],
+		...overrides,
+	};
+}
+
+function createMockRunner(): {
+	runner: CommandRunner;
+	calls: string[][];
+} {
+	const calls: string[][] = [];
+	const runner: CommandRunner = {
+		hasBinary: () => false,
+		run: async (argv) => {
+			calls.push(argv);
+			return { exitCode: 0, stdout: "", stderr: "" };
+		},
+		stream: async (argv) => {
+			calls.push(argv);
+			return { exitCode: 0, stdout: "", stderr: "" };
+		},
+	};
+	return { runner, calls };
+}
+
+function createMockTransport(): HelperTransport {
+	return {
+		spawn: async () => {
+			const frameHandlers = new Set<(frame: Record<string, unknown>) => void>();
+			const exitHandlers = new Set<
+				(exitCode: number, stderr: string) => void
+			>();
+			queueMicrotask(() => {
+				for (const h of frameHandlers) h({ type: "ready" });
+			});
+			return {
+				sendLine: () => {},
+				onFrame: (h) => frameHandlers.add(h),
+				onExit: (h) => exitHandlers.add(h),
+				close: () => {
+					for (const h of exitHandlers) h(0, "");
+				},
+			};
+		},
+	};
+}
+
+function createNoopSink(): EventBusSink {
+	return {
+		jobUpdated: () => {},
+		jobLogBatch: () => {},
+		storageTreeDelta: () => {},
+		telemetryTick: () => {},
+		privilegeStateChanged: () => {},
+		trashUpdated: () => {},
+		oneTapProgress: () => {},
+	};
+}
+
+describe("BackendRuntime (sandboxed)", () => {
+	let sandboxDir: string;
+	let origXdgDataHome: string | undefined;
+	let runtime: BackendRuntime | null = null;
+
+	beforeEach(() => {
+		sandboxDir = mkdtempSync("/tmp/prune-sandbox-runtime-");
+		writeFileSync(
+			join(sandboxDir, ".prune-test-sandbox"),
+			"PRUNE_TEST_SANDBOX_V1\n",
+		);
+		origXdgDataHome = process.env.XDG_DATA_HOME;
+		process.env.XDG_DATA_HOME = join(sandboxDir, "xdg-data");
+	});
+
+	afterEach(async () => {
+		if (runtime) {
+			await runtime.shutdown();
+			runtime = null;
+		}
+		if (origXdgDataHome === undefined) {
+			delete process.env.XDG_DATA_HOME;
+		} else {
+			process.env.XDG_DATA_HOME = origXdgDataHome;
+		}
+		rmSync(sandboxDir, { recursive: true, force: true });
+	});
+
+	test("reconciles stale jobs and partial trash staging on boot", async () => {
+		const dbPath = join(sandboxDir, "xdg-data", "prune", "prune.db");
+		const seedDb = new PruneDatabase(dbPath);
+		seedDb.insertJob({
+			id: "job_stale_boot",
+			domain: "storage",
+			kind: "storage_scan",
+			lane: "scan",
+			status: "running",
+			cancelMode: "immediate",
+			progressPct: 40,
+			argvPreview: ["scan"],
+			createdAt: Date.now() - 10_000,
+		});
+		const origPath = join(sandboxDir, "orig-file.txt");
+		const stagedPath = join(
+			sandboxDir,
+			"xdg-data",
+			"prune",
+			"trash",
+			"trash_partial",
+		);
+		mkdirSync(join(sandboxDir, "xdg-data", "prune", "trash"), {
+			recursive: true,
+		});
+		writeFileSync(origPath, "original");
+		writeFileSync(stagedPath, "partial-copy");
+		seedDb.insertTrashItem({
+			id: "trash_partial",
+			jobId: "job_stale_boot",
+			originalPath: origPath,
+			stagedPath,
+			isDir: false,
+			sizeBytes: 12,
+			status: "staging",
+			createdAt: Date.now() - 10_000,
+			expiresAt: Date.now() + 86_400_000,
+		});
+		seedDb.close();
+
+		const { runner } = createMockRunner();
+		runtime = await BackendRuntime.create({
+			dbPath,
+			dataDir: join(sandboxDir, "xdg-data", "prune"),
+			runner,
+			probeCapabilities: async () => createBaseCapabilities(),
+			startTelemetry: false,
+		});
+
+		const job = runtime.db.getJob("job_stale_boot");
+		expect(job?.status).toBe("interrupted");
+		expect(existsSync(stagedPath)).toBe(false);
+		expect(existsSync(origPath)).toBe(true);
+		const trashRow = runtime.db
+			.listTrashItems(true)
+			.find((item) => item.id === "trash_partial");
+		expect(trashRow?.status).toBe("failed");
+	});
+
+	test("uses single syncPrivilegeConfig across boot, refresh capabilities, updateSettings, and installPrivilegedHelper", async () => {
+		let caps = createBaseCapabilities({
+			hasHelperInstalled: false,
+			hasPolkitAgent: true,
+			helperPath: undefined,
+		});
+		const bus = new EngineEventBus();
+		const installerCalls: string[] = [];
+		const mockInstaller: HelperInstallerExecutor = async (script) => {
+			installerCalls.push(script);
+			return { exitCode: 0, stdout: "", stderr: "" };
+		};
+		const privilegeSession = new PrivilegeSessionManager(
+			bus,
+			createMockTransport(),
+			mockInstaller,
+		);
+		const configureCalls: Array<
+			Parameters<PrivilegeSessionManager["configure"]>[0]
+		> = [];
+		const origConfigure = privilegeSession.configure.bind(privilegeSession);
+		privilegeSession.configure = (opts) => {
+			configureCalls.push(opts);
+			origConfigure(opts);
+		};
+
+		let settingsSyncCalls = 0;
+		const { runner } = createMockRunner();
+		runtime = await BackendRuntime.create({
+			dbPath: join(sandboxDir, "prune.db"),
+			dataDir: join(sandboxDir, "data"),
+			runner,
+			bus,
+			privilegeSession,
+			probeCapabilities: async () => caps,
+			onSettingsUpdated: () => {
+				settingsSyncCalls += 1;
+			},
+			startTelemetry: false,
+		});
+
+		expect(configureCalls).toHaveLength(1);
+		expect(configureCalls[0]).toEqual({
+			helperInstalled: false,
+			helperPath: undefined,
+			polkitAgentDetected: true,
+			leaseTimeout: "10m",
+		});
+
+		// Refresh capabilities without helper -> still 1 call if refresh=false, 2nd call when refresh=true
+		await runtime.rpcHandlers.getSystemCapabilities();
+		expect(configureCalls).toHaveLength(1);
+
+		caps = createBaseCapabilities({
+			hasHelperInstalled: true,
+			hasPolkitAgent: true,
+			helperPath: "/usr/lib/prune/prune-helper-session",
+		});
+		const refreshRes = await runtime.rpcHandlers.getSystemCapabilities({
+			refresh: true,
+		});
+		expect(refreshRes.ok).toBe(true);
+		expect(configureCalls).toHaveLength(2);
+		expect(configureCalls[1]).toEqual({
+			helperInstalled: true,
+			helperPath: "/usr/lib/prune/prune-helper-session",
+			polkitAgentDetected: true,
+			leaseTimeout: "10m",
+		});
+
+		// updateSettings triggers syncPrivilegeConfig + onSettingsUpdated
+		const settingsRes = await runtime.rpcHandlers.updateSettings({
+			privilegeLeaseTimeout: "5m",
+			keepInTray: true,
+		});
+		expect(settingsRes.ok).toBe(true);
+		expect(settingsSyncCalls).toBe(1);
+		expect(configureCalls).toHaveLength(3);
+		expect(configureCalls[2]?.leaseTimeout).toBe("5m");
+
+		// installPrivilegedHelper re-probes capabilities and calls syncPrivilegeConfig
+		caps = createBaseCapabilities({
+			hasHelperInstalled: true,
+			hasPolkitAgent: true,
+			helperPath: "/usr/lib/prune/prune-helper-session",
+		});
+		const installRes = await runtime.rpcHandlers.installPrivilegedHelper();
+		expect(installRes.ok).toBe(true);
+		expect(installerCalls).toHaveLength(1);
+		expect(configureCalls).toHaveLength(4);
+		expect(configureCalls[3]?.helperInstalled).toBe(true);
+		expect(configureCalls[3]?.leaseTimeout).toBe("5m");
+	});
+
+	test("getNetworkStatus updates capabilities.networkOnline and returns timestamp", async () => {
+		const { runner } = createMockRunner();
+		runtime = await BackendRuntime.create({
+			dbPath: join(sandboxDir, "prune.db"),
+			dataDir: join(sandboxDir, "data"),
+			runner,
+			probeCapabilities: async () =>
+				createBaseCapabilities({ networkOnline: false }),
+			checkNetworkOnline: async () => true,
+			startTelemetry: false,
+		});
+
+		const res = await runtime.rpcHandlers.getNetworkStatus();
+		expect(res.ok).toBe(true);
+		if (res.ok) {
+			expect(res.data.online).toBe(true);
+			expect(typeof res.data.checkedAt).toBe("number");
+		}
+		expect(runtime.capabilities.networkOnline).toBe(true);
+	});
+
+	test("exportDiagnostics writes 0600 file in sandbox dataDir and redacts secrets", async () => {
+		const { runner } = createMockRunner();
+		const dataDir = join(sandboxDir, "diag-data");
+		runtime = await BackendRuntime.create({
+			dbPath: join(dataDir, "prune.db"),
+			dataDir,
+			runner,
+			probeCapabilities: async () => createBaseCapabilities(),
+			startTelemetry: false,
+		});
+
+		runtime.db.insertJob({
+			id: "job_diag_1",
+			domain: "cleaner",
+			kind: "cleanup_apply",
+			lane: "mutation",
+			status: "succeeded",
+			cancelMode: "immediate",
+			progressPct: 100,
+			argvPreview: ["prune-clean-apply"],
+			createdAt: Date.now(),
+		});
+		runtime.db.recordActionHistory({
+			id: "act_diag_1",
+			jobId: "job_diag_1",
+			domain: "cleaner",
+			actionType: "cleanup",
+			summary:
+				"Cleaned cache Bearer super-secret-jwt token=mysecret123 https://user:pass@example.com/repo",
+			bytesDelta: 1024,
+			rollbackRef: null,
+			inspector: {
+				accountingBasis: "allocated",
+				timestamp: Date.now(),
+				jobId: "job_diag_1",
+			},
+			status: "succeeded",
+			createdAt: Date.now(),
+		});
+
+		const res = await runtime.rpcHandlers.exportDiagnostics();
+		expect(res.ok).toBe(true);
+		if (!res.ok) throw new Error("Expected ok");
+		expect(res.data.exportPath.startsWith(dataDir)).toBe(true);
+		expect(statSync(res.data.exportPath).mode & 0o777).toBe(0o600);
+
+		const parsed = JSON.parse(readFileSync(res.data.exportPath, "utf8")) as {
+			recentHistory: Array<{ summary: string }>;
+		};
+		const summary = parsed.recentHistory[0]?.summary ?? "";
+		expect(summary).not.toContain("super-secret-jwt");
+		expect(summary).not.toContain("mysecret123");
+		expect(summary).not.toContain("user:pass");
+		expect(summary).toContain("[REDACTED]");
+	});
+
+	test("restoreTrashItems and purgeTrashItems route through TrashService and supervisor", async () => {
+		const { runner } = createMockRunner();
+		runtime = await BackendRuntime.create({
+			dbPath: join(sandboxDir, "prune.db"),
+			dataDir: join(sandboxDir, "data"),
+			runner,
+			probeCapabilities: async () => createBaseCapabilities(),
+			startTelemetry: false,
+		});
+
+		const fileA = join(sandboxDir, "trash-a.txt");
+		const fileB = join(sandboxDir, "trash-b.txt");
+		writeFileSync(fileA, "alpha");
+		writeFileSync(fileB, "beta");
+
+		const stageRes = await runtime.rpcHandlers.stageStoragePaths({
+			paths: [fileA, fileB],
+		});
+		expect(stageRes.ok).toBe(true);
+		await Bun.sleep(60);
+
+		const itemsRes = await runtime.rpcHandlers.listTrashItems();
+		expect(itemsRes.ok).toBe(true);
+		if (!itemsRes.ok) throw new Error("Expected trash items");
+		expect(itemsRes.data).toHaveLength(2);
+
+		const itemA = itemsRes.data.find((i) => i.originalPath === fileA);
+		const itemB = itemsRes.data.find((i) => i.originalPath === fileB);
+		expect(itemA).toBeDefined();
+		expect(itemB).toBeDefined();
+		if (!itemA || !itemB) throw new Error("Missing staged items");
+
+		const restoreRes = await runtime.rpcHandlers.restoreTrashItems({
+			ids: [itemA.id],
+		});
+		expect(restoreRes.ok).toBe(true);
+		await Bun.sleep(60);
+		expect(existsSync(fileA)).toBe(true);
+
+		const purgeRes = await runtime.rpcHandlers.purgeTrashItems({
+			ids: [itemB.id],
+		});
+		expect(purgeRes.ok).toBe(true);
+		await Bun.sleep(60);
+		expect(existsSync(itemB.stagedPath)).toBe(false);
+	});
+
+	test("routes domain RPC handlers and normalizes domain errors via toRpcError", async () => {
+		const { runner, calls } = createMockRunner();
+		const targetFile = join(sandboxDir, "sample.txt");
+		writeFileSync(targetFile, "hi");
+
+		runtime = await BackendRuntime.create({
+			dbPath: join(sandboxDir, "prune.db"),
+			dataDir: join(sandboxDir, "data"),
+			runner,
+			probeCapabilities: async () => createBaseCapabilities(),
+			startTelemetry: false,
+		});
+
+		const revealErr = await runtime.rpcHandlers.revealInFileManager({
+			path: join(sandboxDir, "bucket#other"),
+		});
+		expect(revealErr).toMatchObject({
+			ok: false,
+			error: { code: "ValidationError" },
+		});
+
+		const revealOk = await runtime.rpcHandlers.revealInFileManager({
+			path: targetFile,
+		});
+		expect(revealOk).toEqual({
+			ok: true,
+			data: { revealed: true, path: sandboxDir },
+		});
+		expect(calls).toContainEqual(["xdg-open", sandboxDir]);
+
+		const cancelErr = await runtime.rpcHandlers.cancelJob({
+			jobId: "nonexistent",
+		});
+		expect(cancelErr).toMatchObject({
+			ok: false,
+			error: { code: "NotFound" },
+		});
+
+		expect((await runtime.rpcHandlers.getCleanupPreview()).ok).toBe(true);
+		expect((await runtime.rpcHandlers.getUpdatesSummary()).ok).toBe(true);
+		expect((await runtime.rpcHandlers.getFirmwareReport()).ok).toBe(true);
+		expect((await runtime.rpcHandlers.getCachedOverview()).ok).toBe(true);
+		expect((await runtime.rpcHandlers.getLatestOneTapReport()).ok).toBe(true);
+		expect(
+			(await runtime.rpcHandlers.getTelemetryHistory({ window: "5m" })).ok,
+		).toBe(true);
+		expect(
+			(
+				await runtime.rpcHandlers.getLatestStorageInsights({
+					rootPath: sandboxDir,
+				})
+			).ok,
+		).toBe(true);
+	});
+
+	test("onWindowHidden and onWindowShown manage telemetry cadence and bus sink", async () => {
+		const { runner } = createMockRunner();
+		runtime = await BackendRuntime.create({
+			dbPath: join(sandboxDir, "prune.db"),
+			dataDir: join(sandboxDir, "data"),
+			runner,
+			probeCapabilities: async () => createBaseCapabilities(),
+			startTelemetry: false,
+		});
+
+		const cadenceChanges: string[] = [];
+		const origSetCadence = runtime.telemetry.setCadence.bind(runtime.telemetry);
+		runtime.telemetry.setCadence = (c) => {
+			cadenceChanges.push(c);
+			origSetCadence(c);
+		};
+
+		await runtime.rpcHandlers.setTelemetryCadence({ cadence: "active" });
+		runtime.onWindowHidden();
+		runtime.onWindowShown(createNoopSink());
+
+		// If preferred cadence was explicitly set to hidden, showing window resets to background.
+		await runtime.rpcHandlers.setTelemetryCadence({ cadence: "hidden" });
+		runtime.onWindowHidden();
+		runtime.onWindowShown();
+
+		expect(cadenceChanges).toEqual([
+			"active",
+			"hidden",
+			"active",
+			"hidden",
+			"hidden",
+			"background",
+		]);
+	});
+
+	test("shutdown defers during commit-guarded job and aborts if window reopens before commit completes", async () => {
+		const { runner } = createMockRunner();
+		runtime = await BackendRuntime.create({
+			dbPath: join(sandboxDir, "prune.db"),
+			dataDir: join(sandboxDir, "data"),
+			runner,
+			probeCapabilities: async () => createBaseCapabilities(),
+			startTelemetry: false,
+		});
+
+		let releaseCommit!: () => void;
+		const commitGate = new Promise<void>((resolve) => {
+			releaseCommit = resolve;
+		});
+
+		runtime.supervisor.submit({
+			domain: "updates",
+			kind: "pkg_upgrade",
+			lane: "mutation",
+			run: async (ctx) => {
+				ctx.setPhase("committing", "commit-guarded");
+				await commitGate;
+			},
+		});
+		await Bun.sleep(20);
+
+		let deferredCount = 0;
+		const shutdownPromise = runtime.shutdown({
+			onCommitDeferred: () => {
+				deferredCount += 1;
+			},
+		});
+		await Bun.sleep(20);
+
+		expect(deferredCount).toBe(1);
+		expect(runtime.isDeferredShutdownActive).toBe(true);
+
+		// Simulate user reopening the window while commit-guarded job runs
+		runtime.onWindowShown(createNoopSink());
+		releaseCommit();
+
+		const completed = await shutdownPromise;
+		expect(completed).toBe(false);
+		expect(runtime.isDeferredShutdownActive).toBe(false);
+		// DB must still be usable after reopen-abort
+		expect(runtime.db.getSettings().theme).toBe("dark");
+
+		// Subsequent shutdown with no active commit-guarded job completes cleanly
+		const finalCompleted = await runtime.shutdown();
+		expect(finalCompleted).toBe(true);
+		runtime = null;
+	});
+});

@@ -1,0 +1,228 @@
+import { existsSync, lstatSync } from "node:fs";
+import { homedir } from "node:os";
+import { dirname, resolve } from "node:path";
+import type {
+	EngineEventBus,
+	JobSupervisor,
+	PrivilegeSessionManager,
+	PruneDatabase,
+	TrashService,
+} from "#bun/engine/index.ts";
+import { BunCommandRunner, type CommandRunner } from "#bun/platform/exec.ts";
+import { AppError } from "#shared/errors.ts";
+import type {
+	BtrfsSubvolumeEntry,
+	StorageInsights,
+} from "#shared/schemas/storage.ts";
+import type {
+	AccountingBasis,
+	JobSubmitResult,
+	SystemCapabilities,
+} from "#shared/schemas/system.ts";
+import { runStorageScan } from "./scanner";
+
+export interface StorageSummarySnapshot {
+	homeFreeBytes?: number;
+	rootFreeBytes?: number;
+	lastInsights: StorageInsights | null;
+}
+
+export class StorageService {
+	private readonly supervisor: JobSupervisor;
+	private readonly db: PruneDatabase;
+	private readonly bus: EngineEventBus;
+	private readonly privilegeSession: PrivilegeSessionManager;
+	private readonly trashService: TrashService;
+	private readonly getCapabilities: () => SystemCapabilities;
+	private readonly runner: CommandRunner;
+
+	constructor(deps: {
+		supervisor: JobSupervisor;
+		db: PruneDatabase;
+		bus: EngineEventBus;
+		privilegeSession: PrivilegeSessionManager;
+		trashService: TrashService;
+		getCapabilities: () => SystemCapabilities;
+		runner?: CommandRunner;
+	}) {
+		this.supervisor = deps.supervisor;
+		this.db = deps.db;
+		this.bus = deps.bus;
+		this.privilegeSession = deps.privilegeSession;
+		this.trashService = deps.trashService;
+		this.getCapabilities = deps.getCapabilities;
+		this.runner = deps.runner ?? new BunCommandRunner();
+	}
+
+	startScan(
+		rootPath: string,
+		basis: AccountingBasis = "allocated",
+		allowManualFuse = false,
+	): JobSubmitResult {
+		const normalizedBasis = basis === "apparent" ? "apparent" : "allocated";
+		const caps = this.getCapabilities();
+		return this.supervisor.submit({
+			domain: "storage",
+			kind: "storage_scan",
+			lane: "scan",
+			dedupeKey: `storage:scan:${rootPath}:${normalizedBasis}:${allowManualFuse ? "1" : "0"}`,
+			argvPreview: [
+				"readdir+lstat",
+				`--basis=${normalizedBasis}`,
+				"--max-depth=5",
+				"--top-n=40",
+				rootPath,
+			],
+			run: async (ctx) => {
+				ctx.setPhase("preparing", "immediate");
+				ctx.log("meta", `Starting ${normalizedBasis} traversal on ${rootPath}`);
+
+				const output = await runStorageScan({
+					rootPath,
+					basis: normalizedBasis,
+					allowManualFuse,
+					mounts: caps.mounts,
+					excludedMounts: caps.excludedMounts,
+					signal: ctx.signal,
+					onDelta: (delta) => {
+						this.bus.publishStorageDelta({
+							jobId: ctx.jobId,
+							rootPath: rootPath,
+							scannedFiles: delta.scannedFiles,
+							scannedBytes: delta.scannedBytes,
+							eaccesCount: delta.eaccesCount,
+							partialTree: delta.partialTree,
+							isFinal: false,
+						});
+					},
+				});
+
+				const insights: StorageInsights = {
+					rootPath: output.rootPath,
+					basis: output.basis,
+					totalBytes: output.totalBytes,
+					apparentTotalBytes: output.apparentTotalBytes,
+					eaccesCount: output.eaccesCount,
+					btrfsSnapshotsActive: output.btrfsSnapshotsActive,
+					tree: output.tree,
+					largeFiles: output.largeFiles,
+					scannedAt: Date.now(),
+					inspector: {
+						paths: [output.rootPath],
+						argv: ["readdir+lstat", `--basis=${output.basis}`, output.rootPath],
+						accountingBasis: output.basis,
+						timestamp: Date.now(),
+						jobId: ctx.jobId,
+						notes: output.btrfsSnapshotsActive
+							? "Btrfs subvolumes/snapshots detected; snapshot subvolumes excluded and CoW shared extents may overlap."
+							: undefined,
+					},
+				};
+
+				this.db.saveScanSnapshot(
+					"storage-root",
+					output.rootPath,
+					insights,
+					output.totalBytes,
+					0,
+					output.durationMs,
+					insights.scannedAt,
+				);
+
+				this.bus.publishStorageDelta({
+					jobId: ctx.jobId,
+					rootPath: output.rootPath,
+					scannedFiles: output.scannedFiles,
+					scannedBytes: output.totalBytes,
+					eaccesCount: output.eaccesCount,
+					partialTree: output.tree,
+					isFinal: true,
+				});
+
+				ctx.log(
+					"meta",
+					`Completed scan: ${output.scannedFiles} files, ${output.totalBytes} bytes allocated (${output.eaccesCount} EACCES)`,
+				);
+				ctx.setProgress(100);
+			},
+		});
+	}
+
+	getLatestInsights(rootPath: string = homedir()): StorageInsights | null {
+		return this.db.getLatestScanSnapshot<StorageInsights>(
+			"storage-root",
+			rootPath,
+		);
+	}
+
+	stagePaths(paths: string[], confirmLargeCrossFs = false): JobSubmitResult {
+		this.trashService.preflightPaths(paths, { confirmLargeCrossFs });
+		return this.supervisor.submit({
+			domain: "storage",
+			kind: "trash_stage",
+			lane: "mutation",
+			lockScope: "none",
+			argvPreview: ["prune-trash-stage", ...paths.slice(0, 5)],
+			run: async (ctx) => {
+				ctx.setPhase("committing", "immediate");
+				const res = this.trashService.stagePaths(ctx.jobId, "storage", paths, {
+					confirmLargeCrossFs,
+				});
+				ctx.log(
+					"meta",
+					`Staged ${res.stagedItems.length} item(s) (${res.totalBytes} bytes)`,
+				);
+				ctx.setProgress(100);
+			},
+		});
+	}
+
+	async inspectBtrfsSubvolumes(
+		mountPath = "/",
+	): Promise<BtrfsSubvolumeEntry[]> {
+		const lines: string[] = [];
+		await this.privilegeSession.execute("session", {
+			action: "btrfs_subvolume_list",
+			params: { mount_path: mountPath },
+			onLog: (stream, line) => {
+				if (stream === "stdout") lines.push(line);
+			},
+		});
+
+		const entries: BtrfsSubvolumeEntry[] = [];
+		for (const line of lines) {
+			const m = line.match(/^ID\s+(\d+)\s+.*?\spath\s+(.+)$/);
+			if (m?.[1] && m[2]) {
+				const path = m[2].trim();
+				entries.push({
+					id: Number(m[1]),
+					path,
+					isSnapshot: /snapshot|timeshift/i.test(path),
+					isReadOnly: false,
+					exclusiveBytes: null,
+				});
+			}
+		}
+		return entries;
+	}
+
+	/** Opens the target directory (or parent directory for a file) in the desktop file manager. */
+	async revealInFileManager(
+		path: string,
+		runner: CommandRunner = this.runner,
+	): Promise<{ revealed: boolean; path: string }> {
+		if (path.includes("#other")) {
+			throw new AppError(
+				"ValidationError",
+				"Cannot reveal synthetic Other bucket in file manager",
+			);
+		}
+		const abs = resolve(path);
+		if (!existsSync(abs)) {
+			throw new AppError("NotFound", `Path does not exist: ${abs}`);
+		}
+		const target = lstatSync(abs).isDirectory() ? abs : dirname(abs);
+		await runner.run(["xdg-open", target], { timeoutMs: 4000 });
+		return { revealed: true, path: target };
+	}
+}

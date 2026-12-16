@@ -1,0 +1,124 @@
+<!DOCTYPE html>
+<html lang="en">
+  <head>
+    <!-- Prune: document metadata and app icons -->
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Prune — Linux System Maintenance</title>
+    <meta name="description" content="Manage storage, clean up your system, and keep software up to date with Prune." />
+    <meta name="application-name" content="Prune" />
+    <meta name="theme-color" content="#3F6212" />
+    <meta name="color-scheme" content="dark light" />
+
+    <link rel="icon" href="/favicon.ico" type="image/x-icon" />
+    <link rel="icon" href="/icons/favicon.svg" type="image/svg+xml" />
+    <link rel="icon" type="image/png" sizes="16x16" href="/icons/favicon-16x16.png" />
+    <link rel="icon" type="image/png" sizes="32x32" href="/icons/favicon-32x32.png" />
+    <link rel="apple-touch-icon" sizes="180x180" href="/icons/apple-touch-icon.png" />
+    <link rel="manifest" href="/icons/site.webmanifest" />
+    <link rel="mask-icon" href="/icons/safari-pinned-tab.svg" color="#3F6212" />
+    <meta name="msapplication-TileColor" content="#0A0F05" />
+    <meta name="msapplication-config" content="/icons/browserconfig.xml" />
+    <meta name="apple-mobile-web-app-capable" content="yes" />
+    <meta name="apple-mobile-web-app-title" content="Prune" />
+    <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+
+    <!-- Open Graph / social previews -->
+    <meta property="og:type" content="website" />
+    <meta property="og:site_name" content="Prune" />
+    <meta property="og:title" content="Prune — Linux System Maintenance" />
+    <meta property="og:description" content="Manage storage, clean up your system, and keep software up to date with Prune." />
+    <meta property="og:image" content="/icons/og-image.png" />
+    <meta property="og:image:width" content="1200" />
+    <meta property="og:image:height" content="630" />
+    <meta name="twitter:card" content="summary_large_image" />
+    <meta name="twitter:title" content="Prune — Linux System Maintenance" />
+    <meta name="twitter:description" content="Manage storage, clean up your system, and keep software up to date with Prune." />
+    <meta name="twitter:image" content="/icons/og-image.png" />
+    <style>
+      html,
+      body {
+        background-color: transparent;
+      }
+      html[data-theme="dark"] #root:empty {
+        background-color: #0d100f;
+        color: #edf2ee;
+        border: 1px solid rgba(237, 242, 238, 0.13);
+        box-shadow: 0 10px 24px -4px rgba(0, 0, 0, 0.56), 0 4px 10px -2px rgba(0, 0, 0, 0.36);
+      }
+      html[data-theme="light"] #root:empty {
+        background-color: #ffffff;
+        color: #141a17;
+        border: 1px solid rgba(20, 26, 23, 0.14);
+        box-shadow: 0 10px 24px -4px rgba(20, 26, 23, 0.24), 0 4px 10px -2px rgba(20, 26, 23, 0.14);
+      }
+      html:not([data-maximized="true"]) #root:empty {
+        margin: 16px;
+        height: calc(100vh - 32px);
+        border-radius: 14px;
+        overflow: hidden;
+      }
+    </style>
+    <script>
+      (() => {
+        const root = document.documentElement;
+        let theme = "dark";
+        let density = "comfortable";
+        let reducedMotion = "auto";
+        try {
+          const raw = localStorage.getItem("prune.ui.prefs");
+          if (raw) {
+            const cached = JSON.parse(raw);
+            if (
+              cached &&
+              (cached.theme === "dark" || cached.theme === "light")
+            ) {
+              theme = cached.theme;
+            }
+            if (
+              cached &&
+              (cached.density === "comfortable" ||
+                cached.density === "compact")
+            ) {
+              density = cached.density;
+            }
+            if (
+              cached &&
+              (cached.reducedMotion === "auto" ||
+                cached.reducedMotion === "on" ||
+                cached.reducedMotion === "off")
+            ) {
+              reducedMotion = cached.reducedMotion;
+            }
+          }
+        } catch (_err) {}
+        try {
+          const hashRaw = window.location.hash
+            ? window.location.hash.slice(1)
+            : "";
+          const searchParams = new URLSearchParams(window.location.search);
+          const hashParams = new URLSearchParams(hashRaw);
+          const t = hashParams.get("theme") || searchParams.get("theme");
+          const d = hashParams.get("density") || searchParams.get("density");
+          const r =
+            hashParams.get("reducedMotion") ||
+            searchParams.get("reducedMotion");
+          if (t === "dark" || t === "light") theme = t;
+          if (d === "comfortable" || d === "compact") density = d;
+          if (r === "auto" || r === "on" || r === "off") reducedMotion = r;
+          localStorage.setItem(
+            "prune.ui.prefs",
+            JSON.stringify({ theme, density, reducedMotion }),
+          );
+        } catch (_err) {}
+        root.dataset.theme = theme;
+        root.dataset.density = density;
+        root.dataset.reducedMotion = reducedMotion;
+      })();
+    </script>
+  </head>
+  <body>
+    <div id="root"></div>
+    <script type="module" src="/main.tsx"></script>
+  </body>
+</html>

@@ -1,0 +1,778 @@
+import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import {
+	existsSync,
+	lstatSync,
+	mkdirSync,
+	mkdtempSync,
+	realpathSync,
+	rmSync,
+	symlinkSync,
+	utimesSync,
+	writeFileSync,
+} from "node:fs";
+import { join } from "node:path";
+import {
+	EngineEventBus,
+	type HelperProcessHandle,
+	type HelperTransport,
+	JobSupervisor,
+	PrivilegeSessionManager,
+	PruneDatabase,
+	TrashService,
+} from "#bun/engine/index.ts";
+import type { CommandRunner } from "#bun/platform/exec.ts";
+import { AppError } from "#shared/errors.ts";
+import type { SystemCapabilities } from "#shared/schemas/system.ts";
+import { CleanerService, planSafeTargets } from "./index";
+import type { CleanerEnvironment } from "./types";
+
+function createMockRunner(): CommandRunner {
+	return {
+		hasBinary: () => false,
+		async run() {
+			return { exitCode: 1, stdout: "", stderr: "" };
+		},
+		async stream() {
+			return { exitCode: 1, stdout: "", stderr: "" };
+		},
+	};
+}
+
+describe("CleanerService (sandboxed)", () => {
+	let sandboxDir: string;
+	let origXdgData: string | undefined;
+	let db: PruneDatabase;
+	let bus: EngineEventBus;
+	let supervisor: JobSupervisor;
+	let trashService: TrashService;
+	let env: CleanerEnvironment;
+
+	beforeEach(() => {
+		sandboxDir = mkdtempSync("/tmp/prune-sandbox-cleaner-");
+		writeFileSync(
+			join(sandboxDir, ".prune-test-sandbox"),
+			"PRUNE_TEST_SANDBOX_V1\n",
+		);
+		origXdgData = process.env.XDG_DATA_HOME;
+		const homeDir = join(sandboxDir, "home");
+		const xdgCacheHome = join(homeDir, ".cache");
+		const xdgDataHome = join(homeDir, ".local", "share");
+		process.env.XDG_DATA_HOME = xdgDataHome;
+
+		mkdirSync(homeDir, { recursive: true });
+		mkdirSync(xdgCacheHome, { recursive: true });
+		mkdirSync(xdgDataHome, { recursive: true });
+
+		db = new PruneDatabase(join(sandboxDir, "prune.db"));
+		bus = new EngineEventBus();
+		supervisor = new JobSupervisor(db, bus);
+		trashService = new TrashService(db, bus);
+
+		env = {
+			homeDir,
+			xdgCacheHome,
+			xdgDataHome,
+			procRoot: join(sandboxDir, "proc"),
+			coredumpDir: join(sandboxDir, "coredump"),
+			nowMs: () => Date.now(),
+		};
+		mkdirSync(env.procRoot, { recursive: true });
+		mkdirSync(env.coredumpDir, { recursive: true });
+	});
+
+	afterEach(() => {
+		if (origXdgData === undefined) {
+			delete process.env.XDG_DATA_HOME;
+		} else {
+			process.env.XDG_DATA_HOME = origXdgData;
+		}
+		db.close();
+		rmSync(sandboxDir, { recursive: true, force: true });
+	});
+
+	test("obeys ~/.config hard exclusion, skips locked browsers, checks TOCTOU lock, and enforces high-friction double confirm", async () => {
+		// Create sensitive Chromium config cookies (MUST NEVER be touched) + cache dir + SingletonLock for Chrome
+		const chromConfig = join(env.homeDir, ".config", "chromium", "Default");
+		mkdirSync(chromConfig, { recursive: true });
+		writeFileSync(join(chromConfig, "Cookies"), "keep-cookies");
+
+		const chromCache = join(env.xdgCacheHome, "chromium");
+		mkdirSync(chromCache, { recursive: true });
+		writeFileSync(join(chromCache, "cache.bin"), "http-cache");
+
+		// Simulate active Chrome via SingletonLock dangling symlink (Flatpak/Snap PID-safe)
+		const chromeConfig = join(env.homeDir, ".config", "google-chrome");
+		mkdirSync(chromeConfig, { recursive: true });
+		symlinkSync("container-2", join(chromeConfig, "SingletonLock"));
+		const chromeCache = join(env.xdgCacheHome, "google-chrome");
+		mkdirSync(chromeCache, { recursive: true });
+		writeFileSync(join(chromeCache, "cached.dat"), "chrome-cache");
+
+		// Desktop XDG Trash fixture
+		const xdgTrashFiles = join(env.xdgDataHome, "Trash", "files");
+		mkdirSync(xdgTrashFiles, { recursive: true });
+		writeFileSync(join(xdgTrashFiles, "old.txt"), "trash");
+
+		const caps: SystemCapabilities = {
+			distroId: "fedora",
+			distroName: "Fedora",
+			distroFamily: "fedora",
+			packageManagers: [],
+			snapshotTools: [],
+			isImmutableOs: false,
+			hasSystemd: true,
+			hasPolkitAgent: true,
+			hasHelperInstalled: false,
+			hasFwupd: false,
+			hasPkexec: false,
+			hasJournalctl: false,
+			hasSensors: false,
+			mounts: [],
+			excludedMounts: [],
+		};
+
+		const cleaner = new CleanerService({
+			supervisor,
+			db,
+			runner: createMockRunner(),
+			privilegeSession: new PrivilegeSessionManager(bus),
+			trashService,
+			getCapabilities: () => caps,
+			env,
+		});
+
+		const { items, previewHash } = await cleaner.runPreviewNow();
+		const browserItem = items.find((i) => i.id === "browser_caches");
+		expect(browserItem?.warningBadge).toContain("Google Chrome");
+		expect(browserItem?.candidatePaths).toEqual([chromCache]);
+
+		// High-friction rejected without confirmHighFriction
+		expect(() =>
+			cleaner.startApply(["xdg_trash"], { expectedHash: previewHash }),
+		).toThrow();
+
+		// TOCTOU: simulate Chromium launching AFTER preview but BEFORE apply!
+		symlinkSync(
+			"container-9",
+			join(env.homeDir, ".config", "chromium", "SingletonLock"),
+		);
+		const applyRes = cleaner.startApply(["browser_caches"], {
+			expectedHash: previewHash,
+		});
+		await Bun.sleep(40);
+		expect(db.getJob(applyRes.jobId)?.status).toBe("succeeded");
+		// Both Cookies AND newly-locked Chromium cache remain intact!
+		expect(existsSync(join(chromConfig, "Cookies"))).toBe(true);
+		expect(existsSync(join(chromCache, "cache.bin"))).toBe(true);
+		expect(existsSync(join(chromeCache, "cached.dat"))).toBe(true);
+	});
+
+	test("uses max(mtime, ctime) for old Downloads staging and direct unprivileged clean for thumbnails", async () => {
+		const thumbDir = join(env.xdgCacheHome, "thumbnails");
+		mkdirSync(thumbDir, { recursive: true });
+		writeFileSync(join(thumbDir, "t1.png"), "thumb");
+
+		const downloadsDir = join(env.homeDir, "Downloads");
+		mkdirSync(downloadsDir, { recursive: true });
+		const recentTarFile = join(downloadsDir, "extracted.txt");
+		writeFileSync(recentTarFile, "new extract");
+		// Simulate archive preserving old mtime (> 120d) while ctime is NOW (fresh extract!):
+		// utimesSync updates atime/mtime, while ctime stays now, so max(mtime, ctime) stays recent!
+		const oldSec = Math.floor((Date.now() - 120 * 24 * 60 * 60 * 1000) / 1000);
+		utimesSync(recentTarFile, oldSec, oldSec);
+
+		const caps: SystemCapabilities = {
+			distroId: "fedora",
+			distroName: "Fedora",
+			distroFamily: "fedora",
+			packageManagers: [],
+			snapshotTools: [],
+			isImmutableOs: false,
+			hasSystemd: false,
+			hasPolkitAgent: false,
+			hasHelperInstalled: false,
+			hasFwupd: false,
+			hasPkexec: false,
+			hasJournalctl: false,
+			hasSensors: false,
+			mounts: [],
+			excludedMounts: [],
+		};
+
+		const cleaner = new CleanerService({
+			supervisor,
+			db,
+			runner: createMockRunner(),
+			privilegeSession: new PrivilegeSessionManager(bus),
+			trashService,
+			getCapabilities: () => caps,
+			env,
+		});
+
+		const { items, previewHash } = await cleaner.runPreviewNow();
+		const dlItem = items.find((i) => i.id === "downloads_old");
+		// Because ctime is today, recentTarFile must NOT be flagged as >90d old!
+		expect(dlItem?.itemCount).toBe(0);
+
+		const sub = cleaner.startApply(["thumbnails"], {
+			expectedHash: previewHash,
+		});
+		await Bun.sleep(40);
+		expect(db.getJob(sub.jobId)?.status).toBe("succeeded");
+		expect(existsSync(join(thumbDir, "t1.png"))).toBe(false);
+	});
+
+	test("enforces fail-closed expectedHash and acquires Polkit BEFORE unprivileged deletes", async () => {
+		const thumbDir = join(env.xdgCacheHome, "thumbnails");
+		mkdirSync(thumbDir, { recursive: true });
+		writeFileSync(join(thumbDir, "keep-me.png"), "thumb");
+
+		const caps: SystemCapabilities = {
+			distroId: "fedora",
+			distroName: "Fedora",
+			distroFamily: "fedora",
+			packageManagers: [],
+			snapshotTools: [],
+			isImmutableOs: false,
+			hasSystemd: true,
+			hasPolkitAgent: true,
+			hasHelperInstalled: false,
+			hasFwupd: false,
+			hasPkexec: true,
+			hasJournalctl: true,
+			hasSensors: false,
+			mounts: [],
+			excludedMounts: [],
+		};
+
+		const cleaner = new CleanerService({
+			supervisor,
+			db,
+			runner: createMockRunner(),
+			privilegeSession: new PrivilegeSessionManager(bus),
+			trashService,
+			getCapabilities: () => caps,
+			env,
+		});
+
+		const { previewHash } = await cleaner.runPreviewNow();
+
+		// Empty or drifted hash must fail closed immediately with PreviewDrifted.
+		expect(() => cleaner.startApply(["thumbnails"], {})).toThrow();
+
+		// Mixed unprivileged + privileged batch: Polkit/helper failure happens FIRST, preserving thumbnails!
+		const job = cleaner.startApply(["thumbnails", "journal_vacuum"], {
+			expectedHash: previewHash,
+		});
+		await Bun.sleep(50);
+		expect(db.getJob(job.jobId)?.status).toBe("failed");
+		expect(db.getJob(job.jobId)?.errorCode).toBe("HelperNotInstalled");
+		expect(existsSync(join(thumbDir, "keep-me.png"))).toBe(true);
+	});
+
+	test("startApply throws typed confirmLargeCrossFs meta synchronously for >1 GB cross-fs downloads", async () => {
+		const downloadsDir = join(env.homeDir, "Downloads");
+		mkdirSync(downloadsDir, { recursive: true });
+		const oldLargeFile = join(downloadsDir, "old-distro.iso");
+		writeFileSync(oldLargeFile, "old-iso-payload");
+		const oldLargeCanonical = realpathSync(oldLargeFile);
+		const expectedBytes = 1_500_000_000;
+
+		const futureEnv: CleanerEnvironment = {
+			...env,
+			nowMs: () => Date.now() + 91 * 24 * 60 * 60 * 1000,
+		};
+
+		const crossFsTrash = new TrashService(db, bus, {
+			lstat: (targetPath) => {
+				const st = lstatSync(targetPath);
+				if (targetPath === oldLargeCanonical) {
+					return {
+						dev: Number(st.dev) + 1,
+						ino: Number(st.ino),
+						mode: Number(st.mode),
+						blocks: 0,
+						size: expectedBytes,
+						isSymbolicLink: () => false,
+						isDirectory: () => false,
+					};
+				}
+				return st;
+			},
+			availableBytes: () => 10_000_000_000,
+		});
+
+		const caps: SystemCapabilities = {
+			distroId: "fedora",
+			distroName: "Fedora",
+			distroFamily: "fedora",
+			packageManagers: [],
+			snapshotTools: [],
+			isImmutableOs: false,
+			hasSystemd: false,
+			hasPolkitAgent: false,
+			hasHelperInstalled: false,
+			hasFwupd: false,
+			hasPkexec: false,
+			hasJournalctl: false,
+			hasSensors: false,
+			mounts: [],
+			excludedMounts: [],
+		};
+
+		const cleaner = new CleanerService({
+			supervisor,
+			db,
+			runner: createMockRunner(),
+			privilegeSession: new PrivilegeSessionManager(bus),
+			trashService: crossFsTrash,
+			getCapabilities: () => caps,
+			env: futureEnv,
+		});
+
+		const { previewHash } = await cleaner.runPreviewNow();
+
+		let caught: unknown;
+		try {
+			cleaner.startApply(["downloads_old"], { expectedHash: previewHash });
+		} catch (error) {
+			caught = error;
+		}
+
+		expect(caught).toBeInstanceOf(AppError);
+		const appErr = caught as AppError;
+		expect(appErr.code).toBe("ValidationError");
+		expect(appErr.details).toBeUndefined();
+		expect(appErr.recoverable).toBe(true);
+		expect(appErr.meta).toEqual({
+			kind: "confirmLargeCrossFs",
+			crossFsBytes: expectedBytes,
+		});
+		expect(db.listJobs()).toHaveLength(0);
+
+		const submitted = cleaner.startApply(["downloads_old"], {
+			expectedHash: previewHash,
+			confirmLargeCrossFs: true,
+		});
+		await Bun.sleep(40);
+		expect(db.getJob(submitted.jobId)?.status).toBe("succeeded");
+	});
+
+	test("scans sandboxed varCacheRoot and delegates journal/orphan probes to platform helpers", async () => {
+		const dnfCache = join(sandboxDir, "var", "cache", "dnf");
+		mkdirSync(dnfCache, { recursive: true });
+		const rpmPath = join(dnfCache, "pkg.rpm");
+		writeFileSync(rpmPath, "x".repeat(4096));
+		const st = lstatSync(rpmPath);
+		const expectedCacheBytes = Number(st.blocks) * 512 || Number(st.size);
+
+		const sandboxEnv: CleanerEnvironment = {
+			...env,
+			varCacheRoot: join(sandboxDir, "var", "cache"),
+		};
+
+		const runner: CommandRunner = {
+			hasBinary: (bin) => bin === "dnf",
+			async run(argv) {
+				if (argv[0] === "journalctl" && argv[1] === "--disk-usage") {
+					return {
+						exitCode: 0,
+						stdout:
+							"Archived and active journals take up 64.0M in the file system.\n",
+						stderr: "",
+					};
+				}
+				if (argv[0] === "dnf" && argv[1] === "autoremove") {
+					return {
+						exitCode: 0,
+						stdout: [
+							"Removing unused dependencies:",
+							" orphan-alpha x86_64 1.0-1 fedora 120 k",
+							" orphan-beta x86_64 2.0-1 fedora 80 k",
+							"Transaction Summary",
+						].join("\n"),
+						stderr: "",
+					};
+				}
+				return { exitCode: 1, stdout: "", stderr: "" };
+			},
+			async stream() {
+				return { exitCode: 1, stdout: "", stderr: "" };
+			},
+		};
+
+		const caps: SystemCapabilities = {
+			distroId: "fedora",
+			distroName: "Fedora",
+			distroFamily: "fedora",
+			packageManagers: ["dnf"],
+			snapshotTools: [],
+			isImmutableOs: false,
+			hasSystemd: true,
+			hasPolkitAgent: true,
+			hasHelperInstalled: false,
+			hasFwupd: false,
+			hasPkexec: false,
+			hasJournalctl: true,
+			hasSensors: false,
+			mounts: [],
+			excludedMounts: [],
+		};
+
+		const cleaner = new CleanerService({
+			supervisor,
+			db,
+			runner,
+			privilegeSession: new PrivilegeSessionManager(bus),
+			trashService,
+			getCapabilities: () => caps,
+			env: sandboxEnv,
+		});
+
+		const { items } = await cleaner.runPreviewNow();
+		const pkgCache = items.find((i) => i.id === "pkg_cache_old");
+		const journal = items.find((i) => i.id === "journal_vacuum");
+		const orphans = items.find((i) => i.id === "pkg_orphans");
+
+		expect(pkgCache?.estimatedBytes).toBe(expectedCacheBytes);
+		expect(pkgCache?.defaultChecked).toBe(true);
+		expect(journal?.estimatedBytes).toBe(64 * 1024 * 1024);
+		expect(orphans?.expectedPackages).toEqual(["orphan-alpha", "orphan-beta"]);
+	});
+
+	test("persists preview snapshot across new CleanerService instance and plans safe targets", async () => {
+		const thumbDir = join(env.xdgCacheHome, "thumbnails");
+		mkdirSync(thumbDir, { recursive: true });
+		writeFileSync(join(thumbDir, "persist.png"), "thumb-data");
+
+		const dnfCache = join(sandboxDir, "var", "cache", "dnf");
+		mkdirSync(dnfCache, { recursive: true });
+		writeFileSync(join(dnfCache, "cached.rpm"), "rpm-data");
+
+		const sandboxEnv: CleanerEnvironment = {
+			...env,
+			varCacheRoot: join(sandboxDir, "var", "cache"),
+		};
+
+		const caps: SystemCapabilities = {
+			distroId: "fedora",
+			distroName: "Fedora",
+			distroFamily: "fedora",
+			packageManagers: ["dnf"],
+			snapshotTools: [],
+			isImmutableOs: false,
+			hasSystemd: false,
+			hasPolkitAgent: false,
+			hasHelperInstalled: false,
+			hasFwupd: false,
+			hasPkexec: false,
+			hasJournalctl: false,
+			hasSensors: false,
+			mounts: [],
+			excludedMounts: [],
+		};
+
+		const cleaner1 = new CleanerService({
+			supervisor,
+			db,
+			runner: createMockRunner(),
+			privilegeSession: new PrivilegeSessionManager(bus),
+			trashService,
+			getCapabilities: () => caps,
+			env: sandboxEnv,
+		});
+
+		const first = await cleaner1.runPreviewNow();
+		expect(db.countScanSnapshots("cleaner-preview", "system")).toBe(1);
+
+		const cleaner2 = new CleanerService({
+			supervisor,
+			db,
+			runner: createMockRunner(),
+			privilegeSession: new PrivilegeSessionManager(bus),
+			trashService,
+			getCapabilities: () => caps,
+			env: sandboxEnv,
+		});
+
+		expect(cleaner2.getLatestPreview()).toEqual(first);
+		const planned = planSafeTargets(first.items, caps);
+		expect(planned.unprivilegedIds).toEqual(["thumbnails"]);
+		expect(planned.privilegedIds).toEqual(["pkg_cache_old"]);
+		expect(cleaner2.getOneTapSafeTargets(first.items)).toEqual(planned);
+
+		const job = cleaner2.startApply(["thumbnails"], {
+			expectedHash: first.previewHash,
+		});
+		await Bun.sleep(40);
+		expect(db.getJob(job.jobId)?.status).toBe("succeeded");
+		expect(existsSync(join(thumbDir, "persist.png"))).toBe(false);
+	});
+
+	test("cancels mid-journal_vacuum via runJobTask and stops before thumbnails delete", async () => {
+		const thumbDir = join(env.xdgCacheHome, "thumbnails");
+		mkdirSync(thumbDir, { recursive: true });
+		const keepFile = join(thumbDir, "keep-on-cancel.png");
+		writeFileSync(keepFile, "keep-thumb");
+
+		const sentActions: string[] = [];
+		let resolveStarted!: () => void;
+		const journalStarted = new Promise<void>((r) => {
+			resolveStarted = r;
+		});
+
+		const transport: HelperTransport = {
+			async spawn(): Promise<HelperProcessHandle> {
+				let frameCb: ((f: Record<string, unknown>) => void) | undefined;
+				setTimeout(() => {
+					frameCb?.({ type: "ready", protocol: 1, mode: "session", pid: 7001 });
+				}, 5);
+				return {
+					sendLine: (line) => {
+						const req = JSON.parse(line) as {
+							id: string;
+							action: string;
+							target_id?: string;
+						};
+						sentActions.push(req.action);
+						if (req.action === "shutdown") return;
+						if (req.action === "journal_vacuum") {
+							frameCb?.({
+								type: "phase",
+								id: req.id,
+								phase: "preparing",
+								cancel_mode: "immediate",
+							});
+							resolveStarted();
+						} else if (req.action === "cancel" && req.target_id) {
+							frameCb?.({
+								type: "error",
+								id: req.target_id,
+								code: "Cancelled",
+								message: "Journal vacuum cancelled",
+							});
+						}
+					},
+					onFrame: (cb) => {
+						frameCb = cb;
+					},
+					onExit: () => {},
+					close: () => {},
+				};
+			},
+		};
+
+		const privMgr = new PrivilegeSessionManager(bus, transport);
+		privMgr.configure({
+			helperInstalled: true,
+			helperPath: "/usr/lib/prune/prune-helper-session",
+			polkitAgentDetected: true,
+			leaseTimeout: "after-task",
+		});
+
+		const runner: CommandRunner = {
+			hasBinary: () => false,
+			async run(argv) {
+				if (argv[0] === "journalctl" && argv[1] === "--disk-usage") {
+					return {
+						exitCode: 0,
+						stdout:
+							"Archived and active journals take up 128.0M in the file system.\n",
+						stderr: "",
+					};
+				}
+				return { exitCode: 1, stdout: "", stderr: "" };
+			},
+			async stream() {
+				return { exitCode: 1, stdout: "", stderr: "" };
+			},
+		};
+
+		const caps: SystemCapabilities = {
+			distroId: "fedora",
+			distroName: "Fedora",
+			distroFamily: "fedora",
+			packageManagers: [],
+			snapshotTools: [],
+			isImmutableOs: false,
+			hasSystemd: true,
+			hasPolkitAgent: true,
+			hasHelperInstalled: true,
+			helperPath: "/usr/lib/prune/prune-helper-session",
+			hasFwupd: false,
+			hasPkexec: true,
+			hasJournalctl: true,
+			hasSensors: false,
+			mounts: [],
+			excludedMounts: [],
+		};
+
+		const cleaner = new CleanerService({
+			supervisor,
+			db,
+			runner,
+			privilegeSession: privMgr,
+			trashService,
+			getCapabilities: () => caps,
+			env,
+		});
+
+		const { previewHash } = await cleaner.runPreviewNow();
+		const job = cleaner.startApply(["thumbnails", "journal_vacuum"], {
+			expectedHash: previewHash,
+		});
+
+		await Promise.race([
+			journalStarted,
+			Bun.sleep(500).then(() => {
+				throw new Error("Timed out waiting for journal_vacuum start");
+			}),
+		]);
+		await supervisor.cancelJob(job.jobId);
+		await Bun.sleep(40);
+
+		expect(sentActions).toContain("journal_vacuum");
+		expect(sentActions).toContain("cancel");
+		expect(db.getJob(job.jobId)?.status).toBe("cancelled");
+		expect(existsSync(keepFile)).toBe(true);
+	});
+
+	test("defers cancel via ctx.deferCancel() when helper enters commit-guarded phase", async () => {
+		const dnfCache = join(sandboxDir, "var", "cache", "dnf");
+		mkdirSync(dnfCache, { recursive: true });
+		writeFileSync(join(dnfCache, "pkg.rpm"), "x".repeat(4096));
+
+		const sandboxEnv: CleanerEnvironment = {
+			...env,
+			varCacheRoot: join(sandboxDir, "var", "cache"),
+		};
+
+		let activeCleanId: string | null = null;
+		let frameEmitter: ((f: Record<string, unknown>) => void) | undefined;
+		let resolveStarted!: () => void;
+		const cleanStarted = new Promise<void>((r) => {
+			resolveStarted = r;
+		});
+		let resolveDeferred!: () => void;
+		const deferredSent = new Promise<void>((r) => {
+			resolveDeferred = r;
+		});
+
+		const transport: HelperTransport = {
+			async spawn(): Promise<HelperProcessHandle> {
+				setTimeout(() => {
+					frameEmitter?.({
+						type: "ready",
+						protocol: 1,
+						mode: "session",
+						pid: 7002,
+					});
+				}, 5);
+				return {
+					sendLine: (line) => {
+						const req = JSON.parse(line) as {
+							id: string;
+							action: string;
+							target_id?: string;
+						};
+						if (req.action === "shutdown") return;
+						if (req.action === "pkg_clean_cache") {
+							activeCleanId = req.id;
+							frameEmitter?.({
+								type: "phase",
+								id: req.id,
+								phase: "preparing",
+								cancel_mode: "immediate",
+							});
+							resolveStarted();
+						} else if (req.action === "cancel" && req.target_id) {
+							frameEmitter?.({
+								type: "cancel_deferred",
+								id: req.target_id,
+							});
+							resolveDeferred();
+						}
+					},
+					onFrame: (cb) => {
+						frameEmitter = cb;
+					},
+					onExit: () => {},
+					close: () => {},
+				};
+			},
+		};
+
+		const privMgr = new PrivilegeSessionManager(bus, transport);
+		privMgr.configure({
+			helperInstalled: true,
+			helperPath: "/usr/lib/prune/prune-helper-session",
+			polkitAgentDetected: true,
+			leaseTimeout: "after-task",
+		});
+
+		const caps: SystemCapabilities = {
+			distroId: "fedora",
+			distroName: "Fedora",
+			distroFamily: "fedora",
+			packageManagers: ["dnf"],
+			snapshotTools: [],
+			isImmutableOs: false,
+			hasSystemd: true,
+			hasPolkitAgent: true,
+			hasHelperInstalled: true,
+			helperPath: "/usr/lib/prune/prune-helper-session",
+			hasFwupd: false,
+			hasPkexec: true,
+			hasJournalctl: false,
+			hasSensors: false,
+			mounts: [],
+			excludedMounts: [],
+		};
+
+		const cleaner = new CleanerService({
+			supervisor,
+			db,
+			runner: createMockRunner(),
+			privilegeSession: privMgr,
+			trashService,
+			getCapabilities: () => caps,
+			env: sandboxEnv,
+		});
+
+		const { previewHash } = await cleaner.runPreviewNow();
+		const job = cleaner.startApply(["pkg_cache_old"], {
+			expectedHash: previewHash,
+		});
+
+		await Promise.race([
+			cleanStarted,
+			Bun.sleep(500).then(() => {
+				throw new Error("Timed out waiting for pkg_clean_cache start");
+			}),
+		]);
+		await supervisor.cancelJob(job.jobId);
+
+		await Promise.race([
+			deferredSent,
+			Bun.sleep(250).then(() => {
+				throw new Error("Timed out waiting for cancel_deferred");
+			}),
+		]);
+		await Bun.sleep(15);
+
+		expect(db.getJob(job.jobId)?.status).toBe("running");
+		expect(db.getJob(job.jobId)?.cancelMode).toBe("commit-guarded");
+		await expect(supervisor.cancelJob(job.jobId)).rejects.toMatchObject({
+			code: "CommitGuarded",
+		});
+
+		frameEmitter?.({
+			type: "result",
+			id: activeCleanId,
+			ok: true,
+			data: { exitCode: 0 },
+		});
+		await Bun.sleep(40);
+		expect(db.getJob(job.jobId)?.status).toBe("succeeded");
+	});
+});

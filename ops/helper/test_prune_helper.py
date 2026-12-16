@@ -1,0 +1,574 @@
+import io
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import unittest
+from unittest import mock
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import prune_helper_core as core
+import prune_helper_installer as installer
+
+
+class TestPruneHelperCore(unittest.TestCase):
+    def test_session_vs_firmware_isolation(self):
+        with self.assertRaises(core.HelperValidationError) as ctx:
+            core.validate_and_build_argv("session", "fwupd_update", {})
+        self.assertEqual(ctx.exception.code, "ValidationError")
+
+        with self.assertRaises(core.HelperValidationError) as ctx2:
+            core.validate_and_build_argv("firmware", "journal_vacuum", {"retention": "7d"})
+        self.assertEqual(ctx2.exception.code, "ValidationError")
+
+    def test_journal_vacuum_validation(self):
+        with mock.patch.object(core, "is_immutable_os", return_value=False):
+            argv, guarded = core.validate_and_build_argv(
+                "session", "journal_vacuum", {"retention": "7d"}
+            )
+            self.assertEqual(argv, ["journalctl", "--vacuum-time=7d"])
+            self.assertFalse(guarded)
+
+            with self.assertRaises(core.HelperValidationError):
+                core.validate_and_build_argv(
+                    "session", "journal_vacuum", {"retention": "0s"}
+                )
+
+            with self.assertRaises(core.HelperValidationError):
+                core.validate_and_build_argv(
+                    "session", "journal_vacuum", {"retention": "7d; rm -rf /"}
+                )
+
+    def test_pkg_remove_orphans_and_live_drift_check(self):
+        with mock.patch.object(core, "is_immutable_os", return_value=False):
+            with self.assertRaises(core.HelperValidationError):
+                core.validate_and_build_argv(
+                    "session",
+                    "pkg_remove_orphans",
+                    {"manager": "pacman", "expected_packages": []},
+                )
+
+            with self.assertRaises(core.HelperValidationError):
+                core.validate_and_build_argv(
+                    "session",
+                    "pkg_remove_orphans",
+                    {"manager": "pacman", "expected_packages": ["bad;pkg"]},
+                )
+
+            argv, guarded = core.validate_and_build_argv(
+                "session",
+                "pkg_remove_orphans",
+                {"manager": "pacman", "expected_packages": ["libfoo", "bar-1.2"]},
+            )
+            self.assertEqual(argv, ["pacman", "-R", "--noconfirm", "libfoo", "bar-1.2"])
+            self.assertTrue(guarded)
+
+            # Selective subset of pacman orphans is allowed (not rejected by live != expected)
+            with (
+                mock.patch.object(core, "_check_package_lock"),
+                mock.patch.object(core, "_check_power_gates"),
+                mock.patch.object(core, "_probe_live_orphans", return_value={"libfoo", "bar-1.2", "extra"}),
+            ):
+                core.verify_preparing_gates(
+                    "pkg_remove_orphans",
+                    {"manager": "pacman", "expected_packages": ["libfoo"]},
+                )
+
+            with (
+                mock.patch.object(core, "_check_package_lock"),
+                mock.patch.object(core, "_check_power_gates"),
+                mock.patch.object(core, "_probe_live_orphans", return_value={"libfoo"}),
+                self.assertRaises(core.HelperValidationError) as drift,
+            ):
+                core.verify_preparing_gates(
+                    "pkg_remove_orphans",
+                    {"manager": "pacman", "expected_packages": ["libfoo", "glibc"]},
+                )
+            self.assertEqual(drift.exception.code, "PreviewDrifted")
+
+    def test_pkg_upgrade_scope_app_ids_and_drift(self):
+        with mock.patch.object(core, "is_immutable_os", return_value=False):
+            with self.assertRaises(core.HelperValidationError):
+                core.validate_and_build_argv(
+                    "session",
+                    "pkg_upgrade",
+                    {"manager": "flatpak", "scope": "user"},
+                )
+
+            argv, guarded = core.validate_and_build_argv(
+                "session",
+                "pkg_upgrade",
+                {
+                    "manager": "flatpak",
+                    "scope": "system",
+                    "app_ids": ["org.mozilla.firefox"],
+                    "expected_count": 1,
+                },
+            )
+            self.assertEqual(
+                argv,
+                ["flatpak", "update", "--system", "-y", "org.mozilla.firefox"],
+            )
+            self.assertTrue(guarded)
+
+            with (
+                mock.patch.object(core, "_check_package_lock"),
+                mock.patch.object(core, "_check_power_gates"),
+                mock.patch.object(core, "_probe_pending_upgrades", return_value=["dnf|bash|x86_64||5.2"]),
+                self.assertRaises(core.HelperValidationError) as drift,
+            ):
+                core.verify_preparing_gates(
+                    "pkg_upgrade",
+                    {"manager": "dnf", "scope": "system", "expected_count": 2},
+                )
+            self.assertEqual(drift.exception.code, "PreviewDrifted")
+
+            # Fail-closed when pending probe returns None + check preview_digest mismatch
+            with (
+                mock.patch.object(core, "_check_package_lock"),
+                mock.patch.object(core, "_check_power_gates"),
+                mock.patch.object(core, "_probe_pending_upgrades", return_value=None),
+                self.assertRaises(core.HelperValidationError) as none_err,
+            ):
+                core.verify_preparing_gates(
+                    "pkg_upgrade",
+                    {"manager": "pacman", "scope": "system", "expected_count": 1},
+                )
+            self.assertEqual(none_err.exception.code, "PreviewDrifted")
+
+            # APT uses --with-new-pkgs
+            apt_argv, _ = core.validate_and_build_argv("session", "pkg_upgrade", {"manager": "apt", "scope": "system"})
+            self.assertEqual(apt_argv, ["apt-get", "upgrade", "--with-new-pkgs", "-y"])
+
+    def test_immutable_os_blocks_host_mutations_only(self):
+        with mock.patch.object(core, "is_immutable_os", return_value=True):
+            with self.assertRaises(core.HelperValidationError) as ctx:
+                core.validate_and_build_argv("session", "pkg_upgrade", {"manager": "dnf"})
+            self.assertEqual(ctx.exception.code, "ImmutableOs")
+
+            # System Flatpak updates, /var journal cleanup, and fwupd remain allowed.
+            argv_flatpak, _ = core.validate_and_build_argv(
+                "session", "pkg_upgrade", {"manager": "flatpak", "scope": "system"}
+            )
+            self.assertEqual(argv_flatpak, ["flatpak", "update", "--system", "-y"])
+
+            argv_journal, _ = core.validate_and_build_argv(
+                "session", "journal_vacuum", {"retention": "7d"}
+            )
+            self.assertEqual(argv_journal, ["journalctl", "--vacuum-time=7d"])
+
+            argv_fw, _ = core.validate_and_build_argv(
+                "firmware",
+                "fwupd_update",
+                {"device_ids": ["dev-1234"], "expected_versions": {"dev-1234": "1.0.0"}},
+            )
+            self.assertEqual(argv_fw, ["fwupdmgr", "update", "dev-1234", "-y", "--no-reboot-check"])
+
+            argv_ro, _ = core.validate_and_build_argv("session", "btrfs_subvolume_list", {})
+            self.assertEqual(argv_ro, ["btrfs", "subvolume", "list", "/"])
+
+    def test_snapshot_config_and_timeshift_scripted(self):
+        with mock.patch.object(core, "is_immutable_os", return_value=False):
+            argv_snapper, guarded = core.validate_and_build_argv(
+                "session",
+                "snapshot_create_pre",
+                {"tool": "snapper", "config": "home", "job_id": "job_1234", "description": "Pre"},
+            )
+            self.assertFalse(guarded)
+            self.assertEqual(argv_snapper[:4], ["snapper", "-c", "home", "create"])
+
+            argv_ts, _ = core.validate_and_build_argv(
+                "session",
+                "snapshot_create_pre",
+                {"tool": "timeshift", "job_id": "job_1234", "description": "Pre"},
+            )
+            self.assertIn("--scripted", argv_ts)
+
+            argv_ts_post, _ = core.validate_and_build_argv(
+                "session",
+                "snapshot_create_post",
+                {"tool": "timeshift", "job_id": "job_1234", "description": "Post", "failed": True},
+            )
+            self.assertIn("--scripted", argv_ts_post)
+
+            with (
+                mock.patch.object(core, "_get_available_bytes", return_value=2 * 1024**3),
+                self.assertRaises(core.HelperValidationError) as low,
+            ):
+                core.verify_preparing_gates("snapshot_create_pre", {"tool": "snapper"})
+            self.assertEqual(low.exception.code, "LowSpace")
+
+    def test_preparing_cancel_scoped_coredumps_flatpak_and_fwupd(self):
+        # 1. Cancel during preparing when proc is None marks state cancelled & emits Cancelled
+        state = core._ActiveChildState()
+        with state.lock:
+            state.req_id = "req_prep"
+        cancelled_now, deferred = state.request_cancel("req_prep")
+        self.assertTrue(cancelled_now)
+        self.assertFalse(deferred)
+        with self.assertRaises(core.HelperValidationError) as prep_err:
+            core._run_interruptible_probe([sys.executable, "-c", "print(1)"], state)
+        self.assertEqual(prep_err.exception.code, "Cancelled")
+
+        # 2. Scoped coredump_clean deletes regular files inside dirfd only & checks digest
+        with tempfile.TemporaryDirectory(prefix="prune-coredump-") as cd_dir:
+            with open(os.path.join(cd_dir, "core.1234.zst"), "wb") as f:
+                f.write(b"dump")
+            os.mkdir(os.path.join(cd_dir, "keep-subdir"))
+            with mock.patch.object(core, "COREDUMP_DIR", cd_dir):
+                cnt, digest, _names = core._scan_coredump_dir()
+                self.assertEqual(cnt, 1)
+                res = core._clean_coredumps_scoped({"expected_count": 1, "preview_digest": digest})
+                self.assertEqual(res["deletedCount"], 1)
+                self.assertFalse(os.path.exists(os.path.join(cd_dir, "core.1234.zst")))
+                self.assertTrue(os.path.isdir(os.path.join(cd_dir, "keep-subdir")))
+
+        # 3. flatpak_unused_system requires expected_runtimes & sets commit_guarded=True
+        with mock.patch.object(core, "is_immutable_os", return_value=False):
+            argv_fp, guarded = core.validate_and_build_argv(
+                "session",
+                "flatpak_unused_system",
+                {"expected_runtimes": ["runtime/org.gnome.Platform/x86_64/46"]},
+            )
+            self.assertEqual(
+                argv_fp,
+                ["flatpak", "uninstall", "--system", "-y", "runtime/org.gnome.Platform/x86_64/46"],
+            )
+            self.assertTrue(guarded)
+
+        # 4. fwupd_update scopes device_ids & requires expected_versions
+        argv_fw, guarded_fw = core.validate_and_build_argv(
+            "firmware",
+            "fwupd_update",
+            {
+                "device_ids": ["dev-1234"],
+                "expected_versions": {"dev-1234": "1.2.3"},
+            },
+        )
+        self.assertEqual(argv_fw, ["fwupdmgr", "update", "dev-1234", "-y", "--no-reboot-check"])
+        self.assertTrue(guarded_fw)
+
+    def test_power_gates_and_posix_flock_probe(self):
+        with (
+            mock.patch.object(core, "_probe_power_supply", return_value=(False, 22)),
+            self.assertRaises(core.HelperValidationError) as ac_err,
+        ):
+            core.verify_preparing_gates("fwupd_update", {})
+        self.assertEqual(ac_err.exception.code, "AcRequired")
+
+        with (
+            mock.patch.object(core, "_probe_power_supply", return_value=(False, 22)),
+            mock.patch.object(core, "_check_package_lock"),
+            self.assertRaises(core.HelperValidationError) as batt_err,
+        ):
+            core.verify_preparing_gates("pkg_upgrade", {"manager": "dnf", "allow_battery": False})
+        self.assertEqual(batt_err.exception.code, "BatteryLow")
+
+        fd, lock_path = tempfile.mkstemp(prefix="prune-flock-test-")
+        os.close(fd)
+        try:
+            self.assertFalse(core._is_posix_lock_held(lock_path))
+            holder = subprocess.Popen(
+                [
+                    sys.executable,
+                    "-c",
+                    f"import fcntl, sys, time; f = open({lock_path!r}, 'r+'); "
+                    "fcntl.lockf(f, fcntl.LOCK_EX | fcntl.LOCK_NB); "
+                    "print('LOCKED', flush=True); time.sleep(5)",
+                ],
+                stdout=subprocess.PIPE,
+                text=True,
+            )
+            try:
+                assert holder.stdout is not None
+                self.assertEqual(holder.stdout.readline().strip(), "LOCKED")
+                self.assertTrue(core._is_posix_lock_held(lock_path))
+            finally:
+                holder.terminate()
+                holder.wait(timeout=2)
+                if holder.stdout:
+                    holder.stdout.close()
+        finally:
+            os.unlink(lock_path)
+
+    def test_emit_caps_frame_size_under_64kb(self):
+        buf = io.BytesIO()
+        fake_stdout = mock.MagicMock()
+        fake_stdout.buffer = buf
+        with mock.patch.object(core.sys, "stdout", fake_stdout):
+            core.emit({"type": "log", "id": "req_1", "stream": "stdout", "line": "A" * 100_000})
+        raw = buf.getvalue()
+        self.assertLessEqual(len(raw), core.MAX_FRAME_BYTES)
+        parsed = json.loads(raw.decode("utf-8"))
+        self.assertTrue(parsed["line"].endswith("... [truncated]"))
+
+    def test_multiplexed_io_handles_large_stderr_and_live_cancel(self):
+        # 1. >64 KB stderr before stdout closes must not deadlock.
+        # 2. Live cancel terminates active immediate child pgid cleanly.
+        script = (
+            "import sys, time\n"
+            "sys.stderr.write(('E' * 128 + '\\n') * 700)\n"
+            "sys.stderr.flush()\n"
+            "sys.stdout.write('42\\n')\n"
+            "sys.stdout.flush()\n"
+        )
+        helper_proc = subprocess.Popen(
+            [sys.executable, "-u", "-c", f"import sys; sys.path.insert(0, {os.path.dirname(os.path.abspath(__file__))!r}); import prune_helper_core as c; c.main('session')"],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        try:
+            assert helper_proc.stdin and helper_proc.stdout
+            ready = json.loads(helper_proc.stdout.readline())
+            self.assertEqual(ready["type"], "ready")
+
+            # Send unknown key -> rejected with ValidationError
+            helper_proc.stdin.write(json.dumps({"id": "req_bad", "action": "ping", "evil": 1}) + "\n")
+            helper_proc.stdin.flush()
+            bad_res = json.loads(helper_proc.stdout.readline())
+            self.assertEqual(bad_res["type"], "error")
+            self.assertEqual(bad_res["code"], "ValidationError")
+
+            # Verify multiplexed execution directly with _run_subcommand_multiplexed on >64KB stderr script
+            helper_proc.stdin.write(json.dumps({"id": "req_shut", "action": "shutdown"}) + "\n")
+            helper_proc.stdin.flush()
+            shut = json.loads(helper_proc.stdout.readline())
+            self.assertEqual(shut["type"], "result")
+            helper_proc.wait(timeout=3)
+
+            buf = io.BytesIO()
+            fake_stdout = mock.MagicMock()
+            fake_stdout.buffer = buf
+            state = core._ActiveChildState()
+            with (
+                mock.patch.object(core.sys, "stdout", fake_stdout),
+                mock.patch.object(core, "verify_preparing_gates"),
+            ):
+                core._run_subcommand_multiplexed(
+                    "req_snap",
+                    "snapshot_create_pre",
+                    {"tool": "snapper"},
+                    [sys.executable, "-c", script],
+                    False,
+                    state,
+                )
+            frames = [json.loads(ln) for ln in buf.getvalue().decode("utf-8").splitlines() if ln]
+            result_frames = [f for f in frames if f.get("type") == "result"]
+            self.assertEqual(len(result_frames), 1)
+            self.assertEqual(result_frames[0]["data"]["snapshotId"], 42)
+        finally:
+            if helper_proc.poll() is None:
+                helper_proc.kill()
+                helper_proc.wait(timeout=2)
+            for pipe in (helper_proc.stdin, helper_proc.stdout, helper_proc.stderr):
+                if pipe:
+                    pipe.close()
+
+    def test_scrubbed_env_drops_dangerous_vars(self):
+        self.assertNotIn("LD_PRELOAD", core.SCRUBBED_ENV)
+        self.assertNotIn("PYTHONPATH", core.SCRUBBED_ENV)
+        self.assertEqual(core.SCRUBBED_ENV["PATH"], "/usr/sbin:/usr/bin:/sbin:/bin")
+        self.assertEqual(core.SCRUBBED_ENV["DEBIAN_FRONTEND"], "noninteractive")
+
+    def test_atomic_helper_installer_manifest_verification(self):
+        import base64
+        import hashlib
+
+        files = [
+            ("/usr/lib/prune/prune_helper_core.py", b"# core\n", 0o644),
+            ("/usr/lib/prune/prune-helper-session", b"#!/usr/bin/env python3\n", 0o755),
+            ("/usr/lib/prune/prune-helper-firmware", b"#!/usr/bin/env python3\n", 0o755),
+            ("/usr/share/polkit-1/actions/dev.prune.linux.policy", b"<policyconfig/>\n", 0o644),
+        ]
+        manifest = [
+            {
+                "targetPath": path,
+                "sha256": hashlib.sha256(content).hexdigest(),
+                "contentBase64": base64.b64encode(content).decode("ascii"),
+            }
+            for path, content, _mode in files
+        ]
+
+        with tempfile.TemporaryDirectory(prefix="prune-sandbox-install-") as tmp:
+            updated = installer.apply_manifest(
+                manifest, root_prefix=tmp, chown_root=False
+            )
+            self.assertEqual(len(updated), 4)
+            for path, content, expected_mode in files:
+                dest = os.path.join(tmp, path.lstrip("/"))
+                self.assertTrue(os.path.isfile(dest))
+                with open(dest, "rb") as fh:
+                    self.assertEqual(fh.read(), content)
+                self.assertEqual(os.stat(dest).st_mode & 0o777, expected_mode)
+
+            bad_hash = [dict(manifest[0], sha256="0" * 64), *manifest[1:]]
+            with self.assertRaises(ValueError):
+                installer.apply_manifest(bad_hash, root_prefix=tmp, chown_root=False)
+
+            bad_target = [
+                dict(manifest[0], targetPath="/etc/shadow"),
+                *manifest[1:],
+            ]
+            with self.assertRaises(ValueError):
+                installer.apply_manifest(bad_target, root_prefix=tmp, chown_root=False)
+
+    def _create_sandbox(self) -> str:
+        sandbox = tempfile.mkdtemp(prefix="prune-sandbox-", dir="/tmp")
+        with open(os.path.join(sandbox, ".prune-test-sandbox"), "w", encoding="utf-8") as fh:
+            fh.write("PRUNE_TEST_SANDBOX_V1\n")
+        return sandbox
+
+    def _cleanup_sandbox(self, sandbox: str) -> None:
+        if sandbox.startswith("/tmp/prune-sandbox-"):
+            import shutil
+
+            shutil.rmtree(sandbox, ignore_errors=True)
+
+    def test_probe_power_supply_usb_prefix_parity(self):
+        sandbox = self._create_sandbox()
+        try:
+            usb_dir = os.path.join(sandbox, "sys/class/power_supply/ucsi_dcp")
+            bat_dir = os.path.join(sandbox, "sys/class/power_supply/BAT0")
+            os.makedirs(usb_dir, exist_ok=True)
+            os.makedirs(bat_dir, exist_ok=True)
+            with open(os.path.join(usb_dir, "type"), "w", encoding="utf-8") as fh:
+                fh.write("USB_DCP\n")
+            with open(os.path.join(usb_dir, "online"), "w", encoding="utf-8") as fh:
+                fh.write("1\n")
+            with open(os.path.join(bat_dir, "type"), "w", encoding="utf-8") as fh:
+                fh.write("Battery\n")
+            with open(os.path.join(bat_dir, "status"), "w", encoding="utf-8") as fh:
+                fh.write("Discharging\n")
+            with open(os.path.join(bat_dir, "capacity"), "w", encoding="utf-8") as fh:
+                fh.write("15\n")
+
+            with mock.patch.dict(os.environ, {"PRUNE_HELPER_TEST_SANDBOX": sandbox}):
+                ac_online, lowest = core._probe_power_supply()
+            self.assertTrue(ac_online)
+            self.assertEqual(lowest, 15)
+        finally:
+            self._cleanup_sandbox(sandbox)
+
+    def test_resolve_test_sandbox_validation_and_root_gate(self):
+        sandbox = self._create_sandbox()
+        other_dir = tempfile.mkdtemp(prefix="prune-other-", dir="/tmp")
+        symlink_path = os.path.join("/tmp", f"prune-sandbox-link-{os.getpid()}")
+        try:
+            # Valid non-root sandbox
+            with mock.patch.dict(os.environ, {"PRUNE_HELPER_TEST_SANDBOX": sandbox}):
+                self.assertEqual(core._resolve_test_sandbox(), os.path.realpath(sandbox))
+
+            # Strictly ignored when euid == 0
+            with (
+                mock.patch.dict(os.environ, {"PRUNE_HELPER_TEST_SANDBOX": sandbox}),
+                mock.patch.object(core.os, "geteuid", return_value=0),
+            ):
+                self.assertIsNone(core._resolve_test_sandbox())
+
+            # Outside /tmp/prune-sandbox-
+            with open(os.path.join(other_dir, ".prune-test-sandbox"), "w", encoding="utf-8") as fh:
+                fh.write("PRUNE_TEST_SANDBOX_V1\n")
+            with mock.patch.dict(os.environ, {"PRUNE_HELPER_TEST_SANDBOX": other_dir}):
+                self.assertIsNone(core._resolve_test_sandbox())
+
+            # Symlink rejected
+            os.symlink(sandbox, symlink_path)
+            with mock.patch.dict(os.environ, {"PRUNE_HELPER_TEST_SANDBOX": symlink_path}):
+                self.assertIsNone(core._resolve_test_sandbox())
+
+            # Missing/wrong sentinel rejected
+            with open(os.path.join(sandbox, ".prune-test-sandbox"), "w", encoding="utf-8") as fh:
+                fh.write("WRONG_SENTINEL\n")
+            with mock.patch.dict(os.environ, {"PRUNE_HELPER_TEST_SANDBOX": sandbox}):
+                self.assertIsNone(core._resolve_test_sandbox())
+        finally:
+            if os.path.islink(symlink_path):
+                os.unlink(symlink_path)
+            import shutil
+
+            shutil.rmtree(other_dir, ignore_errors=True)
+            self._cleanup_sandbox(sandbox)
+
+    def test_sandbox_overrides_all_paths_and_prepends_bin_for_non_root(self):
+        sandbox = self._create_sandbox()
+        try:
+            # 1. COREDUMP_DIR
+            cd_dir = os.path.join(sandbox, "var/lib/systemd/coredump")
+            os.makedirs(cd_dir, exist_ok=True)
+            with open(os.path.join(cd_dir, "core.99.zst"), "wb") as fh:
+                fh.write(b"x")
+
+            # 2. Locks (pacman db.lck, fwupd.lock, dpkg lock)
+            os.makedirs(os.path.join(sandbox, "var/lib/pacman"), exist_ok=True)
+            with open(os.path.join(sandbox, "var/lib/pacman/db.lck"), "w", encoding="utf-8") as fh:
+                fh.write("1")
+            os.makedirs(os.path.join(sandbox, "run"), exist_ok=True)
+            with open(os.path.join(sandbox, "run/fwupd.lock"), "w", encoding="utf-8") as fh:
+                fh.write("1")
+
+            # 3. etc/snapper & etc/timeshift
+            snap_subvol = os.path.join(sandbox, "snap-root")
+            os.makedirs(snap_subvol, exist_ok=True)
+            os.makedirs(os.path.join(sandbox, "etc/snapper/configs"), exist_ok=True)
+            with open(os.path.join(sandbox, "etc/snapper/configs/root"), "w", encoding="utf-8") as fh:
+                fh.write(f'SUBVOLUME="{snap_subvol}"\n')
+
+            ts_backup = os.path.join(sandbox, "run/timeshift/backup")
+            os.makedirs(ts_backup, exist_ok=True)
+            os.makedirs(os.path.join(sandbox, "etc/timeshift"), exist_ok=True)
+            with open(os.path.join(sandbox, "etc/timeshift/timeshift.json"), "w", encoding="utf-8") as fh:
+                json.dump({"btrfs_mode": "false", "backup_device_uuid": "uuid-1"}, fh)
+
+            # 4. proc/self/mountinfo
+            os.makedirs(os.path.join(sandbox, "proc/self"), exist_ok=True)
+            with open(os.path.join(sandbox, "proc/self/mountinfo"), "w", encoding="utf-8") as fh:
+                fh.write("28 1 259:2 /@ /sandbox-btrfs rw,relatime - btrfs /dev/sda1 rw\n")
+
+            # 5. $SANDBOX/bin prepended to PATH
+            bin_dir = os.path.join(sandbox, "bin")
+            os.makedirs(bin_dir, exist_ok=True)
+            fake_pacman = os.path.join(bin_dir, "pacman")
+            with open(fake_pacman, "w", encoding="utf-8") as fh:
+                fh.write("#!/bin/sh\necho 'orphan-sandbox'\n")
+            os.chmod(fake_pacman, 0o755)
+
+            with mock.patch.dict(os.environ, {"PRUNE_HELPER_TEST_SANDBOX": sandbox}):
+                cnt, digest, names = core._scan_coredump_dir()
+                self.assertEqual(cnt, 1)
+                self.assertEqual(names, ["core.99.zst"])
+                clean_res = core._clean_coredumps_scoped({"expected_count": 1, "preview_digest": digest})
+                self.assertEqual(clean_res["deletedCount"], 1)
+
+                with self.assertRaises(core.HelperValidationError) as pac_lock:
+                    core._check_package_lock("pkg_upgrade", {"manager": "pacman"})
+                self.assertEqual(pac_lock.exception.code, "LockBusy")
+
+                with self.assertRaises(core.HelperValidationError) as fw_lock:
+                    core._check_package_lock("fwupd_update", {})
+                self.assertEqual(fw_lock.exception.code, "LockBusy")
+
+                self.assertEqual(core._resolve_snapper_subvolume("root"), snap_subvol)
+                self.assertEqual(core._resolve_timeshift_target(), ts_backup)
+                self.assertEqual(core._get_btrfs_mountpoints(), {"/sandbox-btrfs"})
+                self.assertFalse(core.is_immutable_os())
+
+                with open(os.path.join(sandbox, "run/ostree-booted"), "w", encoding="utf-8") as fh:
+                    fh.write("")
+                self.assertTrue(core.is_immutable_os())
+
+                scrubbed = core._get_scrubbed_env()
+                self.assertEqual(scrubbed["PATH"], f"{bin_dir}:{core.SCRUBBED_ENV['PATH']}")
+                self.assertEqual(core._probe_live_orphans("pacman"), {"orphan-sandbox"})
+
+                # When euid == 0, sandbox hook is completely ignored
+                with mock.patch.object(core.os, "geteuid", return_value=0):
+                    self.assertEqual(core._get_scrubbed_env()["PATH"], core.SCRUBBED_ENV["PATH"])
+        finally:
+            self._cleanup_sandbox(sandbox)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -1,0 +1,10 @@
+[Desktop Entry]
+Version=1.0
+Type=Application
+Name=Prune
+Comment=Manage storage, clean up your system, and manage software updates
+Exec=/usr/bin/prune
+Icon=prune
+Terminal=false
+Categories=System;Utility;
+StartupNotify=true

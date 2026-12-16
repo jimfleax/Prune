@@ -1,0 +1,424 @@
+import { randomUUID } from "node:crypto";
+import { AppError } from "#shared/errors.ts";
+import type {
+	CancelMode,
+	DomainId,
+	JobLane,
+	JobLockScope,
+	JobPhase,
+	JobRecord,
+	JobSubmitResult,
+} from "#shared/schemas/system.ts";
+import type { PruneDatabase } from "./db";
+import type { EngineEventBus } from "./event-bus";
+
+const LANE_CONCURRENCY: Record<JobLane, number> = {
+	telemetry: 1,
+	scan: 1,
+	probe: 2,
+	mutation: 1,
+};
+const MAX_QUEUE_PER_LANE = 10;
+const MAX_LOG_LINES_PER_JOB = 2000;
+
+export interface JobExecutionContext {
+	jobId: string;
+	signal: AbortSignal;
+	setProgress: (pct: number) => void;
+	setPhase: (phase: JobPhase, cancelMode?: CancelMode) => void;
+	deferCancel: () => void;
+	log: (stream: "stdout" | "stderr" | "meta", line: string) => void;
+}
+
+export interface SubmitJobRequest {
+	domain: DomainId;
+	kind: string;
+	lane: JobLane;
+	lockScope?: JobLockScope;
+	dedupeKey?: string;
+	argvPreview?: string[];
+	needsPackageLock?: boolean;
+	priority?: boolean;
+	onCancel?: () => Promise<void> | void;
+	run: (ctx: JobExecutionContext) => Promise<void>;
+}
+
+interface QueuedEntry {
+	record: JobRecord;
+	lockScope: JobLockScope;
+	onCancel?: () => Promise<void> | void;
+	run: (ctx: JobExecutionContext) => Promise<void>;
+}
+
+interface ActiveEntry {
+	record: JobRecord;
+	controller: AbortController;
+	onCancel?: () => Promise<void> | void;
+	logSeq: number;
+	cancelDeferred: boolean;
+}
+
+export class JobSupervisor {
+	private readonly db: PruneDatabase;
+	private readonly bus: EngineEventBus;
+	private readonly queues = new Map<JobLane, QueuedEntry[]>();
+	private readonly active = new Map<string, ActiveEntry>();
+	private readonly runningByLane = new Map<JobLane, Set<string>>();
+	private readonly commitWaiters: Array<() => void> = [];
+
+	constructor(db: PruneDatabase, bus: EngineEventBus) {
+		this.db = db;
+		this.bus = bus;
+		for (const lane of ["telemetry", "scan", "probe", "mutation"] as const) {
+			this.queues.set(lane, []);
+			this.runningByLane.set(lane, new Set());
+		}
+	}
+
+	reconcileOnStartup(): { interruptedJobs: number } {
+		return { interruptedJobs: this.db.interruptStaleJobs() };
+	}
+
+	submit(req: SubmitJobRequest): JobSubmitResult {
+		if (req.dedupeKey) {
+			for (const entry of this.active.values()) {
+				if (entry.record.dedupeKey === req.dedupeKey) {
+					return { jobId: entry.record.id, deduplicated: true };
+				}
+			}
+			for (const q of this.queues.values()) {
+				const match = q.find((item) => item.record.dedupeKey === req.dedupeKey);
+				if (match) {
+					return { jobId: match.record.id, deduplicated: true };
+				}
+			}
+		}
+
+		const queue = this.queues.get(req.lane);
+		if (!queue) {
+			throw new AppError("ValidationError", `Unknown lane: ${req.lane}`);
+		}
+		if (!req.priority && queue.length >= MAX_QUEUE_PER_LANE) {
+			throw new AppError(
+				"QueueFull",
+				`Job queue for '${req.lane}' is full (max ${MAX_QUEUE_PER_LANE})`,
+			);
+		}
+
+		const lockScope: JobLockScope =
+			req.lockScope ?? (req.needsPackageLock ? "pkg-db" : "none");
+		const now = Date.now();
+		const job: JobRecord = {
+			id: `job_${randomUUID()}`,
+			domain: req.domain,
+			kind: req.kind,
+			lane: req.lane,
+			lockScope,
+			status: "queued",
+			cancelMode: "immediate",
+			dedupeKey: req.dedupeKey,
+			progressPct: 0,
+			argvPreview: req.argvPreview ?? [],
+			createdAt: now,
+		};
+
+		this.db.insertJob({ ...job, ownerPid: process.pid });
+
+		this.bus.publishJobUpdated(job);
+		const queuedItem: QueuedEntry = {
+			record: job,
+			lockScope,
+			onCancel: req.onCancel,
+			run: req.run,
+		};
+		if (req.priority) {
+			queue.unshift(queuedItem);
+		} else {
+			queue.push(queuedItem);
+		}
+
+		this.pumpLane(req.lane);
+		return { jobId: job.id, deduplicated: false };
+	}
+
+	hasActiveCommitGuardedJob(): boolean {
+		for (const entry of this.active.values()) {
+			if (entry.record.cancelMode === "commit-guarded") {
+				return true;
+			}
+		}
+		return false;
+	}
+
+	waitForCommitGuardedJobs(): Promise<void> {
+		if (!this.hasActiveCommitGuardedJob()) {
+			return Promise.resolve();
+		}
+		return new Promise((resolve) => {
+			this.commitWaiters.push(resolve);
+		});
+	}
+
+	async cancelJob(jobId: string): Promise<JobRecord> {
+		const activeEntry = this.active.get(jobId);
+		if (activeEntry) {
+			if (activeEntry.record.cancelMode === "commit-guarded") {
+				throw new AppError(
+					"CommitGuarded",
+					"Cannot cancel while a critical package or firmware commit is in progress",
+				);
+			}
+			activeEntry.cancelDeferred = false;
+			activeEntry.record.status = "cancelling";
+			this.persistStatus(activeEntry.record);
+			this.bus.publishJobUpdated({ ...activeEntry.record });
+			if (activeEntry.onCancel) {
+				await activeEntry.onCancel();
+			} else {
+				activeEntry.controller.abort();
+			}
+			return { ...activeEntry.record };
+		}
+
+		for (const [lane, q] of this.queues.entries()) {
+			const idx = q.findIndex((item) => item.record.id === jobId);
+			if (idx !== -1) {
+				const [removed] = q.splice(idx, 1);
+				if (removed) {
+					removed.record.status = "cancelled";
+					removed.record.finishedAt = Date.now();
+					this.persistStatus(removed.record);
+					this.bus.publishJobUpdated({ ...removed.record });
+					this.pumpLane(lane);
+					return { ...removed.record };
+				}
+			}
+		}
+
+		const existing = this.db.getJob(jobId);
+		if (!existing) {
+			throw new AppError("NotFound", `Job '${jobId}' not found`);
+		}
+		return existing;
+	}
+
+	async cancelAllOnShutdown(): Promise<void> {
+		for (const q of this.queues.values()) {
+			for (const item of q) {
+				item.record.status = "cancelled";
+				item.record.finishedAt = Date.now();
+				this.persistStatus(item.record);
+			}
+			q.length = 0;
+		}
+		for (const entry of this.active.values()) {
+			if (entry.record.cancelMode === "immediate") {
+				entry.cancelDeferred = false;
+				if (entry.onCancel) {
+					await entry.onCancel();
+				} else {
+					entry.controller.abort();
+				}
+			}
+		}
+	}
+
+	private getActiveMutationLockScopes(): Set<JobLockScope> {
+		const scopes = new Set<JobLockScope>();
+		const mutationIds = this.runningByLane.get("mutation");
+		if (!mutationIds) return scopes;
+		for (const id of mutationIds) {
+			const entry = this.active.get(id);
+			if (entry?.record.lockScope && entry.record.lockScope !== "none") {
+				scopes.add(entry.record.lockScope);
+			}
+		}
+		return scopes;
+	}
+
+	private pumpLane(lane: JobLane): void {
+		const queue = this.queues.get(lane);
+		const runningSet = this.runningByLane.get(lane);
+		if (!queue || !runningSet) return;
+
+		const cap = LANE_CONCURRENCY[lane];
+		const activeMutationScopes =
+			lane === "probe"
+				? this.getActiveMutationLockScopes()
+				: new Set<JobLockScope>();
+
+		let i = 0;
+		while (runningSet.size < cap && i < queue.length) {
+			const next = queue[i];
+			if (!next) break;
+
+			if (
+				lane === "probe" &&
+				next.lockScope !== "none" &&
+				activeMutationScopes.has(next.lockScope)
+			) {
+				if (next.record.status !== "waiting-for-lock") {
+					next.record.status = "waiting-for-lock";
+					this.persistStatus(next.record);
+					this.bus.publishJobUpdated({ ...next.record });
+				}
+				i += 1;
+				continue;
+			}
+
+			queue.splice(i, 1);
+			this.startEntry(next);
+		}
+	}
+
+	private startEntry(entry: QueuedEntry): void {
+		const { record, run, onCancel } = entry;
+		const runningSet = this.runningByLane.get(record.lane);
+		if (!runningSet) return;
+
+		const controller = new AbortController();
+		const activeEntry: ActiveEntry = {
+			record,
+			controller,
+			onCancel,
+			logSeq: 0,
+			cancelDeferred: false,
+		};
+
+		record.status = "running";
+		record.startedAt = Date.now();
+		this.persistStatus(record);
+		this.active.set(record.id, activeEntry);
+		runningSet.add(record.id);
+		this.bus.publishJobUpdated({ ...record });
+
+		const revertCancelIfCommitGuarded = () => {
+			record.cancelMode = "commit-guarded";
+			if (record.status === "cancelling" || controller.signal.aborted) {
+				activeEntry.cancelDeferred = true;
+			}
+			if (record.status === "cancelling") {
+				record.status = "running";
+			}
+		};
+
+		const ctx: JobExecutionContext = {
+			jobId: record.id,
+			signal: controller.signal,
+			setProgress: (pct) => {
+				const clamped = Math.max(0, Math.min(100, Math.round(pct)));
+				record.progressPct = clamped;
+				this.db.updateJobProgress(record.id, clamped);
+				this.bus.publishJobUpdated({ ...record });
+			},
+			setPhase: (phase, cancelMode) => {
+				record.phase = phase;
+				if (cancelMode === "commit-guarded") {
+					revertCancelIfCommitGuarded();
+				} else if (cancelMode) {
+					record.cancelMode = cancelMode;
+				}
+				this.persistStatus(record);
+				this.bus.publishJobUpdated({ ...record });
+			},
+			deferCancel: () => {
+				revertCancelIfCommitGuarded();
+				this.persistStatus(record);
+				this.bus.publishJobUpdated({ ...record });
+			},
+			log: (stream, line) => {
+				this.appendLog(activeEntry, stream, line);
+			},
+		};
+
+		const isCancelled = () =>
+			record.status === "cancelling" ||
+			(controller.signal.aborted && !activeEntry.cancelDeferred);
+
+		void run(ctx)
+			.then(() => {
+				if (isCancelled()) {
+					record.status = "cancelled";
+				} else {
+					record.status = "succeeded";
+					record.progressPct = 100;
+				}
+			})
+			.catch((err: unknown) => {
+				if (isCancelled()) {
+					record.status = "cancelled";
+					return;
+				}
+				record.status = "failed";
+				if (err instanceof AppError) {
+					record.errorCode = err.code;
+					record.errorMessage = err.message;
+				} else if (err instanceof Error) {
+					record.errorCode = "InternalError";
+					record.errorMessage = err.message;
+				} else {
+					record.errorCode = "InternalError";
+					record.errorMessage = String(err);
+				}
+			})
+			.finally(() => {
+				record.finishedAt = Date.now();
+				this.active.delete(record.id);
+				runningSet.delete(record.id);
+				this.persistStatus(record);
+				this.bus.publishJobUpdated({ ...record });
+				this.pumpLane(record.lane);
+				if (record.lane === "mutation") {
+					this.pumpLane("probe");
+				}
+				if (!this.hasActiveCommitGuardedJob()) {
+					while (this.commitWaiters.length > 0) {
+						this.commitWaiters.shift()?.();
+					}
+				}
+			});
+	}
+
+	private appendLog(
+		entry: ActiveEntry,
+		stream: "stdout" | "stderr" | "meta",
+		line: string,
+	): void {
+		if (entry.logSeq > MAX_LOG_LINES_PER_JOB) return;
+		if (entry.logSeq === MAX_LOG_LINES_PER_JOB) {
+			entry.logSeq = MAX_LOG_LINES_PER_JOB + 1;
+			const logRow = this.db.appendJobLog({
+				jobId: entry.record.id,
+				seq: entry.logSeq,
+				stream: "meta",
+				line: "[logs truncated at 2,000 lines]",
+				ts: Date.now(),
+			});
+			this.bus.publishJobLog(logRow);
+			return;
+		}
+		entry.logSeq += 1;
+		const logRow = this.db.appendJobLog({
+			jobId: entry.record.id,
+			seq: entry.logSeq,
+			stream,
+			line,
+			ts: Date.now(),
+		});
+		this.bus.publishJobLog(logRow);
+	}
+
+	private persistStatus(job: JobRecord): void {
+		this.db.updateJobState({
+			id: job.id,
+			status: job.status,
+			cancelMode: job.cancelMode,
+			progressPct: job.progressPct,
+			phase: job.phase ?? null,
+			errorCode: job.errorCode ?? null,
+			errorMessage: job.errorMessage ?? null,
+			startedAt: job.startedAt ?? null,
+			finishedAt: job.finishedAt ?? null,
+		});
+	}
+}

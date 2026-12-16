@@ -1,0 +1,493 @@
+import { createHash } from "node:crypto";
+import { existsSync, lstatSync, readdirSync, rmSync } from "node:fs";
+import { homedir } from "node:os";
+import { join } from "node:path";
+import {
+	probeJournalDiskUsage,
+	probeOrphanPackages,
+} from "#bun/platform/probes.ts";
+import type { CleanupPreviewItem } from "#shared/schemas/cleaner.ts";
+import type { CleanerEnvironment, CleanerPreviewDeps } from "../types";
+import { detectRunningBrowsers, getBrowserDefinitions } from "./browser-locks";
+
+const NINETY_DAYS_MS = 90 * 24 * 60 * 60 * 1000;
+
+export function createDefaultCleanerEnv(): CleanerEnvironment {
+	const homeDir = process.env.HOME?.trim() || homedir();
+	const xdgCacheHome =
+		process.env.XDG_CACHE_HOME?.trim() || join(homeDir, ".cache");
+	const xdgDataHome =
+		process.env.XDG_DATA_HOME?.trim() || join(homeDir, ".local", "share");
+	return {
+		homeDir,
+		xdgCacheHome,
+		xdgDataHome,
+		procRoot: "/proc",
+		coredumpDir: "/var/lib/systemd/coredump",
+		varCacheRoot: "/var/cache",
+		nowMs: () => Date.now(),
+	};
+}
+
+function measureDirTree(dirPath: string): {
+	bytes: number;
+	hardlinkExcludedBytes: number;
+	itemCount: number;
+} {
+	if (!existsSync(dirPath)) {
+		return { bytes: 0, hardlinkExcludedBytes: 0, itemCount: 0 };
+	}
+	let bytes = 0;
+	let hardlinkExcludedBytes = 0;
+	let itemCount = 0;
+	const stack = [dirPath];
+	const seenInodes = new Set<string>();
+
+	while (stack.length > 0) {
+		const cur = stack.pop();
+		if (!cur) break;
+		let entries: string[];
+		try {
+			entries = readdirSync(cur);
+		} catch {
+			continue;
+		}
+		for (const name of entries) {
+			const full = join(cur, name);
+			try {
+				const st = lstatSync(full);
+				if (st.isDirectory() && !st.isSymbolicLink()) {
+					stack.push(full);
+				} else {
+					const sz = Number(st.blocks) * 512 || Number(st.size);
+					itemCount += 1;
+					if (Number(st.nlink) > 1 && !st.isSymbolicLink()) {
+						// Hardlinked into active projects (e.g. ~/.bun/install/cache); freeing cache entry won't free blocks.
+						hardlinkExcludedBytes += sz;
+						const key = `${st.dev}:${st.ino}`;
+						seenInodes.add(key);
+					} else {
+						bytes += sz;
+					}
+				}
+			} catch {
+				// Ignore transient ENOENT.
+			}
+		}
+	}
+	return { bytes, hardlinkExcludedBytes, itemCount };
+}
+
+function sha256Lines(items: string[]): string {
+	return createHash("sha256")
+		.update([...items].sort().join("\n"))
+		.digest("hex");
+}
+
+export async function collectCleanerPreview(
+	deps: CleanerPreviewDeps,
+): Promise<CleanupPreviewItem[]> {
+	const { env, runner, capabilities, signal, onProgress } = deps;
+	const now = env.nowMs ? env.nowMs() : Date.now();
+	const items: CleanupPreviewItem[] = [];
+
+	// 1. Safe: Thumbnails
+	const thumbDir = join(env.xdgCacheHome, "thumbnails");
+	onProgress?.(`Scanning ${thumbDir}`);
+	const thumbStats = measureDirTree(thumbDir);
+	items.push({
+		id: "thumbnails",
+		title: "Thumbnail Cache",
+		description: "Desktop image/video thumbnails regenerated on demand.",
+		tier: "safe",
+		defaultChecked: true,
+		estimatedBytes: thumbStats.bytes,
+		itemCount: thumbStats.itemCount,
+		requiresPrivilege: false,
+		candidatePaths: existsSync(thumbDir) ? [thumbDir] : [],
+		inspector: {
+			paths: [thumbDir],
+			accountingBasis: "allocated",
+			timestamp: now,
+		},
+	});
+
+	// 2. Safe: Closed Browser Caches (strictly outside ~/.config)
+	const browserDefs = getBrowserDefinitions(env);
+	const runningBrowsers = detectRunningBrowsers(browserDefs, env);
+	let browserBytes = 0;
+	let browserCount = 0;
+	const cleanableBrowserDirs: string[] = [];
+	const skippedBrowsers: string[] = [];
+
+	for (const def of browserDefs) {
+		const existingDirs = def.cacheDirs.filter((d) => existsSync(d));
+		if (existingDirs.length === 0) continue;
+		if (runningBrowsers.has(def.id)) {
+			skippedBrowsers.push(def.name);
+			continue;
+		}
+		for (const d of existingDirs) {
+			onProgress?.(`Scanning ${d}`);
+			const s = measureDirTree(d);
+			browserBytes += s.bytes;
+			browserCount += s.itemCount;
+			cleanableBrowserDirs.push(d);
+		}
+	}
+
+	items.push({
+		id: "browser_caches",
+		title: "Web Browser Caches",
+		description:
+			"Temporary browser cache files only (never touches ~/.config, logins, cookies, or history).",
+		tier: "safe",
+		defaultChecked:
+			skippedBrowsers.length === 0 || cleanableBrowserDirs.length > 0,
+		estimatedBytes: browserBytes,
+		itemCount: browserCount,
+		requiresPrivilege: false,
+		warningBadge:
+			skippedBrowsers.length > 0
+				? `Skipped (open): ${skippedBrowsers.join(", ")}`
+				: undefined,
+		candidatePaths: cleanableBrowserDirs,
+		inspector: {
+			paths: cleanableBrowserDirs,
+			accountingBasis: "allocated",
+			timestamp: now,
+			notes:
+				skippedBrowsers.length > 0
+					? `Skipped open browsers: ${skippedBrowsers.join(", ")}`
+					: undefined,
+		},
+	});
+
+	// 3. Safe: Flatpak Unused Runtimes
+	const expectedRuntimes: string[] = [];
+	if (capabilities.packageManagers.includes("flatpak")) {
+		onProgress?.("Checking unused Flatpak runtimes");
+		const fpRes = await runner.run(
+			["flatpak", "uninstall", "--system", "--unused", "--assumeno"],
+			{ timeoutMs: 4000, signal },
+		);
+		for (const raw of fpRes.stdout.split("\n")) {
+			const m = raw.match(/\b((?:runtime|app)\/[a-zA-Z0-9.+_:@/-]+)\b/);
+			if (m?.[1]) expectedRuntimes.push(m[1]);
+		}
+	}
+	const uniqueRuntimes = [...new Set(expectedRuntimes)].sort();
+	items.push({
+		id: "flatpak_unused",
+		title: "Unused Flatpak Runtimes",
+		description:
+			"Old Flatpak shared components no longer needed by installed apps.",
+		tier: "safe",
+		defaultChecked: true,
+		estimatedBytes: 0,
+		itemCount: uniqueRuntimes.length,
+		requiresPrivilege: true,
+		expectedRuntimes: uniqueRuntimes,
+		inspector: {
+			paths: uniqueRuntimes,
+			argv:
+				uniqueRuntimes.length > 0
+					? ["flatpak", "uninstall", "--system", "-y", ...uniqueRuntimes]
+					: ["flatpak", "uninstall", "--system", "--unused", "--assumeno"],
+			accountingBasis: "repo-reported",
+			timestamp: now,
+		},
+	});
+
+	// 4. Safe: Native Package Caches
+	const pkgMgr = capabilities.packageManagers.find(
+		(m) => m === "dnf" || m === "apt" || m === "pacman" || m === "zypper",
+	);
+	const varCacheRoot = env.varCacheRoot ?? "/var/cache";
+	let pkgCacheBytes = 0;
+	if (pkgMgr) {
+		onProgress?.(`Scanning ${pkgMgr} package cache`);
+	}
+	if (pkgMgr === "apt")
+		pkgCacheBytes = measureDirTree(join(varCacheRoot, "apt", "archives")).bytes;
+	else if (pkgMgr === "dnf")
+		pkgCacheBytes =
+			measureDirTree(join(varCacheRoot, "libdnf5")).bytes +
+			measureDirTree(join(varCacheRoot, "dnf")).bytes;
+	else if (pkgMgr === "pacman")
+		pkgCacheBytes = measureDirTree(join(varCacheRoot, "pacman", "pkg")).bytes;
+
+	items.push({
+		id: "pkg_cache_old",
+		title: "Old Package Installer Cache",
+		description: pkgMgr
+			? `Old downloaded ${pkgMgr} installer files (pacman keeps the latest 2 versions via paccache).`
+			: "No supported native package cache found.",
+		tier: "safe",
+		defaultChecked: Boolean(pkgMgr) && !capabilities.isImmutableOs,
+		estimatedBytes: pkgCacheBytes,
+		itemCount: pkgCacheBytes > 0 ? 1 : 0,
+		requiresPrivilege: true,
+		warningBadge: capabilities.isImmutableOs
+			? "Disabled on Read-Only OS"
+			: undefined,
+		inspector: {
+			argv: pkgMgr ? [pkgMgr, "clean-cache (old)"] : [],
+			accountingBasis: "allocated",
+			timestamp: now,
+		},
+	});
+
+	// 5. Safe: Systemd Journal Vacuum
+	if (capabilities.hasJournalctl) {
+		onProgress?.("Checking systemd journal disk usage");
+	}
+	const journalBytes = await probeJournalDiskUsage(
+		runner,
+		capabilities.hasJournalctl,
+		{ timeoutMs: 2500, signal },
+	);
+	items.push({
+		id: "journal_vacuum",
+		title: "Old System Logs (Keep 7 Days)",
+		description: "Remove archived systemd journal logs older than 7 days.",
+		tier: "safe",
+		defaultChecked: capabilities.hasJournalctl,
+		estimatedBytes: journalBytes,
+		itemCount: journalBytes > 0 ? 1 : 0,
+		requiresPrivilege: true,
+		inspector: {
+			argv: ["journalctl", "--vacuum-time=7d"],
+			accountingBasis: "allocated",
+			timestamp: now,
+		},
+	});
+
+	// 6. Review: Package Orphans
+	const orphanMgr =
+		pkgMgr === "dnf" || pkgMgr === "apt" || pkgMgr === "pacman"
+			? pkgMgr
+			: undefined;
+	const sortedOrphans = await probeOrphanPackages(runner, orphanMgr, {
+		isImmutableOs: capabilities.isImmutableOs,
+		signal,
+	});
+	items.push({
+		id: "pkg_orphans",
+		title: "Unused System Packages",
+		description:
+			"Dependency packages no longer needed by any installed app (matched to this scan).",
+		tier: "review",
+		defaultChecked: false,
+		estimatedBytes: 0,
+		itemCount: sortedOrphans.length,
+		requiresPrivilege: true,
+		expectedPackages: sortedOrphans,
+		inspector: {
+			paths: sortedOrphans,
+			argv:
+				pkgMgr === "pacman"
+					? ["pacman", "-R", "--noconfirm", ...sortedOrphans]
+					: pkgMgr
+						? [pkgMgr, "autoremove", "-y"]
+						: [],
+			accountingBasis: "repo-reported",
+			timestamp: now,
+		},
+	});
+
+	// 7. Review: Dev Toolchain Caches (with hardlink exclusion!)
+	const devRoots = [
+		join(env.xdgCacheHome, "pip"),
+		join(env.xdgCacheHome, "uv"),
+		join(env.homeDir, ".npm"),
+		join(env.homeDir, ".bun", "install", "cache"),
+		join(env.homeDir, ".cargo", "registry", "cache"),
+		join(env.xdgCacheHome, "go-build"),
+	];
+	let devBytes = 0;
+	let devHardlinks = 0;
+	let devCount = 0;
+	const activeDevRoots: string[] = [];
+	for (const r of devRoots) {
+		if (!existsSync(r)) continue;
+		const st = measureDirTree(r);
+		devBytes += st.bytes;
+		devHardlinks += st.hardlinkExcludedBytes;
+		devCount += st.itemCount;
+		activeDevRoots.push(r);
+	}
+	items.push({
+		id: "dev_caches",
+		title: "Developer Build Caches",
+		description:
+			"Package and build caches for pip, uv, npm, bun, cargo, and Go.",
+		tier: "review",
+		defaultChecked: false,
+		estimatedBytes: devBytes,
+		hardlinkExcludedBytes: devHardlinks,
+		itemCount: devCount,
+		requiresPrivilege: false,
+		warningBadge:
+			devHardlinks > 0
+				? "Will re-download on next build (shared hardlinked files excluded)"
+				: "Will re-download on next build",
+		candidatePaths: activeDevRoots,
+		inspector: {
+			paths: activeDevRoots,
+			accountingBasis: "allocated",
+			timestamp: now,
+			notes:
+				devHardlinks > 0
+					? `${devHardlinks} bytes in hardlinked files (st_nlink > 1) stay referenced on disk.`
+					: undefined,
+		},
+	});
+
+	// 8. Review: Systemd Coredumps
+	const coredumpNames: string[] = [];
+	let coredumpBytes = 0;
+	if (existsSync(env.coredumpDir)) {
+		try {
+			for (const name of readdirSync(env.coredumpDir).sort()) {
+				const full = join(env.coredumpDir, name);
+				try {
+					const st = lstatSync(full);
+					if (st.isFile()) {
+						coredumpNames.push(name);
+						coredumpBytes += Number(st.blocks) * 512 || Number(st.size);
+					}
+				} catch {
+					// Skip unreadable.
+				}
+			}
+		} catch {
+			// Permission denied unprivileged.
+		}
+	}
+	items.push({
+		id: "coredumps",
+		title: "System Crash Reports",
+		description: "Saved crash dump files under /var/lib/systemd/coredump.",
+		tier: "review",
+		defaultChecked: false,
+		estimatedBytes: coredumpBytes,
+		itemCount: coredumpNames.length,
+		requiresPrivilege: true,
+		expectedCount: coredumpNames.length,
+		previewDigest: sha256Lines(coredumpNames),
+		inspector: {
+			paths: coredumpNames.map((n) => join(env.coredumpDir, n)),
+			accountingBasis: "allocated",
+			timestamp: now,
+		},
+	});
+
+	// 9. Review: Old ~/Downloads untouched >90d using max(mtime, ctime)
+	const downloadsDir = join(env.homeDir, "Downloads");
+	const oldDownloads: string[] = [];
+	let oldDownloadBytes = 0;
+	if (existsSync(downloadsDir)) {
+		try {
+			for (const name of readdirSync(downloadsDir).sort()) {
+				const full = join(downloadsDir, name);
+				try {
+					const st = lstatSync(full);
+					const touchedAt = Math.max(st.mtimeMs, st.ctimeMs);
+					if (now - touchedAt > NINETY_DAYS_MS) {
+						oldDownloads.push(full);
+						oldDownloadBytes += st.isDirectory()
+							? measureDirTree(full).bytes
+							: Number(st.blocks) * 512 || Number(st.size);
+					}
+				} catch {
+					// Ignore unreadable item.
+				}
+			}
+		} catch {
+			// Downloads unreadable.
+		}
+	}
+	items.push({
+		id: "downloads_old",
+		title: "Old Downloads (Over 90 Days)",
+		description:
+			"Files in ~/Downloads untouched for 90+ days (safely moved to Prune Trash).",
+		tier: "review",
+		defaultChecked: false,
+		estimatedBytes: oldDownloadBytes,
+		itemCount: oldDownloads.length,
+		requiresPrivilege: false,
+		candidatePaths: oldDownloads,
+		inspector: {
+			paths: oldDownloads,
+			accountingBasis: "allocated",
+			timestamp: now,
+		},
+	});
+
+	// 10. High-Friction: Desktop XDG Trash
+	const xdgTrashFiles = join(env.xdgDataHome, "Trash", "files");
+	const xdgTrashInfo = join(env.xdgDataHome, "Trash", "info");
+	const xdgTrashStats = measureDirTree(xdgTrashFiles);
+	items.push({
+		id: "xdg_trash",
+		title: "Desktop Trash (~/.local/share/Trash)",
+		description:
+			"Permanently empty your desktop Trash bin (separate from Prune Trash).",
+		tier: "high-friction",
+		defaultChecked: false,
+		estimatedBytes: xdgTrashStats.bytes,
+		itemCount: xdgTrashStats.itemCount,
+		requiresPrivilege: false,
+		warningBadge: "Permanent (Desktop Trash)",
+		candidatePaths: [xdgTrashFiles, xdgTrashInfo].filter((p) => existsSync(p)),
+		inspector: {
+			paths: [xdgTrashFiles],
+			accountingBasis: "allocated",
+			timestamp: now,
+		},
+	});
+
+	// 11. High-Friction: Prune Staging Trash
+	items.push({
+		id: "prune_staging_trash",
+		title: "Prune Trash",
+		description: "Permanently delete items currently held in Prune Trash.",
+		tier: "high-friction",
+		defaultChecked: false,
+		estimatedBytes: deps.activeTrashBytes,
+		itemCount: deps.activeTrashCount,
+		requiresPrivilege: false,
+		warningBadge: "Permanent (Needs Confirmation)",
+		inspector: {
+			paths: [join(env.xdgDataHome, "prune", "trash")],
+			accountingBasis: "allocated",
+			timestamp: now,
+		},
+	});
+
+	return items;
+}
+
+export function cleanDirectoryContentsUnprivileged(
+	dirPath: string,
+	onRemoveEntry?: (entryPath: string) => void,
+): number {
+	if (!existsSync(dirPath)) return 0;
+	let removed = 0;
+	let lastNotifyMs = 0;
+	for (const entry of readdirSync(dirPath)) {
+		const fullPath = join(dirPath, entry);
+		if (onRemoveEntry) {
+			const now = Date.now();
+			if (removed === 0 || now - lastNotifyMs >= 60) {
+				lastNotifyMs = now;
+				onRemoveEntry(fullPath);
+			}
+		}
+		rmSync(fullPath, { recursive: true, force: true });
+		removed += 1;
+	}
+	return removed;
+}

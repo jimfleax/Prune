@@ -1,0 +1,430 @@
+/*
+ * Prune v1.0 — Design Token Contract (Tailwind CSS v4)
+ * Aesthetic: Botanical-Mechanical Precision Maintenance Studio
+ * Zero external CDN imports — offline-first bundled variable WOFF2 fonts.
+ */
+
+@import "@fontsource-variable/inter";
+@import "@fontsource-variable/jetbrains-mono";
+@import "@fontsource-variable/outfit";
+@import "tailwindcss";
+
+/* Respect explicit data-reduced-motion="on" | "off" alongside OS prefers-reduced-motion */
+@custom-variant motion-reduce {
+	&:where([data-reduced-motion="on"], [data-reduced-motion="on"] *) {
+		@slot;
+	}
+	@media (prefers-reduced-motion: reduce) {
+		&:where(:not([data-reduced-motion="off"], [data-reduced-motion="off"] *)) {
+			@slot;
+		}
+	}
+}
+
+/* --- Dark-First Semantic Palette (Default) --- */
+:root,
+[data-theme="dark"] {
+	color-scheme: dark;
+
+	/* Surfaces */
+	--surface-recessed: #0a0c0b;
+	--surface-canvas: #0d100f;
+	--surface-panel: #151a18;
+	--surface-elevated: #1c2320;
+	--surface-hover: #212925;
+	--surface-overlay: rgba(10, 12, 11, 0.72);
+
+	/* Ink */
+	--ink-primary: #edf2ee;
+	--ink-muted: #8b9a93;
+	--ink-subtle: #6e7f77; /* Disabled / decorative / icons only (4.16:1 on panel) */
+
+	/* Borders (hairline-first elevation) */
+	--border-subtle: rgba(237, 242, 238, 0.08);
+	--border-default: rgba(237, 242, 238, 0.13);
+	--border-strong: rgba(237, 242, 238, 0.22);
+	--border-focus: #d9f99d;
+
+	/* Brand Accent */
+	--accent-prune: #d9f99d;
+	--accent-prune-hover: #e4fcba;
+	--accent-prune-soft: rgba(217, 249, 157, 0.12);
+	--accent-prune-ink: #0d1408;
+	--greeting-from: #4ade80;
+	--greeting-via: #a3e635;
+	--greeting-to: #d9f99d;
+	--optimize-tile-bg: rgba(190, 242, 100, 0.22);
+	--optimize-tile-bg-hover: rgba(34, 197, 84, 0.38);
+	--optimize-tile-border: rgba(217, 249, 157, 0.4);
+	--optimize-tile-border-hover: rgba(74, 222, 110, 0.68);
+	--optimize-tile-ink: #ecfccb;
+	--optimize-tile-glow: 0 0 28px rgba(34, 197, 84, 0.28);
+
+	/* Semantics */
+	--signal-ok: #4ade80;
+	--signal-ok-soft: rgba(74, 222, 128, 0.12);
+	--signal-warn: #f59e0b;
+	--signal-warn-soft: rgba(245, 158, 11, 0.14);
+	--signal-danger: #fb7185;
+	--signal-danger-soft: rgba(251, 113, 133, 0.14);
+	--signal-info: #38bdf8;
+	--signal-info-soft: rgba(56, 189, 248, 0.12);
+
+	/* Shadows (strictly floating overlays; never over live charts) */
+	--shadow-window:
+		0 10px 24px -4px rgba(0, 0, 0, 0.56), 0 4px 10px -2px rgba(0, 0, 0, 0.36);
+	--shadow-overlay:
+		0 12px 32px rgba(0, 0, 0, 0.52), 0 1px 0 rgba(255, 255, 255, 0.04) inset;
+	--shadow-popover: 0 8px 20px rgba(0, 0, 0, 0.44);
+
+	/* Treemap 8-stop muted mineral/botanical categorical ramp */
+	--treemap-1: #2f4f42; /* deep moss */
+	--treemap-2: #3d5a5c; /* slate teal */
+	--treemap-3: #4a5d3f; /* olive sage */
+	--treemap-4: #6b5d3b; /* muted ochre */
+	--treemap-5: #5a4b5c; /* dusky plum */
+	--treemap-6: #3f5266; /* cool steel */
+	--treemap-7: #6e4e4a; /* muted terracotta */
+	--treemap-8: #464e4b; /* stone ('Other' bucket) */
+	--treemap-ink: #edf2ee;
+	--treemap-ink-muted: #d4dfd9;
+	--treemap-stroke: #0d100f;
+	--treemap-btrfs-boundary: rgba(217, 249, 157, 0.55);
+
+	/* Telemetry Chart Series */
+	--chart-cpu: #d9f99d;
+	--chart-mem: #38bdf8;
+	--chart-io: #f59e0b;
+	--chart-net: #4ade80;
+	--chart-psi: #fb7185;
+	--chart-grid: rgba(237, 242, 238, 0.07);
+}
+
+/* --- Semantic Light Mode --- */
+[data-theme="light"] {
+	color-scheme: light;
+
+	/* Surfaces */
+	--surface-recessed: #eaeee9;
+	--surface-canvas: #ffffff;
+	--surface-panel: #ffffff;
+	--surface-elevated: #f9faf9;
+	--surface-hover: #edf1ed;
+	--surface-overlay: rgba(20, 26, 23, 0.36);
+
+	/* Ink */
+	--ink-primary: #141a17;
+	--ink-muted: #4b5953;
+	--ink-subtle: #6b7b74; /* Disabled / decorative / icons only (4.46:1 on panel) */
+
+	/* Borders */
+	--border-subtle: rgba(20, 26, 23, 0.08);
+	--border-default: rgba(20, 26, 23, 0.14);
+	--border-strong: rgba(20, 26, 23, 0.24);
+	--border-focus: #3f6212;
+
+	/* Brand Accent (WCAG AA on white: 7.08:1) */
+	--accent-prune: #3f6212;
+	--accent-prune-hover: #365314;
+	--accent-prune-soft: rgba(63, 98, 18, 0.1);
+	--accent-prune-ink: #f7fee7;
+	--greeting-from: #14532d;
+	--greeting-via: #166534;
+	--greeting-to: #3f6212;
+	--optimize-tile-bg: rgba(190, 242, 100, 0.52);
+	--optimize-tile-bg-hover: rgba(74, 222, 110, 0.68);
+	--optimize-tile-border: rgba(63, 98, 18, 0.28);
+	--optimize-tile-border-hover: rgba(21, 128, 52, 0.55);
+	--optimize-tile-ink: #14532d;
+	--optimize-tile-glow: 0 0 24px rgba(34, 197, 84, 0.24);
+
+	/* Semantics (AA+ on both solid surfaces and -soft 10% tinted badges) */
+	--signal-ok: #166534;
+	--signal-ok-soft: rgba(22, 101, 52, 0.1);
+	--signal-warn: #92400e;
+	--signal-warn-soft: rgba(146, 64, 14, 0.1);
+	--signal-danger: #be123c;
+	--signal-danger-soft: rgba(190, 18, 60, 0.1);
+	--signal-info: #0369a1;
+	--signal-info-soft: rgba(3, 105, 161, 0.1);
+
+	/* Shadows */
+	--shadow-window:
+		0 10px 24px -4px rgba(20, 26, 23, 0.24),
+		0 4px 10px -2px rgba(20, 26, 23, 0.14);
+	--shadow-overlay:
+		0 12px 32px rgba(20, 26, 23, 0.14), 0 0 0 1px rgba(20, 26, 23, 0.06);
+	--shadow-popover: 0 6px 18px rgba(20, 26, 23, 0.12);
+
+	/* Treemap 8-stop muted mineral/botanical ramp */
+	--treemap-1: #bfd6cb;
+	--treemap-2: #c0d4d6;
+	--treemap-3: #cdd9be;
+	--treemap-4: #e4d8ba;
+	--treemap-5: #d6cdd8;
+	--treemap-6: #c5d2de;
+	--treemap-7: #e2ccc8;
+	--treemap-8: #d6dcd9;
+	--treemap-ink: #141a17;
+	--treemap-ink-muted: #2d3a34;
+	--treemap-stroke: #ffffff;
+	--treemap-btrfs-boundary: rgba(63, 98, 18, 0.65);
+
+	/* Telemetry Chart Series */
+	--chart-cpu: #3f6212;
+	--chart-mem: #0369a1;
+	--chart-io: #92400e;
+	--chart-net: #166534;
+	--chart-psi: #be123c;
+	--chart-grid: rgba(20, 26, 23, 0.08);
+}
+
+/* --- Density, Geometry, Motion, Aliases & Z-Index --- */
+:root {
+	/* Fonts (bundled local variable WOFF2 + cross-distro Linux fallbacks) */
+	--font-ui:
+		"Inter Variable", "Inter", "Geist", "Adwaita Sans", "Cantarell",
+		"Noto Sans", "Liberation Sans", system-ui, sans-serif;
+	--font-display:
+		"Outfit Variable", "Outfit", "Inter Variable", "Inter", system-ui,
+		sans-serif;
+	--font-mono:
+		"JetBrains Mono Variable", "JetBrains Mono", "Adwaita Mono",
+		"DejaVu Sans Mono", "Liberation Mono", ui-monospace, monospace;
+
+	/* 4px Spacing grid */
+	--space-1: 4px;
+	--space-2: 8px;
+	--space-3: 12px;
+	--space-4: 16px;
+	--space-5: 20px;
+	--space-6: 24px;
+	--space-8: 32px;
+	--space-10: 40px;
+	--space-12: 48px;
+
+	/* Row density (toggled via data-density="compact") */
+	--row-height: 40px;
+	--sidebar-width: 220px;
+	--sidebar-width-collapsed: 64px;
+	--topbar-height: 48px;
+	--inspector-width: 340px;
+
+	/* Crisp mechanical radii */
+	--radius-control: 6px;
+	--radius-card: 10px;
+	--radius-sheet: 14px;
+	--radius-pill: 9999px;
+
+	/* Motion (GPU-composited transform/opacity/clip-path only) */
+	--ease-mechanical: cubic-bezier(0.2, 0.8, 0.2, 1);
+	--duration-micro: 140ms;
+	--duration-panel: 220ms;
+	--duration-number: 300ms;
+
+	/* Z-index layers */
+	--z-base: 0;
+	--z-sticky: 10;
+	--z-drawer: 20;
+	--z-topbar: 30;
+	--z-popover: 40;
+	--z-modal: 50;
+	--z-toast: 60;
+
+	/* shadcn/ui single-source-of-truth CSS variable aliases (PRD 6 §5) */
+	--background: var(--surface-canvas);
+	--card: var(--surface-panel);
+	--popover: var(--surface-elevated);
+	--foreground: var(--ink-primary);
+	--muted: var(--surface-recessed);
+	--muted-foreground: var(--ink-muted);
+	--primary: var(--accent-prune);
+	--primary-foreground: var(--accent-prune-ink);
+	--destructive: var(--signal-danger);
+	--border: var(--border-default);
+	--input: var(--border-default);
+	--ring: var(--border-focus);
+	--radius: var(--radius-control);
+}
+
+[data-density="comfortable"] {
+	--row-height: 40px;
+}
+
+[data-density="compact"] {
+	--row-height: 32px;
+}
+
+/* Reduced motion safety — honor explicit reducedMotion: "off" override */
+@media (prefers-reduced-motion: reduce) {
+	:root:not([data-reduced-motion="off"]) {
+		--duration-micro: 0ms;
+		--duration-panel: 80ms;
+		--duration-number: 0ms;
+	}
+	:root:not([data-reduced-motion="off"])
+		.prune-scan-beam[data-active="true"]::after {
+		animation: none;
+		width: 100%;
+		background: var(--accent-prune);
+	}
+}
+
+[data-reduced-motion="on"] {
+	--duration-micro: 0ms;
+	--duration-panel: 80ms;
+	--duration-number: 0ms;
+}
+
+/* Base canvas/ink on html & body; keep html/body transparent for rounded window corners and drop shadow */
+html,
+body {
+	background-color: transparent;
+	color: var(--ink-primary);
+	font-family: var(--font-ui);
+}
+
+html:not([data-maximized="true"]) .prune-window-overlay {
+	inset: 16px;
+	border-radius: var(--radius-sheet);
+}
+
+/* Global keyboard focus ring bound to --border-focus */
+:focus-visible {
+	outline: 2px solid var(--border-focus);
+	outline-offset: 2px;
+}
+
+/* Row density helper synchronized with --row-height (40px comfortable / 32px compact) */
+.prune-row {
+	min-height: var(--row-height);
+}
+
+/* CSS-only ReactBits-inspired Spotlight hover + idle-off scan border beam */
+.prune-spotlight {
+	position: relative;
+	overflow: hidden;
+}
+
+.prune-spotlight::before {
+	content: "";
+	position: absolute;
+	inset: 0;
+	pointer-events: none;
+	opacity: 0;
+	transition: opacity var(--duration-micro) var(--ease-mechanical);
+	background: radial-gradient(
+		280px circle at var(--spot-x, 50%) var(--spot-y, 50%),
+		var(--accent-prune-soft),
+		transparent 70%
+	);
+}
+
+.prune-spotlight:hover::before {
+	opacity: 1;
+}
+
+@keyframes prune-beam-sweep {
+	0% {
+		transform: translateX(-100%);
+	}
+	100% {
+		transform: translateX(200%);
+	}
+}
+
+.prune-scan-beam[data-active="true"]::after {
+	content: "";
+	position: absolute;
+	top: 0;
+	left: 0;
+	right: 0;
+	height: 2px;
+	width: 50%;
+	pointer-events: none;
+	background: linear-gradient(
+		90deg,
+		transparent,
+		var(--accent-prune),
+		transparent
+	);
+	animation: prune-beam-sweep 1.2s var(--ease-mechanical) infinite;
+}
+
+[data-reduced-motion="on"] .prune-scan-beam[data-active="true"]::after {
+	animation: none;
+	width: 100%;
+	background: var(--accent-prune);
+}
+
+/* Tabular numeral utility for all byte counts, timers, and table metrics */
+.tabular {
+	font-variant-numeric: tabular-nums;
+}
+
+/* --- Tailwind CSS v4 @theme Registration --- */
+@theme inline {
+	--color-canvas: var(--surface-canvas);
+	--color-panel: var(--surface-panel);
+	--color-recessed: var(--surface-recessed);
+	--color-elevated: var(--surface-elevated);
+	--color-hover: var(--surface-hover);
+
+	--color-ink: var(--ink-primary);
+	--color-ink-muted: var(--ink-muted);
+	--color-ink-subtle: var(--ink-subtle);
+
+	--color-border-subtle: var(--border-subtle);
+	--color-border-default: var(--border-default);
+	--color-border-strong: var(--border-strong);
+
+	--color-accent: var(--accent-prune);
+	--color-accent-hover: var(--accent-prune-hover);
+	--color-accent-soft: var(--accent-prune-soft);
+	--color-accent-ink: var(--accent-prune-ink);
+
+	--color-ok: var(--signal-ok);
+	--color-ok-soft: var(--signal-ok-soft);
+	--color-warn: var(--signal-warn);
+	--color-warn-soft: var(--signal-warn-soft);
+	--color-danger: var(--signal-danger);
+	--color-danger-soft: var(--signal-danger-soft);
+	--color-info: var(--signal-info);
+	--color-info-soft: var(--signal-info-soft);
+
+	--color-background: var(--background);
+	--color-card: var(--card);
+	--color-popover: var(--popover);
+	--color-foreground: var(--foreground);
+	--color-muted: var(--muted);
+	--color-muted-foreground: var(--muted-foreground);
+	--color-primary: var(--primary);
+	--color-primary-foreground: var(--primary-foreground);
+	--color-destructive: var(--destructive);
+	--color-border: var(--border);
+	--color-input: var(--input);
+	--color-ring: var(--ring);
+
+	--font-sans: var(--font-ui);
+	--font-display: var(--font-display);
+	--font-mono: var(--font-mono);
+
+	/* Type scale + paired line-heights (PRD 6 §3) */
+	--text-xs: 0.75rem;
+	--text-xs--line-height: 1rem;
+	--text-sm: 0.8125rem;
+	--text-sm--line-height: 1.125rem;
+	--text-base: 0.875rem;
+	--text-base--line-height: 1.25rem;
+	--text-md: 1rem;
+	--text-md--line-height: 1.375rem;
+	--text-lg: 1.25rem;
+	--text-lg--line-height: 1.75rem;
+	--text-xl: 1.75rem;
+	--text-xl--line-height: 2.125rem;
+
+	--radius-sm: var(--radius-control);
+	--radius-md: var(--radius-card);
+	--radius-lg: var(--radius-sheet);
+	--radius-full: var(--radius-pill);
+}

@@ -1,0 +1,31 @@
+{
+	"extends": "./.hutch/devkit/tsconfig.json",
+	"compilerOptions": {
+		"target": "ES2022",
+		"useDefineForClassFields": true,
+		"lib": ["ES2022", "DOM", "DOM.Iterable"],
+		"module": "ESNext",
+		"skipLibCheck": true,
+		"moduleResolution": "bundler",
+		"allowImportingTsExtensions": true,
+		"isolatedModules": true,
+		"moduleDetection": "force",
+		"noEmit": true,
+		"jsx": "react-jsx",
+		"strict": true,
+		"noUnusedLocals": true,
+		"noUnusedParameters": true,
+		"noFallthroughCasesInSwitch": true,
+		"noUncheckedIndexedAccess": true,
+		"paths": {
+			"@/*": ["../../src/mainview/*"],
+			"electrobun": ["./api/sdks/main/index.ts"],
+			"electrobun/main": ["./api/sdks/main/index.ts"],
+			"electrobun/bun": ["./api/sdks/main/index.ts"],
+			"electrobun/rpc": ["./api/sdks/main/entries/rpc.ts"],
+			"electrobun/view": ["./api/browser/index.ts"]
+		}
+	},
+	"include": ["src", "ops/scripts"],
+	"exclude": ["node_modules", "dist", "build", "../../package/dist"]
+}

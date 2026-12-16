@@ -1,0 +1,30 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE policyconfig PUBLIC
+ "-//freedesktop//DTD PolicyKit Policy Configuration 1.0//EN"
+ "http://www.freedesktop.org/standards/PolicyKit/1/policyconfig.dtd">
+<policyconfig>
+  <vendor>Prune</vendor>
+  <vendor_url>https://github.com/prune-linux/prune</vendor_url>
+
+  <action id="dev.prune.linux.session">
+    <description>Run Prune system maintenance session</description>
+    <message>Authentication is required to perform system maintenance, package updates, or snapshots.</message>
+    <defaults>
+      <allow_any>auth_admin</allow_any>
+      <allow_inactive>auth_admin</allow_inactive>
+      <allow_active>auth_admin</allow_active>
+    </defaults>
+    <annotate key="org.freedesktop.policykit.exec.path">/usr/lib/prune/prune-helper-session</annotate>
+  </action>
+
+  <action id="dev.prune.linux.firmware">
+    <description>Run Prune firmware update session</description>
+    <message>Authentication is required to refresh or flash system firmware via fwupd.</message>
+    <defaults>
+      <allow_any>auth_admin</allow_any>
+      <allow_inactive>auth_admin</allow_inactive>
+      <allow_active>auth_admin</allow_active>
+    </defaults>
+    <annotate key="org.freedesktop.policykit.exec.path">/usr/lib/prune/prune-helper-firmware</annotate>
+  </action>
+</policyconfig>

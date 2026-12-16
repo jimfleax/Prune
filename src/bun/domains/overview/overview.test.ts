@@ -1,0 +1,1004 @@
+import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import {
+	existsSync,
+	mkdirSync,
+	mkdtempSync,
+	rmSync,
+	writeFileSync,
+} from "node:fs";
+import { join } from "node:path";
+import { createCleanerSlice } from "#bun/domains/cleaner/index.ts";
+import {
+	type OneTapUpdateEligibility,
+	UpdatesService,
+} from "#bun/domains/updates/index.ts";
+import {
+	EngineEventBus,
+	type HelperProcessHandle,
+	type HelperTransport,
+	JobSupervisor,
+	PrivilegeSessionManager,
+	PruneDatabase,
+	TrashService,
+} from "#bun/engine/index.ts";
+import type { CommandRunner } from "#bun/platform/exec.ts";
+import { AppError } from "#shared/errors.ts";
+import type {
+	CleanupPreviewItem,
+	CleanupTargetId,
+} from "#shared/schemas/cleaner.ts";
+import type { OneTapOptimizeReport } from "#shared/schemas/overview.ts";
+import type { JobRecord, SystemCapabilities } from "#shared/schemas/system.ts";
+import type { UpdateSummary } from "#shared/schemas/updates.ts";
+import {
+	createOverviewSlice,
+	type OverviewCleanerPort,
+	type OverviewEnvironment,
+	type OverviewFirmwarePort,
+	type OverviewService,
+	type OverviewStoragePort,
+	type OverviewTelemetryPort,
+	type OverviewUpdatesPort,
+} from "./index";
+
+const GB = 1024 * 1024 * 1024;
+
+function createCaps(
+	overrides: Partial<SystemCapabilities> = {},
+): SystemCapabilities {
+	return {
+		distroId: "fedora",
+		distroName: "Fedora 44",
+		distroFamily: "fedora",
+		packageManagers: ["dnf", "flatpak"],
+		snapshotTools: [],
+		isImmutableOs: false,
+		hasSystemd: false,
+		hasPolkitAgent: true,
+		hasHelperInstalled: true,
+		helperPath: "/usr/lib/prune/prune-helper-session",
+		hasFwupd: false,
+		hasPkexec: true,
+		hasJournalctl: false,
+		hasSensors: false,
+		mounts: [],
+		excludedMounts: [],
+		networkOnline: true,
+		...overrides,
+	};
+}
+
+function makeUpdateSummary(
+	overrides: Partial<UpdateSummary> = {},
+): UpdateSummary {
+	return {
+		items: [],
+		previewDigestBySource: {},
+		orphanCount: 0,
+		lastCheckedAt: 1000,
+		isOfflineFallback: false,
+		rebootRequired: false,
+		snapshotConfigured: false,
+		batteryLow: false,
+		inspector: {
+			argv: [],
+			accountingBasis: "repo-reported",
+			timestamp: 1000,
+		},
+		...overrides,
+	};
+}
+
+function makePreviewItem(
+	id: CleanupTargetId,
+	estimatedBytes: number,
+	requiresPrivilege: boolean,
+): CleanupPreviewItem {
+	return {
+		id,
+		title: id,
+		description: id,
+		tier: "safe",
+		defaultChecked: true,
+		requiresPrivilege,
+		estimatedBytes,
+		itemCount: estimatedBytes > 0 ? 1 : 0,
+		inspector: {
+			paths: [],
+			accountingBasis: "allocated",
+			timestamp: 1000,
+		},
+	};
+}
+
+function createStubPorts(
+	overrides: {
+		storage?: Partial<OverviewStoragePort>;
+		cleaner?: Partial<OverviewCleanerPort>;
+		telemetry?: Partial<OverviewTelemetryPort>;
+		updates?: Partial<OverviewUpdatesPort>;
+		firmware?: Partial<OverviewFirmwarePort>;
+	} = {},
+): {
+	storage: OverviewStoragePort;
+	cleaner: OverviewCleanerPort;
+	telemetry: OverviewTelemetryPort;
+	updates: OverviewUpdatesPort;
+	firmware: OverviewFirmwarePort;
+} {
+	const emptyEligibility: OneTapUpdateEligibility = {
+		native: { eligible: false, count: 0 },
+		flatpak: { eligible: false, count: 0 },
+	};
+	return {
+		storage: {
+			getLatestInsights: () => null,
+			...overrides.storage,
+		},
+		cleaner: {
+			runPreviewNow: async () => ({ items: [] }),
+			getOneTapSafeTargets: () => ({ privilegedIds: [], unprivilegedIds: [] }),
+			applyPrivilegedTargetsWithSession: async () => ({
+				applied: [],
+				freedBytes: 0,
+				errors: [],
+			}),
+			applyUnprivilegedTargets: () => ({ applied: [], freedBytes: 0 }),
+			...overrides.cleaner,
+		},
+		telemetry: {
+			getLatestSnapshot: async () => ({ failedUnits: [] }),
+			...overrides.telemetry,
+		},
+		updates: {
+			probeSummary: async () => makeUpdateSummary(),
+			evaluateOneTapEligibility: () => emptyEligibility,
+			applyWithPrivilegedSession: async (_ctx, _priv, opts) => ({
+				upgradedCount: opts.expectedCount ?? 1,
+			}),
+			...overrides.updates,
+		},
+		firmware: {
+			getCachedReport: () => null,
+			probeReportNow: async () => ({ firmwareUpdates: [] }),
+			...overrides.firmware,
+		},
+	};
+}
+
+async function waitForJobTerminal(
+	db: PruneDatabase,
+	jobId: string,
+	timeoutMs = 2000,
+): Promise<JobRecord> {
+	const deadline = Date.now() + timeoutMs;
+	while (Date.now() < deadline) {
+		const rec = db.getJob(jobId);
+		if (
+			rec &&
+			(rec.status === "succeeded" ||
+				rec.status === "failed" ||
+				rec.status === "cancelled")
+		) {
+			return rec;
+		}
+		await Bun.sleep(5);
+	}
+	throw new Error(`Timed out waiting for job ${jobId}`);
+}
+
+function createRecordingTransport(
+	onAction: (
+		action: string,
+		params: Record<string, unknown>,
+	) =>
+		| { ok: true; data?: Record<string, unknown> }
+		| { ok: false; code: string; message: string },
+): { transport: HelperTransport; spawnCount: () => number } {
+	let spawns = 0;
+	const transport: HelperTransport = {
+		async spawn(): Promise<HelperProcessHandle> {
+			spawns += 1;
+			let frameCb: ((f: Record<string, unknown>) => void) | undefined;
+			setTimeout(() => {
+				frameCb?.({ type: "ready", protocol: 1, mode: "session", pid: 901 });
+			}, 2);
+			return {
+				sendLine: (line) => {
+					const req = JSON.parse(line) as {
+						id: string;
+						action: string;
+						params?: Record<string, unknown>;
+					};
+					if (req.action === "shutdown") return;
+					setTimeout(() => {
+						const outcome = onAction(req.action, req.params ?? {});
+						if (outcome.ok) {
+							frameCb?.({
+								type: "result",
+								id: req.id,
+								ok: true,
+								data: outcome.data ?? {},
+							});
+						} else {
+							frameCb?.({
+								type: "error",
+								id: req.id,
+								code: outcome.code,
+								message: outcome.message,
+							});
+						}
+					}, 2);
+				},
+				onFrame: (cb) => {
+					frameCb = cb;
+				},
+				onExit: () => {},
+				close: () => {},
+			};
+		},
+	};
+	return { transport, spawnCount: () => spawns };
+}
+
+describe("OverviewService", () => {
+	let sandboxDir: string;
+	let db: PruneDatabase;
+	let bus: EngineEventBus;
+	let supervisor: JobSupervisor;
+
+	function buildUnitOverview(opts: {
+		caps?: SystemCapabilities;
+		transport?: HelperTransport;
+		env?: OverviewEnvironment;
+		ports?: Parameters<typeof createStubPorts>[0];
+	}): {
+		overview: OverviewService;
+		priv: PrivilegeSessionManager;
+	} {
+		const caps = opts.caps ?? createCaps();
+		const priv = new PrivilegeSessionManager(bus, opts.transport);
+		priv.configure({
+			helperInstalled: caps.hasHelperInstalled,
+			helperPath: caps.helperPath,
+			polkitAgentDetected: caps.hasPolkitAgent,
+			leaseTimeout: db.getSettings().privilegeLeaseTimeout,
+		});
+		const ports = createStubPorts(opts.ports);
+		const overview = createOverviewSlice({
+			supervisor,
+			db,
+			bus,
+			privilegeSession: priv,
+			...ports,
+			env: {
+				homeDir: join(sandboxDir, "home"),
+				measureDiskSpace: () => ({ freeBytes: 50 * GB, totalBytes: 100 * GB }),
+				checkNetworkOnline: async () => true,
+				...opts.env,
+			},
+		});
+		return { overview, priv };
+	}
+
+	beforeEach(() => {
+		sandboxDir = mkdtempSync("/tmp/prune-sandbox-overview-");
+		writeFileSync(
+			join(sandboxDir, ".prune-test-sandbox"),
+			"PRUNE_TEST_SANDBOX_V1\n",
+		);
+		mkdirSync(join(sandboxDir, "home"), { recursive: true });
+		db = new PruneDatabase(join(sandboxDir, "prune.db"));
+		bus = new EngineEventBus();
+		supervisor = new JobSupervisor(db, bus);
+	});
+
+	afterEach(() => {
+		db.close();
+		rmSync(sandboxDir, { recursive: true, force: true });
+	});
+
+	describe("getCachedOverview & startSmartScan health classification", () => {
+		test("returns null before any scan and persists Healthy summary", async () => {
+			const caps = createCaps({ snapshotTools: ["snapper"] });
+			const { overview } = buildUnitOverview({ caps });
+
+			expect(overview.getCachedOverview()).toBeNull();
+
+			const job = overview.startSmartScan(caps);
+			const rec = await waitForJobTerminal(db, job.jobId);
+			expect(rec.status).toBe("succeeded");
+
+			const cached = overview.getCachedOverview();
+			expect(cached).not.toBeNull();
+			expect(cached?.status).toBe("Healthy");
+			expect(cached?.snapshotConfigured).toBe(true);
+			expect(cached?.diskFreeBytes).toBe(50 * GB);
+			expect(cached?.diskTotalBytes).toBe(100 * GB);
+		});
+
+		test("classifies Action Needed for critical disk space or security updates", async () => {
+			const caps = createCaps();
+			const { overview: diskCrit } = buildUnitOverview({
+				caps,
+				env: {
+					measureDiskSpace: () => ({ freeBytes: 2 * GB, totalBytes: 100 * GB }),
+				},
+			});
+			const job1 = diskCrit.startSmartScan(caps);
+			await waitForJobTerminal(db, job1.jobId);
+			const critSummary = diskCrit.getCachedOverview();
+			expect(critSummary?.status).toBe("Action Needed");
+			expect(critSummary?.statusReason).toContain("Critically low disk space");
+
+			const { overview: secUpdate } = buildUnitOverview({
+				caps,
+				ports: {
+					updates: {
+						probeSummary: async () =>
+							makeUpdateSummary({
+								items: [
+									{
+										name: "kernel",
+										source: "dnf",
+										currentVersion: "6.11",
+										newVersion: "6.12",
+										tags: ["security", "kernel"],
+									},
+								],
+							}),
+					},
+				},
+			});
+			const job2 = secUpdate.startSmartScan(caps);
+			await waitForJobTerminal(db, job2.jobId);
+			const secSummary = secUpdate.getCachedOverview();
+			expect(secSummary?.status).toBe("Action Needed");
+			expect(secSummary?.statusReason).toContain("Security updates available");
+		});
+
+		test("classifies Attention for low disk warn, failed units, reboot, updates, firmware, or >1GB caches", async () => {
+			const caps = createCaps();
+			const { overview } = buildUnitOverview({
+				caps,
+				env: {
+					measureDiskSpace: () => ({ freeBytes: 8 * GB, totalBytes: 100 * GB }),
+				},
+				ports: {
+					telemetry: {
+						getLatestSnapshot: async () => ({
+							failedUnits: ["cups.service"],
+						}),
+					},
+					updates: {
+						probeSummary: async () =>
+							makeUpdateSummary({
+								rebootRequired: true,
+								items: [
+									{
+										name: "bash",
+										source: "dnf",
+										currentVersion: "5.2.36",
+										newVersion: "5.2.37",
+										tags: [],
+									},
+								],
+							}),
+					},
+					firmware: {
+						getCachedReport: () => ({
+							firmwareUpdates: [
+								{
+									deviceId: "dev1",
+									deviceName: "NVMe",
+									vendor: "Samsung",
+									currentVersion: "1.0",
+									newVersion: "1.1",
+									requiresReboot: true,
+									isOfflineUpdate: false,
+								},
+							],
+						}),
+					},
+					cleaner: {
+						runPreviewNow: async () => ({
+							items: [makePreviewItem("thumbnails", 2 * GB, false)],
+						}),
+					},
+				},
+			});
+
+			const job = overview.startSmartScan(caps);
+			await waitForJobTerminal(db, job.jobId);
+			const summary = overview.getCachedOverview();
+			expect(summary?.status).toBe("Attention");
+			expect(summary?.statusReason).toContain("Low disk space");
+			expect(summary?.statusReason).toContain("1 failed systemd unit(s)");
+			expect(summary?.statusReason).toContain("System reboot required");
+			expect(summary?.statusReason).toContain("1 pending update(s)");
+			expect(summary?.statusReason).toContain("1 firmware update(s)");
+			expect(summary?.statusReason).toContain("Safe cleanup caches > 1 GB");
+		});
+	});
+
+	describe("startOneTapOptimize state machine & progress weights", () => {
+		test("emits weighted progress percentages and completes full step lifecycle", async () => {
+			db.updateSettings({ privilegeLeaseTimeout: "after-task" });
+			const caps = createCaps();
+			const { transport, spawnCount } = createRecordingTransport(() => ({
+				ok: true,
+			}));
+
+			const appliedOrder: string[] = [];
+			let updatesApplied = false;
+			const { overview } = buildUnitOverview({
+				caps,
+				transport,
+				ports: {
+					updates: {
+						probeSummary: async () =>
+							makeUpdateSummary({
+								items: updatesApplied
+									? []
+									: [
+											{
+												name: "bash",
+												source: "dnf",
+												currentVersion: "5.2.36",
+												newVersion: "5.2.37",
+												tags: [],
+											},
+											{
+												name: "org.mozilla.firefox",
+												source: "flatpak",
+												currentVersion: "132.0",
+												newVersion: "133.0",
+												tags: [],
+											},
+										],
+								previewDigestBySource: { dnf: "d1", flatpak: "f1" },
+							}),
+						evaluateOneTapEligibility: (summary) =>
+							summary.items.length === 0
+								? {
+										native: { eligible: false, count: 0 },
+										flatpak: { eligible: false, count: 0 },
+									}
+								: {
+										native: {
+											eligible: true,
+											source: "dnf",
+											count: 2,
+											digest: "d1",
+										},
+										flatpak: {
+											eligible: true,
+											count: 1,
+											digest: "f1",
+										},
+									},
+						applyWithPrivilegedSession: async (_ctx, priv, opts) => {
+							await priv.execute({
+								action: "pkg_upgrade",
+								params: {
+									manager: opts.source as "dnf" | "flatpak",
+									scope: "system",
+								},
+							});
+							updatesApplied = true;
+							appliedOrder.push(`update:${opts.source}`);
+							return { upgradedCount: opts.expectedCount ?? 1 };
+						},
+					},
+					cleaner: {
+						runPreviewNow: async () => ({
+							items: [
+								makePreviewItem("journal_vacuum", 512, true),
+								makePreviewItem("thumbnails", 128, false),
+							],
+						}),
+						getOneTapSafeTargets: () => ({
+							privilegedIds: ["journal_vacuum"],
+							unprivilegedIds: ["thumbnails"],
+						}),
+						applyPrivilegedTargetsWithSession: async (_ctx, priv, ids) => {
+							await priv.execute({
+								action: "journal_vacuum",
+								params: { retention: "7d" },
+							});
+							appliedOrder.push(`priv:${ids.join(",")}`);
+							return { applied: ids, freedBytes: 512, errors: [] };
+						},
+						applyUnprivilegedTargets: (_ctx, ids) => {
+							appliedOrder.push(`unpriv:${ids.join(",")}`);
+							return { applied: ids, freedBytes: 128 };
+						},
+					},
+				},
+			});
+
+			const events: OneTapOptimizeReport[] = [];
+			bus.attachSink({
+				jobUpdated: () => {},
+				jobLogBatch: () => {},
+				storageTreeDelta: () => {},
+				telemetryTick: () => {},
+				privilegeStateChanged: () => {},
+				trashUpdated: () => {},
+				oneTapProgress: (r) => events.push(r),
+			});
+
+			const job = overview.startOneTapOptimize(caps, { networkOnline: true });
+			const rec = await waitForJobTerminal(db, job.jobId);
+			expect(rec.status).toBe("succeeded");
+			expect(spawnCount()).toBe(1);
+			expect(appliedOrder).toEqual([
+				"update:dnf",
+				"update:flatpak",
+				"priv:journal_vacuum",
+				"unpriv:thumbnails",
+			]);
+
+			const pcts = events.map((e) => e.progressPct);
+			// Expected weighted milestones: 4 (scan) -> 15 (plan) -> 42 (+30) -> 60 (+20) -> 78 (+20) -> 92 (+15) -> 95 (verify) -> 100
+			expect(pcts).toContain(4);
+			expect(pcts).toContain(15);
+			expect(pcts).toContain(42);
+			expect(pcts).toContain(60);
+			expect(pcts).toContain(78);
+			expect(pcts).toContain(92);
+			expect(pcts).toContain(95);
+			expect(pcts.at(-1)).toBe(100);
+
+			const saved = overview.getLatestOneTapReport();
+			expect(saved?.phase).toBe("completed");
+			expect(saved?.updatedPackagesCount).toBe(3);
+			expect(saved?.freedBytes).toBe(640);
+			expect(saved?.noOp).toBe(false);
+			expect(saved?.steps.every((s) => s.status === "succeeded")).toBe(true);
+		});
+
+		test("cancels cleanly mid-pkg_upgrade without running unprivileged cleanup", async () => {
+			const caps = createCaps();
+			let unblockUpgrade: (() => void) | undefined;
+			let upgradeStartedResolve: (() => void) | undefined;
+			const upgradeStarted = new Promise<void>((r) => {
+				upgradeStartedResolve = r;
+			});
+			let unprivCalled = false;
+
+			const { transport } = createRecordingTransport(() => ({ ok: true }));
+			const { overview } = buildUnitOverview({
+				caps,
+				transport,
+				ports: {
+					updates: {
+						evaluateOneTapEligibility: () => ({
+							native: { eligible: true, source: "dnf", count: 1 },
+							flatpak: { eligible: false, count: 0 },
+						}),
+						applyWithPrivilegedSession: async (ctx) => {
+							upgradeStartedResolve?.();
+							await new Promise<void>((resolve, reject) => {
+								const onAbort = () =>
+									reject(new AppError("Cancelled", "Cancelled during upgrade"));
+								if (ctx.signal.aborted) {
+									onAbort();
+									return;
+								}
+								ctx.signal.addEventListener("abort", onAbort, { once: true });
+								unblockUpgrade = resolve;
+							});
+							return { upgradedCount: 1 };
+						},
+					},
+					cleaner: {
+						getOneTapSafeTargets: () => ({
+							privilegedIds: [],
+							unprivilegedIds: ["thumbnails"],
+						}),
+						applyUnprivilegedTargets: () => {
+							unprivCalled = true;
+							return { applied: ["thumbnails"], freedBytes: 10 };
+						},
+					},
+				},
+			});
+
+			const job = overview.startOneTapOptimize(caps, { networkOnline: true });
+			await upgradeStarted;
+			await supervisor.cancelJob(job.jobId);
+			unblockUpgrade?.();
+
+			const rec = await waitForJobTerminal(db, job.jobId);
+			expect(rec.status).toBe("cancelled");
+			expect(unprivCalled).toBe(false);
+
+			const report = overview.getLatestOneTapReport();
+			expect(report?.phase).toBe("cancelled");
+			expect(report?.steps.find((s) => s.id === "update_native")?.status).toBe(
+				"cancelled",
+			);
+			expect(
+				report?.steps.find((s) => s.id === "clean_safe_unpriv")?.status,
+			).toBe("cancelled");
+			expect(report?.steps.find((s) => s.id === "verify_health")?.status).toBe(
+				"cancelled",
+			);
+		});
+
+		test("cancels cleanly mid-unprivileged scan_diagnose without spawning helper", async () => {
+			const caps = createCaps();
+			let spawned = false;
+			const transport: HelperTransport = {
+				async spawn() {
+					spawned = true;
+					throw new Error("Should not spawn during cancelled scan_diagnose");
+				},
+			};
+
+			let scanStartedResolve: (() => void) | undefined;
+			const scanStarted = new Promise<void>((r) => {
+				scanStartedResolve = r;
+			});
+
+			const { overview } = buildUnitOverview({
+				caps,
+				transport,
+				ports: {
+					cleaner: {
+						runPreviewNow: async (signal) => {
+							scanStartedResolve?.();
+							await new Promise<void>((resolve, reject) => {
+								const onAbort = () =>
+									reject(new AppError("Cancelled", "Scan aborted"));
+								if (signal?.aborted) {
+									onAbort();
+									return;
+								}
+								signal?.addEventListener("abort", onAbort, { once: true });
+								setTimeout(resolve, 1000);
+							});
+							return { items: [] };
+						},
+					},
+				},
+			});
+
+			const job = overview.startOneTapOptimize(caps, { networkOnline: true });
+			await scanStarted;
+			await supervisor.cancelJob(job.jobId);
+
+			const rec = await waitForJobTerminal(db, job.jobId);
+			expect(rec.status).toBe("cancelled");
+			expect(spawned).toBe(false);
+
+			const report = overview.getLatestOneTapReport();
+			expect(report?.phase).toBe("cancelled");
+			expect(report?.steps.find((s) => s.id === "scan_diagnose")?.status).toBe(
+				"cancelled",
+			);
+			expect(report?.steps.find((s) => s.id === "update_native")?.status).toBe(
+				"cancelled",
+			);
+		});
+
+		test("aborts cleanly with zero unprivileged deletes on PolkitDenied", async () => {
+			const caps = createCaps();
+			const deniedTransport: HelperTransport = {
+				async spawn(): Promise<HelperProcessHandle> {
+					let exitCb: ((code: number, stderr: string) => void) | undefined;
+					setTimeout(() => {
+						exitCb?.(126, "Not authorized");
+					}, 2);
+					return {
+						sendLine: () => {},
+						onFrame: () => {},
+						onExit: (cb) => {
+							exitCb = cb;
+						},
+						close: () => {},
+					};
+				},
+			};
+
+			let unprivCalled = false;
+			const { overview } = buildUnitOverview({
+				caps,
+				transport: deniedTransport,
+				ports: {
+					cleaner: {
+						getOneTapSafeTargets: () => ({
+							privilegedIds: ["journal_vacuum"],
+							unprivilegedIds: ["thumbnails"],
+						}),
+						applyPrivilegedTargetsWithSession: async (_ctx, priv) => {
+							await priv.execute({
+								action: "journal_vacuum",
+								params: { retention: "7d" },
+							});
+							return {
+								applied: ["journal_vacuum"],
+								freedBytes: 64,
+								errors: [],
+							};
+						},
+						applyUnprivilegedTargets: () => {
+							unprivCalled = true;
+							return { applied: ["thumbnails"], freedBytes: 64 };
+						},
+					},
+				},
+			});
+
+			const job = overview.startOneTapOptimize(caps, { networkOnline: true });
+			const rec = await waitForJobTerminal(db, job.jobId);
+			expect(rec.status).toBe("failed");
+			expect(rec.errorCode).toBe("PolkitDenied");
+			expect(unprivCalled).toBe(false);
+
+			const report = overview.getLatestOneTapReport();
+			expect(report?.phase).toBe("failed");
+			expect(report?.errorCode).toBe("PolkitDenied");
+		});
+
+		test("continues remaining safe steps when native update fails with LockBusy", async () => {
+			const caps = createCaps();
+			const { transport } = createRecordingTransport(() => ({ ok: true }));
+			const { overview } = buildUnitOverview({
+				caps,
+				transport,
+				ports: {
+					updates: {
+						evaluateOneTapEligibility: () => ({
+							native: { eligible: true, source: "dnf", count: 1 },
+							flatpak: { eligible: true, count: 1 },
+						}),
+						applyWithPrivilegedSession: async (_ctx, _priv, opts) => {
+							if (opts.source === "dnf") {
+								throw new AppError(
+									"LockBusy",
+									"DNF transaction lock is active",
+								);
+							}
+							return { upgradedCount: opts.expectedCount ?? 1 };
+						},
+					},
+					cleaner: {
+						getOneTapSafeTargets: () => ({
+							privilegedIds: [],
+							unprivilegedIds: ["thumbnails"],
+						}),
+						applyUnprivilegedTargets: (_ctx, ids) => ({
+							applied: ids,
+							freedBytes: 256,
+						}),
+					},
+				},
+			});
+
+			const job = overview.startOneTapOptimize(caps, { networkOnline: true });
+			const rec = await waitForJobTerminal(db, job.jobId);
+			expect(rec.status).toBe("succeeded");
+
+			const report = overview.getLatestOneTapReport();
+			expect(report?.steps.find((s) => s.id === "update_native")?.status).toBe(
+				"failed",
+			);
+			expect(report?.steps.find((s) => s.id === "update_flatpak")?.status).toBe(
+				"succeeded",
+			);
+			expect(
+				report?.steps.find((s) => s.id === "clean_safe_unpriv")?.status,
+			).toBe("succeeded");
+			expect(report?.failedCount).toBe(1);
+			expect(report?.updatedPackagesCount).toBe(1);
+			expect(report?.freedBytes).toBe(256);
+		});
+
+		test("skips privileged steps and runs unprivileged cleanup when helper is not installed", async () => {
+			const caps = createCaps({ hasHelperInstalled: false });
+			let spawned = false;
+			const transport: HelperTransport = {
+				async spawn() {
+					spawned = true;
+					throw new Error("Should not spawn when helper missing");
+				},
+			};
+
+			const { overview } = buildUnitOverview({
+				caps,
+				transport,
+				ports: {
+					updates: {
+						evaluateOneTapEligibility: () => ({
+							native: { eligible: true, source: "dnf", count: 1 },
+							flatpak: { eligible: true, count: 1 },
+						}),
+					},
+					cleaner: {
+						getOneTapSafeTargets: () => ({
+							privilegedIds: ["journal_vacuum"],
+							unprivilegedIds: ["thumbnails"],
+						}),
+						applyUnprivilegedTargets: (_ctx, ids) => ({
+							applied: ids,
+							freedBytes: 512,
+						}),
+					},
+				},
+			});
+
+			const job = overview.startOneTapOptimize(caps, { networkOnline: true });
+			const rec = await waitForJobTerminal(db, job.jobId);
+			expect(rec.status).toBe("succeeded");
+			expect(spawned).toBe(false);
+
+			const report = overview.getLatestOneTapReport();
+			expect(report?.steps.find((s) => s.id === "update_native")?.status).toBe(
+				"skipped",
+			);
+			expect(report?.steps.find((s) => s.id === "update_flatpak")?.status).toBe(
+				"skipped",
+			);
+			expect(
+				report?.steps.find((s) => s.id === "clean_safe_priv")?.status,
+			).toBe("skipped");
+			expect(
+				report?.steps.find((s) => s.id === "clean_safe_unpriv")?.status,
+			).toBe("succeeded");
+			expect(report?.freedBytes).toBe(512);
+		});
+
+		test("completes cleanly as no-op when system is already updated and clean", async () => {
+			const caps = createCaps();
+			const { overview } = buildUnitOverview({ caps });
+
+			const job = overview.startOneTapOptimize(caps, { networkOnline: true });
+			const rec = await waitForJobTerminal(db, job.jobId);
+			expect(rec.status).toBe("succeeded");
+
+			const report = overview.getLatestOneTapReport();
+			expect(report?.phase).toBe("completed");
+			expect(report?.progressPct).toBe(100);
+			expect(report?.noOp).toBe(true);
+			expect(report?.skippedCount).toBe(4);
+		});
+	});
+
+	describe("Real-wiring integration with UpdatesService + CleanerService", () => {
+		test("executes updates + safe cleanup in a single runJobTask('session') spawn", async () => {
+			db.updateSettings({ privilegeLeaseTimeout: "after-task" });
+			const thumbDir = join(sandboxDir, "home", ".cache", "thumbnails");
+			mkdirSync(thumbDir, { recursive: true });
+			const thumbFile = join(thumbDir, "sample.png");
+			writeFileSync(thumbFile, "thumb-bytes");
+
+			let upgraded = false;
+			const helperCalls: Array<{ action: string; manager?: unknown }> = [];
+			const { transport, spawnCount } = createRecordingTransport(
+				(action, params) => {
+					helperCalls.push({ action, manager: params.manager });
+					if (action === "pkg_upgrade") {
+						upgraded = true;
+					}
+					return { ok: true, data: {} };
+				},
+			);
+
+			const runner: CommandRunner = {
+				hasBinary: (bin) => bin === "dnf5" || bin === "flatpak",
+				async run(argv) {
+					if (argv[0] === "dnf5" && argv[1] === "needs-restarting") {
+						return { exitCode: 0, stdout: "", stderr: "" };
+					}
+					if (argv[0] === "dnf5" && argv[1] === "check-upgrade") {
+						return upgraded
+							? { exitCode: 0, stdout: "", stderr: "" }
+							: {
+									exitCode: 100,
+									stdout: "bash.x86_64 5.2.37-1.fc44 updates\n",
+									stderr: "",
+								};
+					}
+					if (argv[0] === "flatpak" && argv[1] === "remote-ls") {
+						return upgraded
+							? { exitCode: 0, stdout: "", stderr: "" }
+							: {
+									exitCode: 0,
+									stdout: "app/org.mozilla.firefox/x86_64/stable\t133.0\n",
+									stderr: "",
+								};
+					}
+					if (argv[0] === "journalctl" && argv[1] === "--disk-usage") {
+						return {
+							exitCode: 0,
+							stdout:
+								"Archived and active journals take up 128.0M in the file system.\n",
+							stderr: "",
+						};
+					}
+					return { exitCode: 1, stdout: "", stderr: "" };
+				},
+				async stream() {
+					return { exitCode: 1, stdout: "", stderr: "" };
+				},
+			};
+
+			const caps = createCaps({ hasJournalctl: true });
+			const priv = new PrivilegeSessionManager(bus, transport);
+			priv.configure({
+				helperInstalled: caps.hasHelperInstalled,
+				helperPath: caps.helperPath,
+				polkitAgentDetected: caps.hasPolkitAgent,
+				leaseTimeout: db.getSettings().privilegeLeaseTimeout,
+			});
+			const trashService = new TrashService(db, bus);
+
+			const cleaner = createCleanerSlice({
+				supervisor,
+				db,
+				runner,
+				privilegeSession: priv,
+				trashService,
+				getCapabilities: () => caps,
+				env: {
+					homeDir: join(sandboxDir, "home"),
+					xdgCacheHome: join(sandboxDir, "home", ".cache"),
+					xdgDataHome: join(sandboxDir, "home", ".local", "share"),
+					procRoot: join(sandboxDir, "empty-proc"),
+					coredumpDir: join(sandboxDir, "empty-core"),
+				},
+			});
+			const updates = new UpdatesService({
+				supervisor,
+				db,
+				runner,
+				privilegeSession: priv,
+				getCapabilities: () => caps,
+				env: {
+					sysPowerPath: join(sandboxDir, "empty-power"),
+					rebootRequiredPath: join(sandboxDir, "no-reboot-required"),
+				},
+			});
+			const ports = createStubPorts();
+			const overview = createOverviewSlice({
+				supervisor,
+				db,
+				bus,
+				privilegeSession: priv,
+				storage: ports.storage,
+				cleaner,
+				telemetry: ports.telemetry,
+				updates,
+				firmware: ports.firmware,
+				env: {
+					homeDir: join(sandboxDir, "home"),
+					measureDiskSpace: () => ({
+						freeBytes: 50 * GB,
+						totalBytes: 100 * GB,
+					}),
+					checkNetworkOnline: async () => true,
+				},
+			});
+
+			const job = overview.startOneTapOptimize(caps, { networkOnline: true });
+			const rec = await waitForJobTerminal(db, job.jobId);
+
+			expect(rec.status).toBe("succeeded");
+			expect(spawnCount()).toBe(1);
+			const callKeys = helperCalls.map((c) => `${c.action}:${c.manager ?? ""}`);
+			expect(callKeys.slice(0, 2)).toEqual([
+				"pkg_upgrade:dnf",
+				"pkg_upgrade:flatpak",
+			]);
+			expect(callKeys.at(-1)).toBe("journal_vacuum:");
+			expect(existsSync(thumbFile)).toBe(false);
+			const saved = overview.getLatestOneTapReport();
+			expect(saved?.phase).toBe("completed");
+			expect(saved?.updatedPackagesCount).toBe(2);
+			expect(saved?.freedBytes).toBeGreaterThan(0);
+			expect(saved?.noOp).toBe(false);
+		});
+	});
+});

@@ -1,0 +1,14 @@
+Source: prune
+Section: utils
+Priority: optional
+Maintainer: Prune Contributors <maintainers@prune.invalid>
+Standards-Version: 4.6.2
+
+Package: prune
+Architecture: amd64
+Depends: python3 (>= 3.10), pkexec | policykit-1, libayatana-appindicator3-1, libwebkit2gtk-4.1-0
+Recommends: fwupd, snapper
+Description: Native Linux system maintenance utility
+ Prune unifies storage insights, isolated staging trash cleaning,
+ zero-spawn telemetry, atomic native/Flatpak updates with snapshots,
+ and read-only PCI/kernel driver + fwupdmgr LVFS firmware updates.
