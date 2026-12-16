@@ -17,7 +17,7 @@ import { AppShell } from "./shared-ui/AppShell";
 import { CommandPalette } from "./shared-ui/CommandPalette";
 import { mapReducedMotion } from "./shared-ui/format";
 import { Button, KiboCodeBlock, ModalSheet } from "./shared-ui/primitives";
-import { createShellStore } from "./shared-ui/shell-store";
+import { canLockPrivilege, createShellStore } from "./shared-ui/shell-store";
 
 export function App() {
 	const [store] = useState(() => createShellStore());
@@ -88,10 +88,7 @@ export function App() {
 		[state, store],
 	);
 
-	const canLock =
-		state.privilegeStatus?.state === "unlocked" &&
-		!state.privilegeStatus.commitGuardedActive &&
-		!state.privilegeStatus.inUse;
+	const canLock = canLockPrivilege(state.privilegeStatus);
 
 	const initialReducedMotion =
 		state.settings?.reducedMotion ??

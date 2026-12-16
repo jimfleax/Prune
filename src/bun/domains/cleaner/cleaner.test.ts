@@ -4,14 +4,16 @@ import {
 	lstatSync,
 	mkdirSync,
 	mkdtempSync,
+	readFileSync,
 	realpathSync,
 	rmSync,
 	symlinkSync,
 	utimesSync,
 	writeFileSync,
 } from "node:fs";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import {
+	createSubprocessTransport,
 	EngineEventBus,
 	type HelperProcessHandle,
 	type HelperTransport,
@@ -21,6 +23,10 @@ import {
 	TrashService,
 } from "#bun/engine/index.ts";
 import type { CommandRunner } from "#bun/platform/exec.ts";
+import {
+	createTestSandbox,
+	type TestSandbox,
+} from "#bun/platform/test-shim.ts";
 import { AppError } from "#shared/errors.ts";
 import type { SystemCapabilities } from "#shared/schemas/system.ts";
 import { CleanerService, planSafeTargets } from "./index";
@@ -774,5 +780,337 @@ describe("CleanerService (sandboxed)", () => {
 		});
 		await Bun.sleep(40);
 		expect(db.getJob(job.jobId)?.status).toBe("succeeded");
+	});
+});
+
+const HELPER_SESSION_SCRIPT = resolve(
+	process.cwd(),
+	"ops/helper/prune-helper-session",
+);
+
+async function waitForCleanerJob(
+	db: PruneDatabase,
+	jobId: string,
+	timeoutMs = 5000,
+) {
+	const deadline = Date.now() + timeoutMs;
+	while (Date.now() < deadline) {
+		const job = db.getJob(jobId);
+		if (
+			job &&
+			(job.status === "succeeded" ||
+				job.status === "failed" ||
+				job.status === "cancelled")
+		) {
+			return job;
+		}
+		await Bun.sleep(15);
+	}
+	throw new Error(`Timed out waiting for cleaner job ${jobId}`);
+}
+
+function makeLiveCleanerCaps(
+	overrides: Partial<SystemCapabilities> = {},
+): SystemCapabilities {
+	return {
+		distroId: "fedora",
+		distroName: "Fedora",
+		distroFamily: "fedora",
+		packageManagers: [],
+		snapshotTools: [],
+		isImmutableOs: false,
+		hasSystemd: true,
+		hasPolkitAgent: true,
+		hasHelperInstalled: true,
+		helperPath: "/usr/lib/prune/prune-helper-session",
+		hasFwupd: false,
+		hasPkexec: true,
+		hasJournalctl: false,
+		hasSensors: false,
+		mounts: [],
+		excludedMounts: [],
+		...overrides,
+	};
+}
+
+describe("Live Bun <-> prune_helper_core.py cleaner parity", () => {
+	let sandbox: TestSandbox;
+	let origXdgData: string | undefined;
+	let db: PruneDatabase;
+	let bus: EngineEventBus;
+	let supervisor: JobSupervisor;
+	let trashService: TrashService;
+	let env: CleanerEnvironment;
+
+	beforeEach(() => {
+		sandbox = createTestSandbox("cleaner-live");
+		origXdgData = process.env.XDG_DATA_HOME;
+		const homeDir = sandbox.mkdir("home");
+		const xdgCacheHome = sandbox.mkdir("home/.cache");
+		const xdgDataHome = sandbox.mkdir("home/.local/share");
+		process.env.XDG_DATA_HOME = xdgDataHome;
+
+		db = new PruneDatabase(sandbox.resolve("prune.db"));
+		bus = new EngineEventBus();
+		supervisor = new JobSupervisor(db, bus);
+		trashService = new TrashService(db, bus);
+		env = {
+			homeDir,
+			xdgCacheHome,
+			xdgDataHome,
+			procRoot: sandbox.mkdir("proc"),
+			coredumpDir: sandbox.mkdir("var/lib/systemd/coredump"),
+			varCacheRoot: sandbox.mkdir("var/cache"),
+			nowMs: () => Date.now(),
+		};
+	});
+
+	afterEach(() => {
+		if (origXdgData === undefined) {
+			delete process.env.XDG_DATA_HOME;
+		} else {
+			process.env.XDG_DATA_HOME = origXdgData;
+		}
+		db.close();
+		sandbox.cleanup();
+	});
+
+	function createLiveCleaner(caps: SystemCapabilities): CleanerService {
+		const transport = createSubprocessTransport(
+			() => ["python3", "-u", HELPER_SESSION_SCRIPT],
+			sandbox.helperEnv(),
+		);
+		const priv = new PrivilegeSessionManager(bus, transport);
+		priv.configure({
+			helperInstalled: true,
+			helperPath: "/usr/lib/prune/prune-helper-session",
+			polkitAgentDetected: true,
+			leaseTimeout: "after-task",
+		});
+		return new CleanerService({
+			supervisor,
+			db,
+			runner: sandbox.createRunner(),
+			privilegeSession: priv,
+			trashService,
+			getCapabilities: () => caps,
+			env,
+		});
+	}
+
+	test("coredump_clean: preview digest parity deletes regular files and rejects drift", async () => {
+		const dump1 = sandbox.writeFile(
+			"var/lib/systemd/coredump/core.1001.zst",
+			"dump-one",
+		);
+		const dump2 = sandbox.writeFile(
+			"var/lib/systemd/coredump/core.1002.zst",
+			"dump-two",
+		);
+		const keepSubdir = sandbox.mkdir("var/lib/systemd/coredump/keep-subdir");
+
+		const cleaner = createLiveCleaner(makeLiveCleanerCaps());
+		const preview1 = await cleaner.runPreviewNow();
+		const coredumpItem1 = preview1.items.find((i) => i.id === "coredumps");
+		expect(coredumpItem1?.expectedCount).toBe(2);
+		expect(coredumpItem1?.previewDigest).toMatch(/^[a-f0-9]{64}$/);
+
+		const sub1 = cleaner.startApply(["coredumps"], {
+			expectedHash: preview1.previewHash,
+		});
+		const job1 = await waitForCleanerJob(db, sub1.jobId);
+		expect(job1.status).toBe("succeeded");
+		expect(existsSync(dump1)).toBe(false);
+		expect(existsSync(dump2)).toBe(false);
+		expect(existsSync(keepSubdir)).toBe(true);
+
+		// Drift scenario: new coredump arrives after preview -> PreviewDrifted, zero deletes
+		const dump3 = sandbox.writeFile(
+			"var/lib/systemd/coredump/core.1003.zst",
+			"dump-three",
+		);
+		const preview2 = await cleaner.runPreviewNow();
+		const dump4 = sandbox.writeFile(
+			"var/lib/systemd/coredump/core.1004.zst",
+			"dump-four",
+		);
+
+		const sub2 = cleaner.startApply(["coredumps"], {
+			expectedHash: preview2.previewHash,
+		});
+		const job2 = await waitForCleanerJob(db, sub2.jobId);
+		expect(job2.status).toBe("failed");
+		expect(job2.errorCode).toBe("PreviewDrifted");
+		expect(existsSync(dump3)).toBe(true);
+		expect(existsSync(dump4)).toBe(true);
+	});
+
+	test("flatpak_unused_system: parity passes expected_runtimes and fails closed on drift", async () => {
+		const fixturePath = sandbox.writeFile(
+			"fixtures/flatpak-unused.txt",
+			"1.\t\truntime/org.gnome.Platform/x86_64/46\n",
+		);
+		const logPath = sandbox.resolve("flatpak-invocations.log");
+		sandbox.writeShim(
+			"flatpak",
+			[
+				"#!/usr/bin/env python3",
+				"import sys",
+				"args = sys.argv[1:]",
+				"if '--unused' in args and '--assumeno' in args:",
+				`    with open(${JSON.stringify(fixturePath)}, encoding='utf-8') as f: sys.stdout.write(f.read())`,
+				"    raise SystemExit(0)",
+				"if args[:3] == ['uninstall', '--system', '-y']:",
+				`    with open(${JSON.stringify(logPath)}, 'a', encoding='utf-8') as f: f.write(' '.join(args) + '\\n')`,
+				"    raise SystemExit(0)",
+				"raise SystemExit(1)",
+			].join("\n"),
+		);
+
+		const cleaner = createLiveCleaner(
+			makeLiveCleanerCaps({ packageManagers: ["flatpak"] }),
+		);
+		const preview = await cleaner.runPreviewNow();
+		const fpItem = preview.items.find((i) => i.id === "flatpak_unused");
+		expect(fpItem?.expectedRuntimes).toEqual([
+			"runtime/org.gnome.Platform/x86_64/46",
+		]);
+
+		const subOk = cleaner.startApply(["flatpak_unused"], {
+			expectedHash: preview.previewHash,
+		});
+		const jobOk = await waitForCleanerJob(db, subOk.jobId);
+		expect(jobOk.status).toBe("succeeded");
+		expect(readFileSync(logPath, "utf8").trim()).toBe(
+			"uninstall --system -y runtime/org.gnome.Platform/x86_64/46",
+		);
+
+		// Drift: runtime disappeared before Apply
+		rmSync(logPath, { force: true });
+		sandbox.writeFile("fixtures/flatpak-unused.txt", "");
+		const subDrift = cleaner.startApply(["flatpak_unused"], {
+			expectedHash: preview.previewHash,
+		});
+		const jobDrift = await waitForCleanerJob(db, subDrift.jobId);
+		expect(jobDrift.status).toBe("failed");
+		expect(jobDrift.errorCode).toBe("PreviewDrifted");
+		expect(existsSync(logPath)).toBe(false);
+	});
+
+	test("pkg_remove_orphans: pacman parity executes subset and rejects drifted orphan list", async () => {
+		const fixturePath = sandbox.writeFile(
+			"fixtures/pacman-orphans.txt",
+			"orphan-a\norphan-b\n",
+		);
+		const logPath = sandbox.resolve("pacman-orphans.log");
+		sandbox.writeShim(
+			"pacman",
+			[
+				"#!/usr/bin/env python3",
+				"import sys",
+				"args = sys.argv[1:]",
+				"if args == ['-Qdtq']:",
+				`    with open(${JSON.stringify(fixturePath)}, encoding='utf-8') as f: data = f.read()`,
+				"    sys.stdout.write(data)",
+				"    raise SystemExit(0 if data.strip() else 1)",
+				"if args[:2] == ['-R', '--noconfirm']:",
+				`    with open(${JSON.stringify(logPath)}, 'a', encoding='utf-8') as f: f.write(' '.join(args) + '\\n')`,
+				"    raise SystemExit(0)",
+				"raise SystemExit(1)",
+			].join("\n"),
+		);
+
+		const cleaner = createLiveCleaner(
+			makeLiveCleanerCaps({
+				distroId: "arch",
+				distroFamily: "arch",
+				packageManagers: ["pacman"],
+			}),
+		);
+		const preview = await cleaner.runPreviewNow();
+		const orphanItem = preview.items.find((i) => i.id === "pkg_orphans");
+		expect(orphanItem?.expectedPackages).toEqual(["orphan-a", "orphan-b"]);
+
+		const subOk = cleaner.startApply(["pkg_orphans"], {
+			expectedHash: preview.previewHash,
+		});
+		const jobOk = await waitForCleanerJob(db, subOk.jobId);
+		expect(jobOk.status).toBe("succeeded");
+		expect(readFileSync(logPath, "utf8").trim()).toBe(
+			"-R --noconfirm orphan-a orphan-b",
+		);
+
+		// Drift: one orphan disappeared before Apply
+		rmSync(logPath, { force: true });
+		sandbox.writeFile("fixtures/pacman-orphans.txt", "orphan-a\n");
+		const subDrift = cleaner.startApply(["pkg_orphans"], {
+			expectedHash: preview.previewHash,
+		});
+		const jobDrift = await waitForCleanerJob(db, subDrift.jobId);
+		expect(jobDrift.status).toBe("failed");
+		expect(jobDrift.errorCode).toBe("PreviewDrifted");
+		expect(existsSync(logPath)).toBe(false);
+	});
+
+	test("pkg_clean_cache & journal_vacuum: scans varCacheRoot and executes shimmed helper commands", async () => {
+		const cachedRpm = sandbox.writeFile(
+			"var/cache/dnf/cached-pkg.rpm",
+			"R".repeat(4096),
+		);
+		const logPath = sandbox.resolve("cleaner-cmds.log");
+		const dnfScript = [
+			"#!/usr/bin/env python3",
+			"import os, sys",
+			"args = sys.argv[1:]",
+			"if 'autoremove' in args:",
+			"    raise SystemExit(0)",
+			"if 'clean' in args:",
+			`    with open(${JSON.stringify(logPath)}, 'a', encoding='utf-8') as f: f.write('dnf:' + ' '.join(args) + '\\n')`,
+			`    if os.path.exists(${JSON.stringify(cachedRpm)}): os.unlink(${JSON.stringify(cachedRpm)})`,
+			"    raise SystemExit(0)",
+			"raise SystemExit(1)",
+		].join("\n");
+		sandbox.writeShim("dnf", dnfScript);
+		sandbox.writeShim("dnf5", dnfScript);
+		sandbox.writeShim(
+			"journalctl",
+			[
+				"#!/usr/bin/env python3",
+				"import sys",
+				"args = sys.argv[1:]",
+				"if args == ['--disk-usage']:",
+				"    print('Archived and active journals take up 48.0M in the file system.')",
+				"    raise SystemExit(0)",
+				"if any(a.startswith('--vacuum-time=') for a in args):",
+				`    with open(${JSON.stringify(logPath)}, 'a', encoding='utf-8') as f: f.write('journalctl:' + ' '.join(args) + '\\n')`,
+				"    raise SystemExit(0)",
+				"raise SystemExit(1)",
+			].join("\n"),
+		);
+
+		const cleaner = createLiveCleaner(
+			makeLiveCleanerCaps({
+				packageManagers: ["dnf"],
+				hasJournalctl: true,
+			}),
+		);
+		const preview = await cleaner.runPreviewNow();
+		const pkgCache = preview.items.find((i) => i.id === "pkg_cache_old");
+		const journal = preview.items.find((i) => i.id === "journal_vacuum");
+		expect(pkgCache?.estimatedBytes).toBeGreaterThan(0);
+		expect(journal?.estimatedBytes).toBe(48 * 1024 * 1024);
+
+		const sub = cleaner.startApply(["pkg_cache_old", "journal_vacuum"], {
+			expectedHash: preview.previewHash,
+		});
+		const job = await waitForCleanerJob(db, sub.jobId);
+		expect(job.status).toBe("succeeded");
+		expect(existsSync(cachedRpm)).toBe(false);
+
+		const logged = readFileSync(logPath, "utf8").trim().split("\n");
+		expect(logged).toEqual([
+			"dnf:clean packages",
+			"journalctl:--vacuum-time=7d",
+		]);
 	});
 });

@@ -37,7 +37,22 @@ export interface PrivilegeCardMeta {
 	dotClass: string;
 	textClass: string;
 	actionKind: "lock" | "setup" | "none";
+	actionLabel: "Lock" | "Enable" | null;
 	tooltip: string;
+}
+
+export interface SidebarCollapseControlMeta {
+	isNarrowViewport: boolean;
+	isCollapsed: boolean;
+	canToggle: boolean;
+	tooltip: string;
+}
+
+/**
+ * Returns whether manual sidebar collapse toggling is permitted at the given viewport width.
+ */
+export function canToggleSidebarCollapse(viewportWidth: number): boolean {
+	return viewportWidth >= SIDEBAR_AUTO_COLLAPSE_BREAKPOINT_PX;
 }
 
 /**
@@ -47,10 +62,28 @@ export function resolveEffectiveCollapsed(
 	manualCollapsed: boolean,
 	viewportWidth: number,
 ): boolean {
-	if (viewportWidth < SIDEBAR_AUTO_COLLAPSE_BREAKPOINT_PX) {
+	if (!canToggleSidebarCollapse(viewportWidth)) {
 		return true;
 	}
 	return manualCollapsed;
+}
+
+/**
+ * Derives effective collapse state and toggle tooltip metadata for the sidebar rail.
+ */
+export function getCollapseControlMeta(
+	manualCollapsed: boolean,
+	viewportWidth: number,
+): SidebarCollapseControlMeta {
+	const canToggle = canToggleSidebarCollapse(viewportWidth);
+	const isNarrowViewport = !canToggle;
+	const isCollapsed = resolveEffectiveCollapsed(manualCollapsed, viewportWidth);
+	const tooltip = isNarrowViewport
+		? "Sidebar auto-collapses on narrow windows"
+		: isCollapsed
+			? "Expand sidebar"
+			: "Collapse sidebar";
+	return { isNarrowViewport, isCollapsed, canToggle, tooltip };
 }
 
 /**
@@ -71,6 +104,7 @@ export function getPrivilegeCardMeta(
 			dotClass: "bg-[var(--signal-warn)]",
 			textClass: "text-[var(--signal-warn)]",
 			actionKind: "none",
+			actionLabel: null,
 			tooltip:
 				"Locked while a system or firmware update is being applied so nothing interrupts it.",
 		};
@@ -82,6 +116,7 @@ export function getPrivilegeCardMeta(
 			dotClass: "bg-[var(--accent-prune)]",
 			textClass: "text-[var(--accent-prune)]",
 			actionKind: "none",
+			actionLabel: null,
 			tooltip:
 				"An admin task is running; access will lock automatically when it finishes.",
 		};
@@ -93,6 +128,7 @@ export function getPrivilegeCardMeta(
 			dotClass: "bg-[var(--signal-ok)]",
 			textClass: "text-[var(--signal-ok)]",
 			actionKind: "lock",
+			actionLabel: "Lock",
 			tooltip: "Admin access is temporarily unlocked. Click to lock it now.",
 		};
 	}
@@ -103,6 +139,7 @@ export function getPrivilegeCardMeta(
 			dotClass: "bg-[var(--ink-subtle)]",
 			textClass: "text-[var(--ink-muted)]",
 			actionKind: "none",
+			actionLabel: null,
 			tooltip:
 				"Admin access is locked. You will only be asked for a password when needed.",
 		};
@@ -114,6 +151,7 @@ export function getPrivilegeCardMeta(
 			dotClass: "bg-[var(--signal-info)]",
 			textClass: "text-[var(--signal-info)]",
 			actionKind: "none",
+			actionLabel: null,
 			tooltip:
 				"Read-only OS: install Prune as a system package to enable admin maintenance.",
 		};
@@ -124,15 +162,51 @@ export function getPrivilegeCardMeta(
 		dotClass: "bg-[var(--signal-warn)]",
 		textClass: "text-[var(--signal-warn)]",
 		actionKind: "setup",
+		actionLabel: "Enable",
 		tooltip:
 			"One-time setup: click to install Prune's background helper (/usr/lib/prune/) with one password prompt.",
 	};
 }
 
-function readStoredCollapsed(): boolean {
-	if (typeof window === "undefined") return false;
+function resolveStorage(
+	storage?: Pick<Storage, "getItem" | "setItem"> | null,
+): Pick<Storage, "getItem" | "setItem"> | null {
+	if (storage !== undefined) return storage;
+	if (typeof window === "undefined") return null;
 	try {
-		return window.localStorage.getItem(SIDEBAR_STORAGE_KEY) === "true";
+		return window.localStorage;
+	} catch {
+		return null;
+	}
+}
+
+/**
+ * Reads persisted manual sidebar collapse preference safely from storage.
+ */
+export function readStoredCollapsed(
+	storage?: Pick<Storage, "getItem"> | null,
+): boolean {
+	const target = storage !== undefined ? storage : resolveStorage(undefined);
+	if (!target) return false;
+	try {
+		return target.getItem(SIDEBAR_STORAGE_KEY) === "true";
+	} catch {
+		return false;
+	}
+}
+
+/**
+ * Persists manual sidebar collapse preference safely to storage.
+ */
+export function writeStoredCollapsed(
+	collapsed: boolean,
+	storage?: Pick<Storage, "setItem"> | null,
+): boolean {
+	const target = storage !== undefined ? storage : resolveStorage(undefined);
+	if (!target) return false;
+	try {
+		target.setItem(SIDEBAR_STORAGE_KEY, String(collapsed));
+		return true;
 	} catch {
 		return false;
 	}
@@ -160,8 +234,9 @@ export function SidebarNav({
 	const panelDurationSec = useTokenDurationSec("--duration-panel", 0.22);
 	const reducedMotion = useReducedMotionPreference();
 
-	const [manualCollapsed, setManualCollapsed] =
-		useState<boolean>(readStoredCollapsed);
+	const [manualCollapsed, setManualCollapsed] = useState<boolean>(() =>
+		readStoredCollapsed(),
+	);
 	const [viewportWidth, setViewportWidth] = useState<number>(() =>
 		typeof window === "undefined"
 			? SIDEBAR_AUTO_COLLAPSE_BREAKPOINT_PX
@@ -179,18 +254,17 @@ export function SidebarNav({
 		return () => window.removeEventListener("resize", syncWidth);
 	}, []);
 
-	const isNarrowViewport = viewportWidth < SIDEBAR_AUTO_COLLAPSE_BREAKPOINT_PX;
-	const isCollapsed = resolveEffectiveCollapsed(manualCollapsed, viewportWidth);
+	const {
+		isNarrowViewport,
+		isCollapsed,
+		tooltip: collapseTooltip,
+	} = getCollapseControlMeta(manualCollapsed, viewportWidth);
 
 	const toggleManualCollapsed = () => {
 		if (isNarrowViewport) return;
 		setManualCollapsed((prev) => {
 			const next = !prev;
-			try {
-				window.localStorage.setItem(SIDEBAR_STORAGE_KEY, String(next));
-			} catch {
-				// Ignore storage errors in restricted sandboxes.
-			}
+			writeStoredCollapsed(next);
 			return next;
 		});
 	};
@@ -313,12 +387,6 @@ export function SidebarNav({
 
 		return button;
 	};
-
-	const collapseTooltip = isNarrowViewport
-		? "Sidebar auto-collapses on narrow windows"
-		: isCollapsed
-			? "Expand sidebar"
-			: "Collapse sidebar";
 
 	const footerStatusIcon =
 		privMeta.actionKind === "setup" ? (
@@ -513,7 +581,7 @@ export function SidebarNav({
 												</span>
 											</span>
 											<span className="shrink-0 text-xs text-[var(--ink-muted)]">
-												{privMeta.actionKind === "lock" ? "Lock" : "Enable"}
+												{privMeta.actionLabel}
 											</span>
 										</button>
 									) : (

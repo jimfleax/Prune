@@ -139,6 +139,17 @@ function describePolkitHint(): string {
 	return "No desktop password prompt (Polkit agent) is running. GNOME and KDE start one automatically; on Hyprland, Sway, or wlroots, start polkit-gnome-authentication-agent-1, hyprpolkitagent, or soteria (on COSMIC, start cosmic-osd), then try again.";
 }
 
+/** Returns whether manual privilege locking is permitted for the current lease state. */
+export function canLockPrivilege(
+	privilegeStatus: PrivilegeStatusDto | null,
+): boolean {
+	return (
+		privilegeStatus?.state === "unlocked" &&
+		!privilegeStatus.commitGuardedActive &&
+		!privilegeStatus.inUse
+	);
+}
+
 function upsertBoundedJob(
 	jobs: JobRecord[],
 	job: JobRecord,

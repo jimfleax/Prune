@@ -304,68 +304,210 @@ class TestPruneHelperCore(unittest.TestCase):
         self.assertTrue(parsed["line"].endswith("... [truncated]"))
 
     def test_multiplexed_io_handles_large_stderr_and_live_cancel(self):
-        # 1. >64 KB stderr before stdout closes must not deadlock.
+        # 1. >64 KB stderr before stdout closes must not deadlock (real sandbox probes).
         # 2. Live cancel terminates active immediate child pgid cleanly.
-        script = (
-            "import sys, time\n"
-            "sys.stderr.write(('E' * 128 + '\\n') * 700)\n"
-            "sys.stderr.flush()\n"
-            "sys.stdout.write('42\\n')\n"
-            "sys.stdout.flush()\n"
-        )
-        helper_proc = subprocess.Popen(
-            [sys.executable, "-u", "-c", f"import sys; sys.path.insert(0, {os.path.dirname(os.path.abspath(__file__))!r}); import prune_helper_core as c; c.main('session')"],
-            stdin=subprocess.PIPE,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-        )
+        import time
+
+        sandbox = self._create_sandbox()
+        helper_proc = None
         try:
+            ac_dir = os.path.join(sandbox, "sys/class/power_supply/AC")
+            os.makedirs(ac_dir, exist_ok=True)
+            with open(os.path.join(ac_dir, "type"), "w", encoding="utf-8") as fh:
+                fh.write("Mains\n")
+            with open(os.path.join(ac_dir, "online"), "w", encoding="utf-8") as fh:
+                fh.write("1\n")
+
+            snap_root = os.path.join(sandbox, "snap-root")
+            os.makedirs(snap_root, exist_ok=True)
+            os.makedirs(os.path.join(sandbox, "etc/snapper/configs"), exist_ok=True)
+            with open(
+                os.path.join(sandbox, "etc/snapper/configs/root"),
+                "w",
+                encoding="utf-8",
+            ) as fh:
+                fh.write(f'SUBVOLUME="{snap_root}"\n')
+
+            bin_dir = os.path.join(sandbox, "bin")
+            os.makedirs(bin_dir, exist_ok=True)
+
+            btrfs_shim = os.path.join(bin_dir, "btrfs")
+            with open(btrfs_shim, "w", encoding="utf-8") as fh:
+                fh.write(
+                    "#!/usr/bin/env python3\n"
+                    "print('Free (estimated): 10737418240')\n"
+                    "print('Device unallocated: 2147483648')\n"
+                    "print('Metadata,single: Size:1073741824, Used:100000000')\n"
+                )
+            os.chmod(btrfs_shim, 0o755)
+
+            snapper_shim = os.path.join(bin_dir, "snapper")
+            with open(snapper_shim, "w", encoding="utf-8") as fh:
+                fh.write(
+                    "#!/usr/bin/env python3\n"
+                    "import sys\n"
+                    "sys.stderr.write(('E' * 128 + '\\n') * 700)\n"
+                    "sys.stderr.flush()\n"
+                    "sys.stdout.write('42\\n')\n"
+                    "sys.stdout.flush()\n"
+                )
+            os.chmod(snapper_shim, 0o755)
+
+            pid_file = os.path.join(sandbox, "cancel_pids.json")
+            journal_shim = os.path.join(bin_dir, "journalctl")
+            with open(journal_shim, "w", encoding="utf-8") as fh:
+                fh.write(
+                    "#!/usr/bin/env python3\n"
+                    "import json, os, subprocess, time\n"
+                    "child = subprocess.Popen(['sleep', '30'])\n"
+                    f"with open({pid_file!r}, 'w', encoding='utf-8') as f:\n"
+                    "    json.dump({'parent': os.getpid(), 'child': child.pid}, f)\n"
+                    "print('READY', flush=True)\n"
+                    "time.sleep(30)\n"
+                )
+            os.chmod(journal_shim, 0o755)
+
+            helper_env = dict(os.environ)
+            helper_env["PRUNE_HELPER_TEST_SANDBOX"] = sandbox
+            helper_proc = subprocess.Popen(
+                [
+                    sys.executable,
+                    "-u",
+                    "-c",
+                    f"import sys; sys.path.insert(0, {os.path.dirname(os.path.abspath(__file__))!r}); import prune_helper_core as c; c.main('session')",
+                ],
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                env=helper_env,
+            )
             assert helper_proc.stdin and helper_proc.stdout
+
             ready = json.loads(helper_proc.stdout.readline())
             self.assertEqual(ready["type"], "ready")
 
             # Send unknown key -> rejected with ValidationError
-            helper_proc.stdin.write(json.dumps({"id": "req_bad", "action": "ping", "evil": 1}) + "\n")
+            helper_proc.stdin.write(
+                json.dumps({"id": "req_bad", "action": "ping", "evil": 1}) + "\n"
+            )
             helper_proc.stdin.flush()
             bad_res = json.loads(helper_proc.stdout.readline())
             self.assertEqual(bad_res["type"], "error")
             self.assertEqual(bad_res["code"], "ValidationError")
 
-            # Verify multiplexed execution directly with _run_subcommand_multiplexed on >64KB stderr script
-            helper_proc.stdin.write(json.dumps({"id": "req_shut", "action": "shutdown"}) + "\n")
+            # 1. Multiplexed execution of snapshot_create_pre with >64KB stderr via real sandbox probes
+            helper_proc.stdin.write(
+                json.dumps(
+                    {
+                        "id": "req_snap",
+                        "action": "snapshot_create_pre",
+                        "params": {
+                            "tool": "snapper",
+                            "config": "root",
+                            "job_id": "job_sandbox_1",
+                        },
+                    }
+                )
+                + "\n"
+            )
+            helper_proc.stdin.flush()
+            stderr_lines = 0
+            snap_result = None
+            while True:
+                frame = json.loads(helper_proc.stdout.readline())
+                if frame.get("id") != "req_snap":
+                    continue
+                if frame.get("type") == "log" and frame.get("stream") == "stderr":
+                    stderr_lines += 1
+                elif frame.get("type") == "result":
+                    snap_result = frame
+                    break
+                elif frame.get("type") == "error":
+                    self.fail(f"Unexpected snapshot error frame: {frame}")
+            self.assertEqual(stderr_lines, 700)
+            assert snap_result is not None
+            self.assertEqual(snap_result["data"]["snapshotId"], 42)
+
+            # 2. Live cancel terminates active immediate child pgid cleanly
+            helper_proc.stdin.write(
+                json.dumps(
+                    {
+                        "id": "req_j",
+                        "action": "journal_vacuum",
+                        "params": {"retention": "7d"},
+                    }
+                )
+                + "\n"
+            )
+            helper_proc.stdin.flush()
+            while True:
+                frame = json.loads(helper_proc.stdout.readline())
+                if (
+                    frame.get("id") == "req_j"
+                    and frame.get("type") == "log"
+                    and frame.get("line") == "READY"
+                ):
+                    break
+
+            with open(pid_file, "r", encoding="utf-8") as fh:
+                pids = json.load(fh)
+
+            helper_proc.stdin.write(
+                json.dumps(
+                    {
+                        "id": "req_cancel",
+                        "action": "cancel",
+                        "target_id": "req_j",
+                    }
+                )
+                + "\n"
+            )
+            helper_proc.stdin.flush()
+
+            cancel_ack = None
+            cancelled_err = None
+            while cancel_ack is None or cancelled_err is None:
+                frame = json.loads(helper_proc.stdout.readline())
+                if frame.get("id") == "req_cancel" and frame.get("type") == "result":
+                    cancel_ack = frame
+                elif frame.get("id") == "req_j" and frame.get("type") == "error":
+                    cancelled_err = frame
+            self.assertTrue(cancel_ack["data"]["cancelled"])
+            self.assertEqual(cancelled_err["code"], "Cancelled")
+
+            deadline = time.monotonic() + 2.0
+            while time.monotonic() < deadline:
+                alive = []
+                for p in (pids["parent"], pids["child"]):
+                    try:
+                        os.kill(p, 0)
+                        alive.append(p)
+                    except ProcessLookupError:
+                        pass
+                if not alive:
+                    break
+                time.sleep(0.02)
+            for p in (pids["parent"], pids["child"]):
+                with self.assertRaises(ProcessLookupError):
+                    os.kill(p, 0)
+
+            helper_proc.stdin.write(
+                json.dumps({"id": "req_shut", "action": "shutdown"}) + "\n"
+            )
             helper_proc.stdin.flush()
             shut = json.loads(helper_proc.stdout.readline())
             self.assertEqual(shut["type"], "result")
-            helper_proc.wait(timeout=3)
-
-            buf = io.BytesIO()
-            fake_stdout = mock.MagicMock()
-            fake_stdout.buffer = buf
-            state = core._ActiveChildState()
-            with (
-                mock.patch.object(core.sys, "stdout", fake_stdout),
-                mock.patch.object(core, "verify_preparing_gates"),
-            ):
-                core._run_subcommand_multiplexed(
-                    "req_snap",
-                    "snapshot_create_pre",
-                    {"tool": "snapper"},
-                    [sys.executable, "-c", script],
-                    False,
-                    state,
-                )
-            frames = [json.loads(ln) for ln in buf.getvalue().decode("utf-8").splitlines() if ln]
-            result_frames = [f for f in frames if f.get("type") == "result"]
-            self.assertEqual(len(result_frames), 1)
-            self.assertEqual(result_frames[0]["data"]["snapshotId"], 42)
+            self.assertEqual(helper_proc.wait(timeout=3), 0)
         finally:
-            if helper_proc.poll() is None:
-                helper_proc.kill()
-                helper_proc.wait(timeout=2)
-            for pipe in (helper_proc.stdin, helper_proc.stdout, helper_proc.stderr):
-                if pipe:
-                    pipe.close()
+            if helper_proc is not None:
+                if helper_proc.poll() is None:
+                    helper_proc.kill()
+                    helper_proc.wait(timeout=2)
+                for pipe in (helper_proc.stdin, helper_proc.stdout, helper_proc.stderr):
+                    if pipe:
+                        pipe.close()
+            self._cleanup_sandbox(sandbox)
 
     def test_scrubbed_env_drops_dangerous_vars(self):
         self.assertNotIn("LD_PRELOAD", core.SCRUBBED_ENV)

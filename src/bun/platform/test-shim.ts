@@ -47,7 +47,9 @@ export function verifySandboxRoot(candidatePath: string): string {
 	}
 	const lst = lstatSync(candidatePath);
 	if (lst.isSymbolicLink() || !lst.isDirectory()) {
-		throw new Error(`Invalid sandbox root (symlink or non-dir): ${candidatePath}`);
+		throw new Error(
+			`Invalid sandbox root (symlink or non-dir): ${candidatePath}`,
+		);
 	}
 	const resolved = realpathSync(candidatePath);
 	if (!resolved.startsWith(TEST_SANDBOX_PREFIX)) {
@@ -72,7 +74,9 @@ function resolveContainedPath(sandboxRoot: string, relPath: string): string {
 	if (!relPath || relPath.includes("\0") || isAbsolute(relPath)) {
 		throw new Error(`Invalid relative sandbox path: ${relPath}`);
 	}
-	const segments = relPath.split("/").filter((seg) => seg.length > 0 && seg !== ".");
+	const segments = relPath
+		.split("/")
+		.filter((seg) => seg.length > 0 && seg !== ".");
 	if (segments.some((seg) => seg === "..")) {
 		throw new Error(`Path traversal rejected: ${relPath}`);
 	}
@@ -183,7 +187,10 @@ export function createTestSandbox(prefix = "test"): TestSandbox {
 
 		return {
 			hasBinary: hasShimmed,
-			async run(argv: string[], options?: CommandOptions): Promise<CommandResult> {
+			async run(
+				argv: string[],
+				options?: CommandOptions,
+			): Promise<CommandResult> {
 				const shimmed = resolveShimmedArgv(argv);
 				if (!shimmed) {
 					return {
@@ -207,7 +214,10 @@ export function createTestSandbox(prefix = "test"): TestSandbox {
 						stderr: `Binary not shimmed in sandbox: ${argv[0] ?? ""}`,
 					};
 				}
-				return inner.stream(shimmed, onLine, { ...options, env: buildEnv(options) });
+				return inner.stream(shimmed, onLine, {
+					...options,
+					env: buildEnv(options),
+				});
 			},
 		};
 	};

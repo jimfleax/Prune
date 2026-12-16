@@ -27,8 +27,10 @@ import {
 	ThemeSkeletonPreview,
 } from "./SettingsPreviews";
 import {
+	getDatabaseActionDescriptors,
 	PRIVILEGE_TIMEOUT_OPTIONS,
 	REDUCED_MOTION_OPTIONS,
+	resolveSettingsTab,
 	SETTINGS_TABS,
 	type SettingsTabId,
 	TRASH_PURGE_OPTIONS,
@@ -89,16 +91,19 @@ export function SettingsPanel() {
 	};
 
 	const SettingsIcon = NAV_ICON_BY_ID.settings;
-	const totalDbBytes = dbStats
-		? dbStats.dbSizeBytes + dbStats.walSizeBytes
-		: null;
+	const dbUi = getDatabaseActionDescriptors({
+		dbStats,
+		dbStatsError,
+		compacting,
+		exportResult,
+	});
 
 	return (
 		<div className="mx-auto max-w-3xl space-y-5">
 			{/* Page Header + Category Tab Strip */}
 			<Tabs
 				value={activeTab}
-				onValueChange={(next) => setActiveTab(next as SettingsTabId)}
+				onValueChange={(next) => setActiveTab(resolveSettingsTab(next))}
 				className="space-y-5"
 			>
 				<div className="space-y-3">
@@ -314,30 +319,17 @@ export function SettingsPanel() {
 						title="App Data & Diagnostics (prune.db)"
 						description="Local SQLite database storing task history, logs, telemetry samples, and trash index."
 						action={
-							totalDbBytes !== null ? (
+							dbUi.totalDbLabel !== null ? (
 								<span className="font-mono text-xs text-[var(--ink-muted)] tabular">
-									{formatBytes(totalDbBytes)}
+									{dbUi.totalDbLabel}
 								</span>
 							) : null
 						}
 					>
 						<div className="space-y-4 p-4">
-							{dbStats ? (
+							{dbUi.status === "ready" ? (
 								<div className="grid grid-cols-2 gap-2.5 sm:grid-cols-3">
-									{[
-										{ label: "Tasks", value: String(dbStats.jobCount) },
-										{ label: "Logs", value: String(dbStats.logCount) },
-										{
-											label: "Monitor points",
-											value: String(dbStats.telemetryCount),
-										},
-										{ label: "History", value: String(dbStats.historyCount) },
-										{ label: "Trash items", value: String(dbStats.trashCount) },
-										{
-											label: "Temp journal",
-											value: formatBytes(dbStats.walSizeBytes),
-										},
-									].map((stat) => (
+									{dbUi.statCards.map((stat) => (
 										<div
 											key={stat.label}
 											className="rounded-[var(--radius-control)] border border-[var(--border-subtle)] bg-[var(--surface-recessed)] px-3.5 py-2.5"
@@ -351,9 +343,11 @@ export function SettingsPanel() {
 										</div>
 									))}
 								</div>
-							) : dbStatsError ? (
+							) : dbUi.status === "error" ? (
 								<div className="flex flex-wrap items-center justify-between gap-2 rounded-[var(--radius-control)] border border-[var(--signal-danger)]/40 bg-[var(--signal-danger-soft)] p-3 text-xs text-[var(--ink-primary)]">
-									<span>Unable to load database stats: {dbStatsError}</span>
+									<span>
+										Unable to load database stats: {dbUi.errorMessage}
+									</span>
 									<Button
 										size="sm"
 										variant="outline"
@@ -372,18 +366,19 @@ export function SettingsPanel() {
 								<Button
 									size="md"
 									variant="secondary"
-									disabled={compacting}
+									disabled={dbUi.compactAction.disabled}
 									onClick={() => void handleCompact()}
 								>
-									{compacting ? "Compacting..." : "Clean Up & Compact App Data"}
+									{dbUi.compactAction.label}
 								</Button>
 								<Button
 									size="md"
 									variant="outline"
+									disabled={dbUi.exportAction.disabled}
 									onClick={() => void handleExportDiagnostics()}
 								>
 									<Download className="h-3.5 w-3.5" />
-									Export Diagnostics Report
+									{dbUi.exportAction.label}
 								</Button>
 							</div>
 

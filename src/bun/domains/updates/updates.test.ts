@@ -1,8 +1,16 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { createHash } from "node:crypto";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
 import {
+	existsSync,
+	mkdirSync,
+	mkdtempSync,
+	readFileSync,
+	rmSync,
+	writeFileSync,
+} from "node:fs";
+import { join, resolve } from "node:path";
+import {
+	createSubprocessTransport,
 	EngineEventBus,
 	type HelperProcessHandle,
 	type HelperTransport,
@@ -11,6 +19,10 @@ import {
 	PruneDatabase,
 } from "#bun/engine/index.ts";
 import type { CommandRunner } from "#bun/platform/exec.ts";
+import {
+	createTestSandbox,
+	type TestSandbox,
+} from "#bun/platform/test-shim.ts";
 import { AppError } from "#shared/errors.ts";
 import type { SystemCapabilities } from "#shared/schemas/system.ts";
 import {
@@ -752,4 +764,275 @@ describe("Updates parsers & UpdatesService", () => {
 		expect(postParams).toBeDefined();
 		expect("pre_id" in (postParams ?? {})).toBe(false);
 	});
+});
+
+const HELPER_SESSION_SCRIPT = resolve(
+	process.cwd(),
+	"ops/helper/prune-helper-session",
+);
+
+async function waitForJobTerminal(
+	db: PruneDatabase,
+	jobId: string,
+	timeoutMs = 5000,
+) {
+	const deadline = Date.now() + timeoutMs;
+	while (Date.now() < deadline) {
+		const job = db.getJob(jobId);
+		if (
+			job &&
+			(job.status === "succeeded" ||
+				job.status === "failed" ||
+				job.status === "cancelled")
+		) {
+			return job;
+		}
+		await Bun.sleep(15);
+	}
+	throw new Error(`Timed out waiting for job ${jobId}`);
+}
+
+describe("Live Bun <-> prune_helper_core.py updates parity", () => {
+	let sandbox: TestSandbox;
+	let db: PruneDatabase;
+	let bus: EngineEventBus;
+	let supervisor: JobSupervisor;
+
+	beforeEach(() => {
+		sandbox = createTestSandbox("updates-live");
+		db = new PruneDatabase(sandbox.resolve("prune.db"));
+		bus = new EngineEventBus();
+		supervisor = new JobSupervisor(db, bus);
+	});
+
+	afterEach(() => {
+		db.close();
+		sandbox.cleanup();
+	});
+
+	type ParityCase = {
+		source: "dnf" | "apt" | "pacman" | "flatpak";
+		caps: Partial<SystemCapabilities>;
+		v1Fixture: string;
+		v2DriftedFixture: string;
+		installShims: (fixturePath: string, logPath: string) => void;
+	};
+
+	const PARITY_CASES: ParityCase[] = [
+		{
+			source: "dnf",
+			caps: {
+				distroId: "fedora",
+				distroFamily: "fedora",
+				packageManagers: ["dnf"],
+				snapshotTools: [],
+			},
+			v1Fixture: [
+				"Updating and loading repositories:",
+				"bash.x86_64 5.2.37-1.fc44 updates",
+				"vim-enhanced.x86_64 9.1.800-1.fc44 updates",
+				"Obsoleting Packages",
+				"oldpkg.x86_64 1.0 fedora",
+			].join("\n"),
+			v2DriftedFixture: [
+				"Updating and loading repositories:",
+				"bash.x86_64 5.2.38-1.fc44 updates",
+				"vim-enhanced.x86_64 9.1.800-1.fc44 updates",
+				"Obsoleting Packages",
+				"oldpkg.x86_64 1.0 fedora",
+			].join("\n"),
+			installShims: (fixturePath, logPath) => {
+				const script = [
+					"#!/usr/bin/env python3",
+					"import sys",
+					"args = sys.argv[1:]",
+					"if 'check-upgrade' in args:",
+					`    with open(${JSON.stringify(fixturePath)}, encoding='utf-8') as f: sys.stdout.write(f.read())`,
+					"    raise SystemExit(100)",
+					"if 'needs-restarting' in args or 'autoremove' in args:",
+					"    raise SystemExit(0)",
+					"if 'upgrade' in args:",
+					`    with open(${JSON.stringify(logPath)}, 'a', encoding='utf-8') as f: f.write(' '.join(args) + '\\n')`,
+					"    raise SystemExit(0)",
+					"raise SystemExit(1)",
+				].join("\n");
+				sandbox.writeShim("dnf", script);
+				sandbox.writeShim("dnf5", script);
+			},
+		},
+		{
+			source: "apt",
+			caps: {
+				distroId: "ubuntu",
+				distroFamily: "debian",
+				packageManagers: ["apt"],
+				snapshotTools: [],
+			},
+			v1Fixture: [
+				"Inst bash [5.2.15-2] (5.2.21-2ubuntu4 Ubuntu:24.04/noble [amd64])",
+				"Inst curl [8.5.0-2ubuntu10] (8.5.0-2ubuntu10.5 Ubuntu:24.04/noble-updates [amd64])",
+			].join("\n"),
+			v2DriftedFixture: [
+				"Inst bash [5.2.15-2] (5.2.21-2ubuntu5 Ubuntu:24.04/noble [amd64])",
+				"Inst curl [8.5.0-2ubuntu10] (8.5.0-2ubuntu10.5 Ubuntu:24.04/noble-updates [amd64])",
+			].join("\n"),
+			installShims: (fixturePath, logPath) => {
+				sandbox.writeShim(
+					"apt-get",
+					[
+						"#!/usr/bin/env python3",
+						"import sys",
+						"args = sys.argv[1:]",
+						"if '-s' in args and 'upgrade' in args:",
+						`    with open(${JSON.stringify(fixturePath)}, encoding='utf-8') as f: sys.stdout.write(f.read())`,
+						"    raise SystemExit(0)",
+						"if '-s' in args and 'autoremove' in args:",
+						"    raise SystemExit(0)",
+						"if 'upgrade' in args:",
+						`    with open(${JSON.stringify(logPath)}, 'a', encoding='utf-8') as f: f.write(' '.join(args) + '\\n')`,
+						"    raise SystemExit(0)",
+						"raise SystemExit(1)",
+					].join("\n"),
+				);
+			},
+		},
+		{
+			source: "pacman",
+			caps: {
+				distroId: "arch",
+				distroFamily: "arch",
+				packageManagers: ["pacman"],
+				snapshotTools: [],
+			},
+			v1Fixture: [
+				"bash 5.2.032-1 -> 5.2.037-1",
+				"vim 9.1.0700-1 -> 9.1.0800-1",
+			].join("\n"),
+			v2DriftedFixture: [
+				"bash 5.2.032-1 -> 5.2.038-1",
+				"vim 9.1.0700-1 -> 9.1.0800-1",
+			].join("\n"),
+			installShims: (fixturePath, logPath) => {
+				sandbox.writeShim(
+					"checkupdates",
+					[
+						"#!/usr/bin/env python3",
+						"import sys",
+						`with open(${JSON.stringify(fixturePath)}, encoding='utf-8') as f: sys.stdout.write(f.read())`,
+					].join("\n"),
+				);
+				sandbox.writeShim(
+					"pacman",
+					[
+						"#!/usr/bin/env python3",
+						"import sys",
+						"args = sys.argv[1:]",
+						"if args == ['-Qdtq']:",
+						"    raise SystemExit(1)",
+						"if '-Syu' in args:",
+						`    with open(${JSON.stringify(logPath)}, 'a', encoding='utf-8') as f: f.write(' '.join(args) + '\\n')`,
+						"    raise SystemExit(0)",
+						"raise SystemExit(1)",
+					].join("\n"),
+				);
+			},
+		},
+		{
+			source: "flatpak",
+			caps: {
+				packageManagers: ["flatpak"],
+				snapshotTools: [],
+			},
+			v1Fixture: [
+				"app/org.mozilla.firefox/x86_64/stable\t132.0.1",
+				"app/org.gnome.Calculator/x86_64/stable\t47.0",
+			].join("\n"),
+			v2DriftedFixture: [
+				"app/org.mozilla.firefox/x86_64/stable\t132.0.2",
+				"app/org.gnome.Calculator/x86_64/stable\t47.0",
+			].join("\n"),
+			installShims: (fixturePath, logPath) => {
+				sandbox.writeShim(
+					"flatpak",
+					[
+						"#!/usr/bin/env python3",
+						"import sys",
+						"args = sys.argv[1:]",
+						"if args and args[0] == 'remote-ls':",
+						`    with open(${JSON.stringify(fixturePath)}, encoding='utf-8') as f: sys.stdout.write(f.read())`,
+						"    raise SystemExit(0)",
+						"if args and args[0] == 'uninstall':",
+						"    raise SystemExit(0)",
+						"if args and args[0] == 'update':",
+						`    with open(${JSON.stringify(logPath)}, 'a', encoding='utf-8') as f: f.write(' '.join(args) + '\\n')`,
+						"    raise SystemExit(0)",
+						"raise SystemExit(1)",
+					].join("\n"),
+				);
+			},
+		},
+	];
+
+	for (const tc of PARITY_CASES) {
+		test(`${tc.source}: digest matches live prune_helper_core.py and rejects 1-version PreviewDrifted`, async () => {
+			const fixturePath = sandbox.writeFile(
+				`fixtures/${tc.source}.txt`,
+				`${tc.v1Fixture}\n`,
+			);
+			const logPath = sandbox.resolve(`invocations-${tc.source}.log`);
+			tc.installShims(fixturePath, logPath);
+
+			const transport = createSubprocessTransport(
+				() => ["python3", "-u", HELPER_SESSION_SCRIPT],
+				sandbox.helperEnv(),
+			);
+			const priv = makePrivilegeSession(bus, transport);
+			const svc = new UpdatesService({
+				supervisor,
+				db,
+				runner: sandbox.createRunner(),
+				privilegeSession: priv,
+				getCapabilities: () => makeCaps(tc.caps),
+				env: {
+					sysPowerPath: sandbox.resolve("power_supply"),
+					rebootRequiredPath: sandbox.resolve("reboot-required"),
+					statfs: TEN_GB_STATFS,
+				},
+			});
+
+			const summary = await svc.probeSummary();
+			const digest = summary.previewDigestBySource?.[tc.source];
+			expect(summary.items).toHaveLength(2);
+			expect(digest).toMatch(/^[a-f0-9]{64}$/);
+
+			const okSubmit = svc.startApply({
+				source: tc.source,
+				createSnapshot: false,
+				expectedCount: summary.items.length,
+				previewDigest: digest,
+			});
+			const okJob = await waitForJobTerminal(db, okSubmit.jobId);
+			expect(okJob.status).toBe("succeeded");
+			expect(existsSync(logPath)).toBe(true);
+			expect(readFileSync(logPath, "utf8").trim().length).toBeGreaterThan(0);
+
+			// Mutate 1 package version with identical package count -> PreviewDrifted
+			rmSync(logPath, { force: true });
+			sandbox.writeFile(
+				`fixtures/${tc.source}.txt`,
+				`${tc.v2DriftedFixture}\n`,
+			);
+
+			const driftSubmit = svc.startApply({
+				source: tc.source,
+				createSnapshot: false,
+				expectedCount: summary.items.length,
+				previewDigest: digest,
+			});
+			const driftJob = await waitForJobTerminal(db, driftSubmit.jobId);
+			expect(driftJob.status).toBe("failed");
+			expect(driftJob.errorCode).toBe("PreviewDrifted");
+			expect(existsSync(logPath)).toBe(false);
+		});
+	}
 });

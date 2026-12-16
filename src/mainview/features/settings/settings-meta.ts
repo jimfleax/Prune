@@ -1,4 +1,9 @@
-import type { SettingsDto } from "#shared/schemas/system.ts";
+import type {
+	DatabaseMaintenanceStats,
+	DiagnosticsExportResult,
+	SettingsDto,
+} from "#shared/schemas/system.ts";
+import { formatBytes } from "../../shared-ui/format";
 import {
 	MOTION_TOKEN_DEFAULTS,
 	resolveReducedMotion,
@@ -123,5 +128,216 @@ export function getMotionPreviewDescriptor(
 		microMs,
 		numberMs,
 		tokenSummary,
+	};
+}
+
+export const MOTION_PREVIEW_BALL_SIZE_PX = 16;
+
+const SETTINGS_ENUM_ALLOWED: {
+	[K in
+		| "theme"
+		| "density"
+		| "reducedMotion"
+		| "privilegeLeaseTimeout"
+		| "trashAutoPurge"]: readonly SettingsDto[K][];
+} = {
+	theme: ["dark", "light"],
+	density: ["comfortable", "compact"],
+	reducedMotion: ["auto", "on", "off"],
+	privilegeLeaseTimeout: ["after-task", "5m", "10m", "15m"],
+	trashAutoPurge: ["off", "14d", "30d", "90d"],
+};
+
+const SETTINGS_BOOLEAN_KEYS = ["snapshotsDefaultOn", "keepInTray"] as const;
+
+export interface SettingsPatchValidationResult {
+	valid: boolean;
+	patch: Partial<SettingsDto>;
+	errors: string[];
+}
+
+/** Validates and sanitizes an untrusted settings patch against allowed enum and boolean schemas. */
+export function validateSettingsPatch(
+	raw: Record<string, unknown>,
+): SettingsPatchValidationResult {
+	const patch: Partial<SettingsDto> = {};
+	const errors: string[] = [];
+
+	for (const [key, allowed] of Object.entries(SETTINGS_ENUM_ALLOWED) as Array<
+		[keyof typeof SETTINGS_ENUM_ALLOWED, readonly string[]]
+	>) {
+		const value = raw[key];
+		if (value === undefined) continue;
+		if (typeof value === "string" && allowed.includes(value)) {
+			(patch as Record<string, unknown>)[key] = value;
+		} else {
+			errors.push(`Invalid ${key}: ${String(value)}`);
+		}
+	}
+
+	for (const key of SETTINGS_BOOLEAN_KEYS) {
+		const value = raw[key];
+		if (value === undefined) continue;
+		if (typeof value === "boolean") {
+			patch[key] = value;
+		} else {
+			errors.push(`Invalid ${key}: expected boolean`);
+		}
+	}
+
+	return { valid: errors.length === 0, patch, errors };
+}
+
+export interface AppliedSettingsPatch {
+	next: SettingsDto;
+	changed: boolean;
+	errors: string[];
+}
+
+/** Applies a validated settings patch immutably onto current settings and reports whether any field changed. */
+export function applySettingsPatch(
+	current: SettingsDto,
+	raw: Record<string, unknown>,
+): AppliedSettingsPatch {
+	const { patch, errors } = validateSettingsPatch(raw);
+	const next: SettingsDto = { ...current, ...patch };
+	const changed = (Object.keys(patch) as Array<keyof SettingsDto>).some(
+		(key) => next[key] !== current[key],
+	);
+	return { next, changed, errors };
+}
+
+/** Resolves a settings tab identifier, falling back to `"appearance"` when unknown. */
+export function resolveSettingsTab(tab: string | undefined): SettingsTabId {
+	if (SETTINGS_TABS.some((t) => t.id === tab)) {
+		return tab as SettingsTabId;
+	}
+	return "appearance";
+}
+
+export interface DatabaseActionDescriptors {
+	status: "loading" | "error" | "ready";
+	errorMessage: string | null;
+	totalDbBytes: number | null;
+	totalDbLabel: string | null;
+	statCards: Array<{ label: string; value: string }>;
+	compactAction: {
+		label: string;
+		disabled: boolean;
+		busy: boolean;
+	};
+	exportAction: {
+		label: string;
+		disabled: boolean;
+		hasResult: boolean;
+	};
+}
+
+/** Builds view-model descriptors and action labels for the Data & Diagnostics settings tab. */
+export function getDatabaseActionDescriptors(input: {
+	dbStats: DatabaseMaintenanceStats | null;
+	dbStatsError: string | null;
+	compacting: boolean;
+	exportResult: DiagnosticsExportResult | null;
+}): DatabaseActionDescriptors {
+	const { dbStats, dbStatsError, compacting, exportResult } = input;
+	const totalDbBytes = dbStats
+		? dbStats.dbSizeBytes + dbStats.walSizeBytes
+		: null;
+	const statCards = dbStats
+		? [
+				{ label: "Tasks", value: String(dbStats.jobCount) },
+				{ label: "Logs", value: String(dbStats.logCount) },
+				{ label: "Monitor points", value: String(dbStats.telemetryCount) },
+				{ label: "History", value: String(dbStats.historyCount) },
+				{ label: "Trash items", value: String(dbStats.trashCount) },
+				{ label: "Temp journal", value: formatBytes(dbStats.walSizeBytes) },
+			]
+		: [];
+
+	return {
+		status: dbStats ? "ready" : dbStatsError ? "error" : "loading",
+		errorMessage: dbStats ? null : dbStatsError,
+		totalDbBytes,
+		totalDbLabel: totalDbBytes !== null ? formatBytes(totalDbBytes) : null,
+		statCards,
+		compactAction: {
+			label: compacting ? "Compacting..." : "Clean Up & Compact App Data",
+			disabled: compacting,
+			busy: compacting,
+		},
+		exportAction: {
+			label: "Export Diagnostics Report",
+			disabled: false,
+			hasResult: Boolean(exportResult),
+		},
+	};
+}
+
+export interface MotionPreviewState {
+	setting: SettingsDto["reducedMotion"];
+	atEnd: boolean;
+	runCount: number;
+}
+
+export type MotionPreviewEvent =
+	| { type: "replay" }
+	| { type: "setting"; setting: SettingsDto["reducedMotion"] };
+
+/** Creates initial state for the interactive reduced-motion preview track. */
+export function createMotionPreviewState(
+	setting: SettingsDto["reducedMotion"],
+): MotionPreviewState {
+	return { setting, atEnd: false, runCount: 0 };
+}
+
+/** Advances motion preview state on replay interaction or reduced-motion setting change. */
+export function stepMotionPreview(
+	state: MotionPreviewState,
+	event: MotionPreviewEvent,
+): MotionPreviewState {
+	if (event.type === "setting") {
+		if (event.setting === state.setting) return state;
+		return {
+			setting: event.setting,
+			atEnd: !state.atEnd,
+			runCount: state.runCount + 1,
+		};
+	}
+	return {
+		setting: state.setting,
+		atEnd: !state.atEnd,
+		runCount: state.runCount + 1,
+	};
+}
+
+/** Computes animation key, endpoints, and transition config for the motion preview ball. */
+export function getMotionBallAnimationSpec(
+	descriptor: MotionPreviewDescriptor,
+	atEnd: boolean,
+	trackWidth: number,
+	runCount: number,
+) {
+	const travelPx = Math.max(0, trackWidth - MOTION_PREVIEW_BALL_SIZE_PX);
+	const targetX = atEnd ? travelPx : 0;
+	return {
+		travelPx,
+		targetX,
+		motionKey: descriptor.isReduced ? `reduced-${runCount}` : "motion",
+		initial: descriptor.isReduced
+			? ({ x: targetX, opacity: 0.35 } as const)
+			: (false as const),
+		animate: { x: targetX, opacity: 1 },
+		transition: descriptor.isReduced
+			? {
+					x: { duration: 0 },
+					opacity: {
+						duration: descriptor.panelMs / 1000,
+						ease: MOTION_TOKEN_DEFAULTS.easeCubicBezier,
+					},
+				}
+			: SPRING_TRANSITION,
+		endpointLabel: atEnd ? "Target (B)" : "Origin (A)",
+		tickTargetMs: atEnd ? descriptor.panelMs : 0,
 	};
 }

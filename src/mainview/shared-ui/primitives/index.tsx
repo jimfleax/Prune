@@ -40,25 +40,46 @@ export const MOTION_TOKEN_DEFAULTS = {
 	easeCssLabel: "cubic-bezier(0.2, 0.8, 0.2, 1)",
 } as const;
 
+function parseNonNegativeCssNumber(value: string): number | null {
+	const trimmed = value.trim();
+	if (!trimmed) return null;
+	const parsed = Number(trimmed);
+	return Number.isFinite(parsed) && parsed >= 0 ? parsed : null;
+}
+
+/** Reads a CSS `<time>` custom property in milliseconds, falling back on missing or invalid values. */
 export function readCssDurationMs(
 	tokenName: string,
 	fallbackMs: number,
 ): number {
-	if (typeof document === "undefined") return fallbackMs;
+	if (
+		typeof document === "undefined" ||
+		typeof getComputedStyle !== "function"
+	) {
+		return fallbackMs;
+	}
 	const raw = getComputedStyle(document.documentElement)
 		.getPropertyValue(tokenName)
 		.trim();
 	if (!raw) return fallbackMs;
 	if (raw.endsWith("ms")) {
-		const parsed = Number.parseFloat(raw.slice(0, -2));
-		return Number.isFinite(parsed) ? parsed : fallbackMs;
+		return parseNonNegativeCssNumber(raw.slice(0, -2)) ?? fallbackMs;
 	}
 	if (raw.endsWith("s")) {
-		const parsed = Number.parseFloat(raw.slice(0, -1)) * 1000;
-		return Number.isFinite(parsed) ? parsed : fallbackMs;
+		const seconds = parseNonNegativeCssNumber(raw.slice(0, -1));
+		return seconds !== null ? seconds * 1000 : fallbackMs;
 	}
-	const parsed = Number.parseFloat(raw);
-	return Number.isFinite(parsed) ? parsed : fallbackMs;
+	return parseNonNegativeCssNumber(raw) ?? fallbackMs;
+}
+
+/** Validates a raw reduced-motion setting string from DOM dataset or storage. */
+export function parseReducedMotionSetting(
+	value: unknown,
+): SettingsDto["reducedMotion"] | undefined {
+	if (value === "on" || value === "off" || value === "auto") {
+		return value;
+	}
+	return undefined;
 }
 
 export function resolveReducedMotion(
@@ -70,6 +91,16 @@ export function resolveReducedMotion(
 	return osPrefersReduced;
 }
 
+/** Resolves effective reduced-motion preference with precedence: explicit > DOM attribute > OS preference. */
+export function resolveReducedMotionPrecedence(
+	explicitSetting: SettingsDto["reducedMotion"] | undefined,
+	domSettingRaw: unknown,
+	osPrefersReduced: boolean,
+): boolean {
+	const effective = explicitSetting ?? parseReducedMotionSetting(domSettingRaw);
+	return resolveReducedMotion(effective, osPrefersReduced);
+}
+
 export function useReducedMotionPreference(
 	explicitSetting?: SettingsDto["reducedMotion"],
 ): boolean {
@@ -77,10 +108,11 @@ export function useReducedMotionPreference(
 		SettingsDto["reducedMotion"] | undefined
 	>(() => {
 		if (typeof document === "undefined") return explicitSetting;
-		const attr = document.documentElement.dataset.reducedMotion;
-		return attr === "on" || attr === "off" || attr === "auto"
-			? attr
-			: explicitSetting;
+		return (
+			parseReducedMotionSetting(
+				document.documentElement.dataset.reducedMotion,
+			) ?? explicitSetting
+		);
 	});
 	const [osReduced, setOsReduced] = useState<boolean>(() => {
 		if (typeof window === "undefined" || !window.matchMedia) return false;
@@ -103,9 +135,11 @@ export function useReducedMotionPreference(
 		}
 		if (typeof document === "undefined") return;
 		const readAttr = () => {
-			const attr = document.documentElement.dataset.reducedMotion;
-			if (attr === "on" || attr === "off" || attr === "auto") {
-				setDomSetting(attr);
+			const parsed = parseReducedMotionSetting(
+				document.documentElement.dataset.reducedMotion,
+			);
+			if (parsed) {
+				setDomSetting(parsed);
 			}
 		};
 		readAttr();
@@ -117,7 +151,7 @@ export function useReducedMotionPreference(
 		return () => observer.disconnect();
 	}, [explicitSetting]);
 
-	return resolveReducedMotion(explicitSetting ?? domSetting, osReduced);
+	return resolveReducedMotionPrecedence(explicitSetting, domSetting, osReduced);
 }
 
 export function useTokenDurationSec(

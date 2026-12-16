@@ -7,12 +7,16 @@ import {
 	MOTION_TOKEN_DEFAULTS,
 	PruneNumberFlow,
 	readCssDurationMs,
-	SPRING_TRANSITION,
+	resolveReducedMotion,
 	StatusIndicator,
 } from "../../shared-ui/primitives";
 import {
+	createMotionPreviewState,
 	DENSITY_PREVIEW_ROWS,
+	getMotionBallAnimationSpec,
 	getMotionPreviewDescriptor,
+	MOTION_PREVIEW_BALL_SIZE_PX,
+	stepMotionPreview,
 } from "./settings-meta";
 
 /**
@@ -150,8 +154,6 @@ export function DensitySkeletonPreview({
 	);
 }
 
-const BALL_SIZE_PX = 16;
-
 /**
  * Interactive reduced-motion ball track driven by Prune's real CSS tokens
  * (`--duration-micro`, `--duration-panel`, `--duration-number`, `--ease-mechanical`)
@@ -167,8 +169,9 @@ export function MotionBallPreview({
 		if (typeof window === "undefined" || !window.matchMedia) return false;
 		return window.matchMedia("(prefers-reduced-motion: reduce)").matches;
 	});
-	const [atEnd, setAtEnd] = useState(false);
-	const [runCount, setRunCount] = useState(0);
+	const [previewState, setPreviewState] = useState(() =>
+		createMotionPreviewState(setting),
+	);
 	const [trackWidth, setTrackWidth] = useState(320);
 	const laneRef = useRef<HTMLDivElement | null>(null);
 
@@ -192,7 +195,7 @@ export function MotionBallPreview({
 		return () => observer.disconnect();
 	}, []);
 
-	const isReducedNow = setting === "on" || (setting === "auto" && osReduced);
+	const isReducedNow = resolveReducedMotion(setting, osReduced);
 
 	const descriptor = getMotionPreviewDescriptor(setting, osReduced, {
 		panelMs: isReducedNow
@@ -207,19 +210,21 @@ export function MotionBallPreview({
 	});
 
 	const triggerPreview = useCallback(() => {
-		setAtEnd((prev) => !prev);
-		setRunCount((c) => c + 1);
+		setPreviewState((prev) => stepMotionPreview(prev, { type: "replay" }));
 	}, []);
 
-	const prevSettingRef = useRef(setting);
 	useEffect(() => {
-		if (prevSettingRef.current !== setting) {
-			prevSettingRef.current = setting;
-			triggerPreview();
-		}
-	}, [setting, triggerPreview]);
+		setPreviewState((prev) =>
+			stepMotionPreview(prev, { type: "setting", setting }),
+		);
+	}, [setting]);
 
-	const travelPx = Math.max(0, trackWidth - BALL_SIZE_PX);
+	const ballSpec = getMotionBallAnimationSpec(
+		descriptor,
+		previewState.atEnd,
+		trackWidth,
+		previewState.runCount,
+	);
 
 	return (
 		<div className="space-y-2.5 rounded-[var(--radius-control)] border border-[var(--border-subtle)] bg-[var(--surface-recessed)] p-3.5">
@@ -259,38 +264,24 @@ export function MotionBallPreview({
 
 					{/* Animated indicator ball */}
 					<motion.div
-						key={descriptor.isReduced ? `reduced-${runCount}` : "motion"}
-						initial={
-							descriptor.isReduced
-								? { x: atEnd ? travelPx : 0, opacity: 0.35 }
-								: false
-						}
-						animate={{
-							x: atEnd ? travelPx : 0,
-							opacity: 1,
+						key={ballSpec.motionKey}
+						initial={ballSpec.initial}
+						animate={ballSpec.animate}
+						transition={ballSpec.transition}
+						style={{
+							width: MOTION_PREVIEW_BALL_SIZE_PX,
+							height: MOTION_PREVIEW_BALL_SIZE_PX,
 						}}
-						transition={
-							descriptor.isReduced
-								? {
-										x: { duration: 0 },
-										opacity: {
-											duration: descriptor.panelMs / 1000,
-											ease: MOTION_TOKEN_DEFAULTS.easeCubicBezier,
-										},
-									}
-								: SPRING_TRANSITION
-						}
-						style={{ width: BALL_SIZE_PX, height: BALL_SIZE_PX }}
 						className="relative z-10 rounded-full bg-[var(--accent-prune)] ring-4 ring-[var(--accent-prune-soft)]"
 					/>
 				</div>
 
 				<div className="mt-2 flex items-center justify-between font-mono text-xs text-[var(--ink-muted)] tabular">
-					<span>{atEnd ? "Target (B)" : "Origin (A)"}</span>
+					<span>{ballSpec.endpointLabel}</span>
 					<span>
 						Number tick:{" "}
 						<PruneNumberFlow
-							value={atEnd ? descriptor.panelMs : 0}
+							value={ballSpec.tickTargetMs}
 							reducedMotion={setting}
 						/>
 						ms
