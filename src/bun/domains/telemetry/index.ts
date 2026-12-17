@@ -18,6 +18,8 @@ export function createTelemetrySlice(deps: {
 	bus: EngineEventBus;
 	runner: CommandRunner;
 	getCapabilities: () => SystemCapabilities;
+	now?: () => number;
+	systemdRefreshMs?: number;
 }): TelemetryService {
 	return new TelemetryService(deps);
 }

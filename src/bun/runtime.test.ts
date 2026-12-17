@@ -1301,4 +1301,72 @@ describe("BackendRuntime (sandboxed)", () => {
 		expect(existsSync(c1)).toBe(false);
 		expect(existsSync(c2)).toBe(true);
 	});
+
+	test("runs periodic db.pruneRetention, stays resilient on errors, stops on shutdown, and restarts on deferred-shutdown reopen", async () => {
+		const { runner } = createMockRunner();
+		const db = new PruneDatabase(join(sandboxDir, "prune.db"));
+		let pruneCalls = 0;
+		let throwOnNextPrune = false;
+		const origPrune = db.pruneRetention.bind(db);
+		db.pruneRetention = (now?: number) => {
+			pruneCalls += 1;
+			if (throwOnNextPrune) {
+				throwOnNextPrune = false;
+				throw new Error("simulated prune failure");
+			}
+			origPrune(now);
+		};
+
+		runtime = await BackendRuntime.create({
+			db,
+			dataDir: join(sandboxDir, "data"),
+			runner,
+			probeCapabilities: async () => createBaseCapabilities(),
+			startTelemetry: false,
+			retentionPruneIntervalMs: 20,
+		});
+
+		expect(pruneCalls).toBe(1);
+		throwOnNextPrune = true;
+		await Bun.sleep(75);
+		expect(pruneCalls).toBeGreaterThanOrEqual(3);
+
+		// Deferred shutdown stops timer initially, then restarts it if window reopens mid-commit.
+		let releaseCommit!: () => void;
+		const commitGate = new Promise<void>((resolve) => {
+			releaseCommit = resolve;
+		});
+		runtime.supervisor.submit({
+			domain: "updates",
+			kind: "pkg_upgrade",
+			lane: "mutation",
+			run: async (ctx) => {
+				ctx.setPhase("committing", "commit-guarded");
+				await commitGate;
+			},
+		});
+		await Bun.sleep(15);
+
+		const shutdownPromise = runtime.shutdown();
+		await Bun.sleep(15);
+		expect(runtime.isDeferredShutdownActive).toBe(true);
+
+		const callsDuringDeferred = pruneCalls;
+		await Bun.sleep(50);
+		expect(pruneCalls).toBe(callsDuringDeferred);
+
+		runtime.onWindowShown(createNoopSink());
+		releaseCommit();
+		expect(await shutdownPromise).toBe(false);
+
+		await Bun.sleep(65);
+		expect(pruneCalls).toBeGreaterThanOrEqual(callsDuringDeferred + 2);
+
+		// Final shutdown clears timer permanently before db.close().
+		expect(await runtime.shutdown()).toBe(true);
+		const callsAfterShutdown = pruneCalls;
+		await Bun.sleep(60);
+		expect(pruneCalls).toBe(callsAfterShutdown);
+		runtime = null;
+	});
 });

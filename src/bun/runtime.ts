@@ -62,6 +62,8 @@ import type {
 	SystemCapabilities,
 } from "#shared/schemas/system.ts";
 
+export const DEFAULT_RETENTION_PRUNE_INTERVAL_MS = 6 * 60 * 60 * 1000;
+
 export type WindowRpcMethod =
 	| "getAppVersion"
 	| "windowMinimize"
@@ -89,6 +91,7 @@ export interface BackendRuntimeDeps {
 	startTelemetry?: boolean;
 	onSettingsUpdated?: (settings: SettingsDto) => void;
 	now?: () => number;
+	retentionPruneIntervalMs?: number;
 }
 
 export interface ShutdownOptions {
@@ -131,9 +134,11 @@ export class BackendRuntime {
 	private readonly onSettingsUpdated?: (settings: SettingsDto) => void;
 	private readonly startTelemetryEnabled: boolean;
 	private readonly now: () => number;
+	private readonly retentionPruneIntervalMs: number;
 
 	private _capabilities: SystemCapabilities;
 	private preferredCadence: TelemetryCadence = "background";
+	private retentionTimer: ReturnType<typeof setInterval> | undefined;
 	private deferredShutdownActive = false;
 	private shutdownInProgress = false;
 	private abortedByReopen = false;
@@ -156,6 +161,7 @@ export class BackendRuntime {
 		startTelemetryEnabled: boolean;
 		onSettingsUpdated?: (settings: SettingsDto) => void;
 		now: () => number;
+		retentionPruneIntervalMs: number;
 	}) {
 		this.db = init.db;
 		this.bus = init.bus;
@@ -170,6 +176,7 @@ export class BackendRuntime {
 		this.startTelemetryEnabled = init.startTelemetryEnabled;
 		this.onSettingsUpdated = init.onSettingsUpdated;
 		this.now = init.now;
+		this.retentionPruneIntervalMs = init.retentionPruneIntervalMs;
 
 		const getCaps = () => this._capabilities;
 		this.storage = createStorageSlice({
@@ -195,6 +202,7 @@ export class BackendRuntime {
 			bus: this.bus,
 			runner: this.runner,
 			getCapabilities: getCaps,
+			now: this.now,
 		});
 		this.updates = createUpdatesSlice({
 			supervisor: this.supervisor,
@@ -229,6 +237,7 @@ export class BackendRuntime {
 		if (this.startTelemetryEnabled) {
 			this.telemetry.start();
 		}
+		this.startRetentionTimer();
 
 		this.rpcHandlers = this.buildRpcHandlers();
 	}
@@ -284,6 +293,8 @@ export class BackendRuntime {
 			startTelemetryEnabled: deps.startTelemetry ?? true,
 			onSettingsUpdated: deps.onSettingsUpdated,
 			now: nowFn,
+			retentionPruneIntervalMs:
+				deps.retentionPruneIntervalMs ?? DEFAULT_RETENTION_PRUNE_INTERVAL_MS,
 		});
 	}
 
@@ -358,6 +369,31 @@ export class BackendRuntime {
 		this.bus.attachSink(null);
 	}
 
+	private startRetentionTimer(): void {
+		if (this.retentionTimer || this.retentionPruneIntervalMs <= 0) return;
+		this.retentionTimer = setInterval(() => {
+			try {
+				const now = this.now();
+				this.trashService.purgeExpired(now);
+				this.db.pruneRetention(now);
+			} catch (error) {
+				log(
+					"engine",
+					"warn",
+					`Periodic retention prune failed: ${error instanceof Error ? error.message : String(error)}`,
+				);
+			}
+		}, this.retentionPruneIntervalMs);
+		this.retentionTimer.unref?.();
+	}
+
+	private stopRetentionTimer(): void {
+		if (this.retentionTimer) {
+			clearInterval(this.retentionTimer);
+			this.retentionTimer = undefined;
+		}
+	}
+
 	/**
 	 * Cancels immediate jobs, defers shutdown across any commit-guarded job,
 	 * aborts if the window was reopened mid-commit, and otherwise locks and closes resources.
@@ -367,6 +403,7 @@ export class BackendRuntime {
 		this.shutdownInProgress = true;
 		this.abortedByReopen = false;
 		this.telemetry.stop();
+		this.stopRetentionTimer();
 		await this.supervisor.cancelAllOnShutdown();
 
 		if (this.supervisor.hasActiveCommitGuardedJob()) {
@@ -389,6 +426,7 @@ export class BackendRuntime {
 				if (this.startTelemetryEnabled) {
 					this.telemetry.start();
 				}
+				this.startRetentionTimer();
 				return false;
 			}
 			await this.supervisor.cancelAllOnShutdown();
