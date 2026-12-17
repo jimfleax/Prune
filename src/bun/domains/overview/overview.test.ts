@@ -922,6 +922,133 @@ describe("OverviewService", () => {
 			expect(report?.noOp).toBe(true);
 			expect(report?.skippedCount).toBe(4);
 		});
+
+		test("threads captured scan and post-update previewItems to cleaner apply methods despite singleton overwrite", async () => {
+			const caps = createCaps();
+			const { transport } = createRecordingTransport(() => ({ ok: true }));
+
+			const scanPreviewItems: CleanupPreviewItem[] = [
+				makePreviewItem("pkg_cache_old", 111, true),
+				makePreviewItem("thumbnails", 222, false),
+			];
+			const postUpdatePreviewItems: CleanupPreviewItem[] = [
+				makePreviewItem("pkg_cache_old", 333, true),
+				makePreviewItem("thumbnails", 444, false),
+			];
+			let previewCallCount = 0;
+			let activeSingletonItems: CleanupPreviewItem[] = [];
+			let receivedPrivPreviewItems: CleanupPreviewItem[] | undefined;
+			let receivedUnprivPreviewItems: CleanupPreviewItem[] | undefined;
+
+			const { overview } = buildUnitOverview({
+				caps,
+				transport,
+				ports: {
+					updates: {
+						evaluateOneTapEligibility: () => ({
+							native: { eligible: true, source: "dnf", count: 1 },
+							flatpak: { eligible: false, count: 0 },
+						}),
+						applyWithPrivilegedSession: async () => ({ upgradedCount: 1 }),
+					},
+					cleaner: {
+						runPreviewNow: async () => {
+							previewCallCount += 1;
+							if (previewCallCount === 1) {
+								activeSingletonItems = scanPreviewItems;
+								return { items: scanPreviewItems };
+							}
+							if (previewCallCount === 2) {
+								activeSingletonItems = postUpdatePreviewItems;
+								return { items: postUpdatePreviewItems };
+							}
+							// Simulate a concurrent/final verify scan overwriting the cleaner singleton.
+							activeSingletonItems = [
+								makePreviewItem("pkg_cache_old", 999, true),
+								makePreviewItem("thumbnails", 999, false),
+							];
+							return { items: activeSingletonItems };
+						},
+						getOneTapSafeTargets: (items) => {
+							const src = items ?? activeSingletonItems;
+							return {
+								privilegedIds: src
+									.filter((i) => i.requiresPrivilege)
+									.map((i) => i.id),
+								unprivilegedIds: src
+									.filter((i) => !i.requiresPrivilege)
+									.map((i) => i.id),
+							};
+						},
+						applyPrivilegedTargetsWithSession: async (
+							_ctx,
+							_priv,
+							ids,
+							opts,
+						) => {
+							receivedPrivPreviewItems = opts?.previewItems;
+							// Simulate concurrent overwrite right after post-update preview.
+							activeSingletonItems = [];
+							return {
+								applied: ids,
+								freedBytes: 333,
+								errors: [],
+							};
+						},
+						applyUnprivilegedTargets: (_ctx, ids, opts) => {
+							receivedUnprivPreviewItems = opts?.previewItems;
+							return {
+								applied: ids,
+								freedBytes: 444,
+							};
+						},
+					},
+				},
+			});
+
+			const job = overview.startOneTapOptimize(caps, { networkOnline: true });
+			const rec = await waitForJobTerminal(db, job.jobId);
+			expect(rec.status).toBe("succeeded");
+			expect(receivedPrivPreviewItems).toEqual(postUpdatePreviewItems);
+			expect(receivedUnprivPreviewItems).toEqual(postUpdatePreviewItems);
+
+			// Scan-only path (no updates applied) must thread scanRes.cleanPreview.items directly.
+			let scanOnlyPrivItems: CleanupPreviewItem[] | undefined;
+			let scanOnlyUnprivItems: CleanupPreviewItem[] | undefined;
+			const { overview: scanOnlyOverview } = buildUnitOverview({
+				caps,
+				transport,
+				ports: {
+					cleaner: {
+						runPreviewNow: async () => ({ items: scanPreviewItems }),
+						getOneTapSafeTargets: () => ({
+							privilegedIds: ["pkg_cache_old"],
+							unprivilegedIds: ["thumbnails"],
+						}),
+						applyPrivilegedTargetsWithSession: async (
+							_ctx,
+							_priv,
+							ids,
+							opts,
+						) => {
+							scanOnlyPrivItems = opts?.previewItems;
+							return { applied: ids, freedBytes: 111, errors: [] };
+						},
+						applyUnprivilegedTargets: (_ctx, ids, opts) => {
+							scanOnlyUnprivItems = opts?.previewItems;
+							return { applied: ids, freedBytes: 222 };
+						},
+					},
+				},
+			});
+			const scanOnlyJob = scanOnlyOverview.startOneTapOptimize(caps, {
+				networkOnline: true,
+			});
+			const scanOnlyRec = await waitForJobTerminal(db, scanOnlyJob.jobId);
+			expect(scanOnlyRec.status).toBe("succeeded");
+			expect(scanOnlyPrivItems).toEqual(scanPreviewItems);
+			expect(scanOnlyUnprivItems).toEqual(scanPreviewItems);
+		});
 	});
 
 	describe("Real-wiring integration with UpdatesService + CleanerService", () => {

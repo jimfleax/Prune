@@ -29,7 +29,7 @@ export function createDefaultCleanerEnv(): CleanerEnvironment {
 	};
 }
 
-function measureDirTree(dirPath: string): {
+export function measureDirTree(dirPath: string): {
 	bytes: number;
 	hardlinkExcludedBytes: number;
 	itemCount: number;

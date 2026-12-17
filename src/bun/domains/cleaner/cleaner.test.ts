@@ -781,6 +781,407 @@ describe("CleanerService (sandboxed)", () => {
 		await Bun.sleep(40);
 		expect(db.getJob(job.jobId)?.status).toBe("succeeded");
 	});
+
+	test("deduplicates targetIds across startApply, applyTargets, applyPrivilegedTargetsWithSession, and applyUnprivilegedTargets", async () => {
+		const thumbDir = join(env.xdgCacheHome, "thumbnails");
+		mkdirSync(thumbDir, { recursive: true });
+		const thumbFile = join(thumbDir, "dup-thumb.png");
+		writeFileSync(thumbFile, "T".repeat(4096));
+		const thumbSt = lstatSync(thumbFile);
+		const expectedThumbBytes =
+			Number(thumbSt.blocks) * 512 || Number(thumbSt.size);
+
+		let journalVacuumCalls = 0;
+		const transport: HelperTransport = {
+			async spawn(): Promise<HelperProcessHandle> {
+				let frameCb: ((f: Record<string, unknown>) => void) | undefined;
+				setTimeout(() => {
+					frameCb?.({ type: "ready", protocol: 1, mode: "session", pid: 7101 });
+				}, 2);
+				return {
+					sendLine: (line) => {
+						const req = JSON.parse(line) as {
+							id: string;
+							action: string;
+						};
+						if (req.action === "shutdown") return;
+						if (req.action === "journal_vacuum") {
+							journalVacuumCalls += 1;
+						}
+						setTimeout(() => {
+							frameCb?.({
+								type: "result",
+								id: req.id,
+								ok: true,
+								data: { exitCode: 0 },
+							});
+						}, 2);
+					},
+					onFrame: (cb) => {
+						frameCb = cb;
+					},
+					onExit: () => {},
+					close: () => {},
+				};
+			},
+		};
+
+		const privMgr = new PrivilegeSessionManager(bus, transport);
+		privMgr.configure({
+			helperInstalled: true,
+			helperPath: "/usr/lib/prune/prune-helper-session",
+			polkitAgentDetected: true,
+			leaseTimeout: "after-task",
+		});
+
+		const runner: CommandRunner = {
+			hasBinary: () => false,
+			async run(argv) {
+				if (argv[0] === "journalctl" && argv[1] === "--disk-usage") {
+					return {
+						exitCode: 0,
+						stdout:
+							"Archived and active journals take up 10.0M in the file system.\n",
+						stderr: "",
+					};
+				}
+				return { exitCode: 1, stdout: "", stderr: "" };
+			},
+			async stream() {
+				return { exitCode: 1, stdout: "", stderr: "" };
+			},
+		};
+		const expectedJournalBytes = 10 * 1024 * 1024;
+
+		const caps: SystemCapabilities = {
+			distroId: "fedora",
+			distroName: "Fedora",
+			distroFamily: "fedora",
+			packageManagers: [],
+			snapshotTools: [],
+			isImmutableOs: false,
+			hasSystemd: true,
+			hasPolkitAgent: true,
+			hasHelperInstalled: true,
+			helperPath: "/usr/lib/prune/prune-helper-session",
+			hasFwupd: false,
+			hasPkexec: true,
+			hasJournalctl: true,
+			hasSensors: false,
+			mounts: [],
+			excludedMounts: [],
+		};
+
+		const cleaner = new CleanerService({
+			supervisor,
+			db,
+			runner,
+			privilegeSession: privMgr,
+			trashService,
+			getCapabilities: () => caps,
+			env,
+		});
+
+		const preview = await cleaner.runPreviewNow();
+
+		// 1. startApply dedupes targetIds, canonicalizes dedupeKey/argvPreview, and credits once.
+		const startJobSub = cleaner.startApply(["thumbnails", "thumbnails"], {
+			expectedHash: preview.previewHash,
+		});
+		const startJobDeduped = cleaner.startApply(["thumbnails"], {
+			expectedHash: preview.previewHash,
+		});
+		expect(startJobDeduped.jobId).toBe(startJobSub.jobId);
+		const startJob = await waitForCleanerJob(db, startJobSub.jobId);
+		expect(startJob.status).toBe("succeeded");
+		expect(startJob.argvPreview).toEqual(["prune-clean-apply", "thumbnails"]);
+		expect(db.getActionHistory(10)[0]?.bytesDelta).toBe(expectedThumbBytes);
+		expect(db.getActionHistory(10)[0]?.inspector.paths).toEqual(["thumbnails"]);
+
+		// Re-seed thumbnails and re-run preview for direct seam checks.
+		writeFileSync(thumbFile, "T".repeat(4096));
+		await cleaner.runPreviewNow();
+
+		// 2. applyPrivilegedTargetsWithSession & applyUnprivilegedTargets & applyTargets directly.
+		let privRes:
+			| Awaited<ReturnType<CleanerService["applyPrivilegedTargetsWithSession"]>>
+			| undefined;
+		let unprivRes:
+			| ReturnType<CleanerService["applyUnprivilegedTargets"]>
+			| undefined;
+		let combinedRes:
+			| Awaited<ReturnType<CleanerService["applyTargets"]>>
+			| undefined;
+
+		const directSub = supervisor.submit({
+			domain: "cleaner",
+			kind: "cleanup_apply",
+			lane: "mutation",
+			lockScope: "pkg-db",
+			dedupeKey: "cleaner:test:direct-dedupe",
+			argvPreview: ["cleaner-test-direct-dedupe"],
+			run: async (ctx) => {
+				await privMgr.runJobTask("session", ctx, async (priv) => {
+					privRes = await cleaner.applyPrivilegedTargetsWithSession(ctx, priv, [
+						"journal_vacuum",
+						"journal_vacuum",
+					]);
+				});
+				unprivRes = cleaner.applyUnprivilegedTargets(ctx, [
+					"thumbnails",
+					"thumbnails",
+				]);
+				writeFileSync(thumbFile, "T".repeat(4096));
+				combinedRes = await cleaner.applyTargets(ctx, [
+					"thumbnails",
+					"journal_vacuum",
+					"thumbnails",
+					"journal_vacuum",
+				]);
+			},
+		});
+		const directJob = await waitForCleanerJob(db, directSub.jobId);
+		expect(directJob.status).toBe("succeeded");
+
+		expect(privRes).toEqual({
+			applied: ["journal_vacuum"],
+			freedBytes: expectedJournalBytes,
+			errors: [],
+		});
+		expect(unprivRes).toEqual({
+			applied: ["thumbnails"],
+			freedBytes: expectedThumbBytes,
+			stagedCount: 0,
+		});
+		expect(combinedRes).toEqual({
+			applied: ["journal_vacuum", "thumbnails"],
+			freedBytes: expectedJournalBytes + expectedThumbBytes,
+			stagedCount: 0,
+		});
+		// 1 call from privRes + 1 call from combinedRes = 2 total (NOT 4).
+		expect(journalVacuumCalls).toBe(2);
+		expect(db.getActionHistory(10)[0]?.bytesDelta).toBe(
+			expectedJournalBytes + expectedThumbBytes,
+		);
+	});
+
+	test("browser_caches credits 0 on full TOCTOU skip and only cleaned bytes on partial TOCTOU skip", async () => {
+		const chromConfig = join(env.homeDir, ".config", "chromium", "Default");
+		mkdirSync(chromConfig, { recursive: true });
+		const chromCache = join(env.xdgCacheHome, "chromium");
+		mkdirSync(chromCache, { recursive: true });
+		const chromFile = join(chromCache, "chrom.bin");
+		writeFileSync(chromFile, "C".repeat(4096));
+
+		const ffProfile = join(env.homeDir, ".mozilla", "firefox", "default");
+		mkdirSync(ffProfile, { recursive: true });
+		const ffCache = join(env.xdgCacheHome, "mozilla", "firefox");
+		mkdirSync(ffCache, { recursive: true });
+		const ffFile = join(ffCache, "ff.bin");
+		writeFileSync(ffFile, "F".repeat(8192));
+		const ffSt = lstatSync(ffFile);
+		const expectedFfBytes = Number(ffSt.blocks) * 512 || Number(ffSt.size);
+
+		const caps: SystemCapabilities = {
+			distroId: "fedora",
+			distroName: "Fedora",
+			distroFamily: "fedora",
+			packageManagers: [],
+			snapshotTools: [],
+			isImmutableOs: false,
+			hasSystemd: false,
+			hasPolkitAgent: false,
+			hasHelperInstalled: false,
+			hasFwupd: false,
+			hasPkexec: false,
+			hasJournalctl: false,
+			hasSensors: false,
+			mounts: [],
+			excludedMounts: [],
+		};
+
+		const cleaner = new CleanerService({
+			supervisor,
+			db,
+			runner: createMockRunner(),
+			privilegeSession: new PrivilegeSessionManager(bus),
+			trashService,
+			getCapabilities: () => caps,
+			env,
+		});
+
+		const preview = await cleaner.runPreviewNow();
+
+		// Full TOCTOU skip: lock both browsers after preview.
+		const chromLock = join(env.homeDir, ".config", "chromium", "SingletonLock");
+		symlinkSync("container-1", chromLock);
+		const ffLock = join(ffProfile, ".parentlock");
+		writeFileSync(ffLock, "");
+
+		const fullSkipSub = cleaner.startApply(["browser_caches"], {
+			expectedHash: preview.previewHash,
+		});
+		const fullSkipJob = await waitForCleanerJob(db, fullSkipSub.jobId);
+		expect(fullSkipJob.status).toBe("succeeded");
+		expect(existsSync(chromFile)).toBe(true);
+		expect(existsSync(ffFile)).toBe(true);
+		expect(db.getActionHistory(10)).toHaveLength(0);
+
+		// Partial TOCTOU skip: unlock Firefox, keep Chromium locked.
+		rmSync(ffLock, { force: true });
+		let partialRes:
+			| {
+					applied: string[];
+					freedBytes: number;
+					stagedCount: number;
+			  }
+			| undefined;
+		const partialSub = supervisor.submit({
+			domain: "cleaner",
+			kind: "cleanup_apply",
+			lane: "mutation",
+			lockScope: "pkg-db",
+			dedupeKey: "cleaner:test:browser-partial-skip",
+			argvPreview: ["cleaner-test-browser-partial-skip"],
+			run: async (ctx) => {
+				partialRes = cleaner.applyUnprivilegedTargets(ctx, ["browser_caches"], {
+					recordHistory: true,
+					previewItems: preview.items,
+				});
+			},
+		});
+		const partialJob = await waitForCleanerJob(db, partialSub.jobId);
+		expect(partialJob.status).toBe("succeeded");
+		expect(existsSync(chromFile)).toBe(true);
+		expect(existsSync(ffFile)).toBe(false);
+		expect(partialRes).toEqual({
+			applied: ["browser_caches"],
+			freedBytes: expectedFfBytes,
+			stagedCount: 0,
+		});
+		expect(db.getActionHistory(10)[0]?.bytesDelta).toBe(expectedFfBytes);
+	});
+
+	test("runPreviewNow rejects stale out-of-order and aborted probes from overwriting newer snapshot", async () => {
+		let callIndex = 0;
+		const makeDeferred = () => {
+			let resolve!: () => void;
+			const promise = new Promise<void>((r) => {
+				resolve = r;
+			});
+			return { promise, resolve };
+		};
+		let onHoldStarted = makeDeferred();
+		let onHoldRelease = makeDeferred();
+
+		const runner: CommandRunner = {
+			hasBinary: () => false,
+			async run(argv) {
+				if (argv[0] === "journalctl" && argv[1] === "--disk-usage") {
+					callIndex += 1;
+					if (callIndex === 1) {
+						onHoldStarted.resolve();
+						await onHoldRelease.promise;
+						return {
+							exitCode: 0,
+							stdout:
+								"Archived and active journals take up 10.0M in the file system.\n",
+							stderr: "",
+						};
+					}
+					return {
+						exitCode: 0,
+						stdout:
+							"Archived and active journals take up 20.0M in the file system.\n",
+						stderr: "",
+					};
+				}
+				return { exitCode: 1, stdout: "", stderr: "" };
+			},
+			async stream() {
+				return { exitCode: 1, stdout: "", stderr: "" };
+			},
+		};
+
+		const caps: SystemCapabilities = {
+			distroId: "fedora",
+			distroName: "Fedora",
+			distroFamily: "fedora",
+			packageManagers: [],
+			snapshotTools: [],
+			isImmutableOs: false,
+			hasSystemd: true,
+			hasPolkitAgent: false,
+			hasHelperInstalled: false,
+			hasFwupd: false,
+			hasPkexec: false,
+			hasJournalctl: true,
+			hasSensors: false,
+			mounts: [],
+			excludedMounts: [],
+		};
+
+		const cleaner = new CleanerService({
+			supervisor,
+			db,
+			runner,
+			privilegeSession: new PrivilegeSessionManager(bus),
+			trashService,
+			getCapabilities: () => caps,
+			env,
+		});
+
+		const p1 = cleaner.runPreviewNow();
+		await onHoldStarted.promise;
+		const p2 = cleaner.runPreviewNow();
+
+		const res2 = await p2;
+		expect(
+			res2.items.find((i) => i.id === "journal_vacuum")?.estimatedBytes,
+		).toBe(20 * 1024 * 1024);
+
+		onHoldRelease.resolve();
+		await p1;
+
+		// Singleton and DB snapshot must still reflect newer probe #2, not stale probe #1.
+		expect(cleaner.getLatestPreview().previewHash).toBe(res2.previewHash);
+		expect(
+			cleaner.getLatestPreview().items.find((i) => i.id === "journal_vacuum")
+				?.estimatedBytes,
+		).toBe(20 * 1024 * 1024);
+
+		const freshCleaner = new CleanerService({
+			supervisor,
+			db,
+			runner,
+			privilegeSession: new PrivilegeSessionManager(bus),
+			trashService,
+			getCapabilities: () => caps,
+			env,
+		});
+		expect(freshCleaner.getLatestPreview().previewHash).toBe(res2.previewHash);
+
+		// Aborted probe (pre-aborted and mid-flight) throws Cancelled and does not commit.
+		const ac = new AbortController();
+		ac.abort();
+		await expect(cleaner.runPreviewNow(ac.signal)).rejects.toMatchObject({
+			code: "Cancelled",
+		});
+		expect(cleaner.getLatestPreview().previewHash).toBe(res2.previewHash);
+
+		callIndex = 0;
+		onHoldStarted = makeDeferred();
+		onHoldRelease = makeDeferred();
+		const midAc = new AbortController();
+		const midFlight = cleaner.runPreviewNow(midAc.signal);
+		await onHoldStarted.promise;
+		midAc.abort();
+		onHoldRelease.resolve();
+		await expect(midFlight).rejects.toMatchObject({
+			code: "Cancelled",
+		});
+		expect(cleaner.getLatestPreview().previewHash).toBe(res2.previewHash);
+	});
 });
 
 const HELPER_SESSION_SCRIPT = resolve(

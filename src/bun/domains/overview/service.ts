@@ -58,7 +58,11 @@ export interface OverviewCleanerPort {
 		ctx: JobExecutionContext,
 		priv: JobPrivilegeSession<"session">,
 		privTargets: CleanupTargetId[],
-		opts?: { continueOnError?: boolean; recordHistory?: boolean },
+		opts?: {
+			continueOnError?: boolean;
+			recordHistory?: boolean;
+			previewItems?: CleanupPreviewItem[];
+		},
 	): Promise<{
 		applied: CleanupTargetId[];
 		freedBytes: number;
@@ -67,7 +71,10 @@ export interface OverviewCleanerPort {
 	applyUnprivilegedTargets(
 		ctx: JobExecutionContext,
 		unprivTargets: CleanupTargetId[],
-		opts?: { recordHistory?: boolean },
+		opts?: {
+			recordHistory?: boolean;
+			previewItems?: CleanupPreviewItem[];
+		},
 	): {
 		applied: CleanupTargetId[];
 		freedBytes: number;
@@ -137,6 +144,7 @@ export interface OverviewServiceDeps {
 
 interface OneTapExecutionPlan {
 	updatePlan: OneTapUpdateEligibility;
+	previewItems: CleanupPreviewItem[];
 	safeTargets: {
 		privilegedIds: CleanupTargetId[];
 		unprivilegedIds: CleanupTargetId[];
@@ -546,9 +554,8 @@ export class OverviewService {
 			scanRes.updateSummary,
 			online,
 		);
-		const safeTargets = this.cleaner.getOneTapSafeTargets(
-			scanRes.cleanPreview.items,
-		);
+		const previewItems = scanRes.cleanPreview.items;
+		const safeTargets = this.cleaner.getOneTapSafeTargets(previewItems);
 
 		state.markStep("scan_diagnose", "succeeded", {
 			detail: `${scanRes.summary.status} · ${scanRes.updateSummary.items.length} updates`,
@@ -612,6 +619,7 @@ export class OverviewService {
 
 		return {
 			updatePlan,
+			previewItems,
 			safeTargets,
 			willRunNative,
 			willRunFlatpak,
@@ -669,6 +677,7 @@ export class OverviewService {
 		state: OneTapRunState,
 		priv: JobPrivilegeSession<"session">,
 		privilegedIds: CleanupTargetId[],
+		previewItems: CleanupPreviewItem[],
 		wasInitiallyPlanned: boolean,
 	): Promise<void> {
 		state.checkCancelled();
@@ -688,6 +697,7 @@ export class OverviewService {
 				{
 					continueOnError: true,
 					recordHistory: true,
+					previewItems,
 				},
 			);
 			state.report.freedBytes += res.freedBytes;
@@ -721,7 +731,10 @@ export class OverviewService {
 		state: OneTapRunState,
 		priv: JobPrivilegeSession<"session">,
 		plan: OneTapExecutionPlan,
-	): Promise<OneTapExecutionPlan["safeTargets"]> {
+	): Promise<{
+		safeTargets: OneTapExecutionPlan["safeTargets"];
+		previewItems: CleanupPreviewItem[];
+	}> {
 		let anyUpdateApplied = false;
 
 		if (plan.willRunNative && plan.updatePlan.native.source) {
@@ -750,13 +763,15 @@ export class OverviewService {
 
 		// Refresh cleaner preview after package updates so caches/runtimes don't hit PreviewDrifted.
 		let safeTargets = plan.safeTargets;
+		let previewItems = plan.previewItems;
 		if (anyUpdateApplied) {
 			state.checkCancelled();
 			const freshPreview = await this.cleaner.runPreviewNow(
 				state.ctx.signal,
 				(msg) => state.ctx.log("meta", msg),
 			);
-			safeTargets = this.cleaner.getOneTapSafeTargets(freshPreview.items);
+			previewItems = freshPreview.items;
+			safeTargets = this.cleaner.getOneTapSafeTargets(previewItems);
 		}
 
 		if (safeTargets.privilegedIds.length > 0) {
@@ -764,16 +779,18 @@ export class OverviewService {
 				state,
 				priv,
 				safeTargets.privilegedIds,
+				previewItems,
 				plan.willRunPrivClean,
 			);
 		}
 
-		return safeTargets;
+		return { safeTargets, previewItems };
 	}
 
 	private runUnprivilegedCleanupStep(
 		state: OneTapRunState,
 		unprivilegedIds: CleanupTargetId[],
+		previewItems: CleanupPreviewItem[],
 	): void {
 		state.checkCancelled();
 		if (unprivilegedIds.length === 0) return;
@@ -786,7 +803,7 @@ export class OverviewService {
 		const unprivRes = this.cleaner.applyUnprivilegedTargets(
 			state.ctx,
 			unprivilegedIds,
-			{ recordHistory: true },
+			{ recordHistory: true, previewItems },
 		);
 		state.report.freedBytes += unprivRes.freedBytes;
 		state.markStep("clean_safe_unpriv", "succeeded", {
@@ -913,22 +930,29 @@ export class OverviewService {
 						opts.networkOnline,
 					);
 					let safeTargets = plan.safeTargets;
+					let previewItems = plan.previewItems;
 
 					if (plan.hasPrivilegedWork) {
 						await this.privilegeSession.runJobTask(
 							"session",
 							ctx,
 							async (priv) => {
-								safeTargets = await this.runPrivilegedOptimizationPhase(
+								const phaseRes = await this.runPrivilegedOptimizationPhase(
 									state,
 									priv,
 									plan,
 								);
+								safeTargets = phaseRes.safeTargets;
+								previewItems = phaseRes.previewItems;
 							},
 						);
 					}
 
-					this.runUnprivilegedCleanupStep(state, safeTargets.unprivilegedIds);
+					this.runUnprivilegedCleanupStep(
+						state,
+						safeTargets.unprivilegedIds,
+						previewItems,
+					);
 					await this.runVerifyHealthStep(state, capabilities);
 					this.finalizeOneTapSuccess(state);
 				} catch (err) {
