@@ -1302,9 +1302,17 @@ describe("BackendRuntime (sandboxed)", () => {
 		expect(existsSync(c2)).toBe(true);
 	});
 
-	test("runs periodic db.pruneRetention, stays resilient on errors, stops on shutdown, and restarts on deferred-shutdown reopen", async () => {
+	test("runs periodic trashService.purgeExpired and db.pruneRetention, stays resilient on errors, stops on shutdown, and restarts on deferred-shutdown reopen", async () => {
 		const { runner } = createMockRunner();
 		const db = new PruneDatabase(join(sandboxDir, "prune.db"));
+		const bus = new EngineEventBus();
+		const trashService = new TrashService(db, bus);
+		let purgeCalls = 0;
+		const origPurge = trashService.purgeExpired.bind(trashService);
+		trashService.purgeExpired = (now?: number) => {
+			purgeCalls += 1;
+			return origPurge(now);
+		};
 		let pruneCalls = 0;
 		let throwOnNextPrune = false;
 		const origPrune = db.pruneRetention.bind(db);
@@ -1319,6 +1327,8 @@ describe("BackendRuntime (sandboxed)", () => {
 
 		runtime = await BackendRuntime.create({
 			db,
+			bus,
+			trashService,
 			dataDir: join(sandboxDir, "data"),
 			runner,
 			probeCapabilities: async () => createBaseCapabilities(),
@@ -1326,9 +1336,11 @@ describe("BackendRuntime (sandboxed)", () => {
 			retentionPruneIntervalMs: 20,
 		});
 
+		expect(purgeCalls).toBe(1);
 		expect(pruneCalls).toBe(1);
 		throwOnNextPrune = true;
 		await Bun.sleep(75);
+		expect(purgeCalls).toBeGreaterThanOrEqual(3);
 		expect(pruneCalls).toBeGreaterThanOrEqual(3);
 
 		// Deferred shutdown stops timer initially, then restarts it if window reopens mid-commit.
