@@ -24,7 +24,7 @@ const ContextMenuSubTrigger = React.forwardRef<
 	<ContextMenuPrimitive.SubTrigger
 		ref={ref}
 		className={cn(
-			"flex cursor-pointer select-none items-center gap-2.5 rounded-[5px] px-3 py-2 text-xs outline-none focus:bg-[var(--surface-hover)] focus:text-[var(--ink-primary)] data-[state=open]:bg-[var(--surface-hover)] data-[state=open]:text-[var(--ink-primary)]",
+			"flex cursor-pointer select-none items-center gap-2.5 rounded-[6px] px-3 py-2 text-xs outline-none focus:bg-[var(--surface-hover)] focus:text-[var(--ink-primary)] data-[state=open]:bg-[var(--surface-hover)] data-[state=open]:text-[var(--ink-primary)]",
 			inset && "pl-8",
 			className,
 		)}
@@ -43,7 +43,7 @@ const ContextMenuSubContent = React.forwardRef<
 	<ContextMenuPrimitive.SubContent
 		ref={ref}
 		className={cn(
-			"z-[var(--z-toast)] min-w-[11rem] overflow-hidden rounded-[8px] border border-[var(--border-default)] bg-[var(--surface-elevated)] p-1.5 text-xs text-[var(--ink-primary)] select-none [box-shadow:var(--shadow-overlay)]",
+			"z-[var(--z-toast)] min-w-[11rem] overflow-hidden rounded-[10px] border border-[var(--border-default)] bg-[var(--surface-elevated)] p-1.5 text-xs text-[var(--ink-primary)] select-none [box-shadow:var(--shadow-overlay)]",
 			className,
 		)}
 		{...props}
@@ -102,12 +102,14 @@ function ContextMenuScrollViewport({
 		};
 	}, [syncScrollIndicators]);
 
+	const isScrollable = scrollFlags.canScrollUp || scrollFlags.canScrollDown;
+
 	return (
 		<>
 			{scrollFlags.canScrollUp && (
 				<div
 					aria-hidden="true"
-					className="pointer-events-none absolute inset-x-0 top-0 z-10 flex h-5 items-start justify-center bg-gradient-to-b from-[var(--surface-elevated)] via-[var(--surface-elevated)]/85 to-transparent pt-0.5 text-[var(--ink-subtle)]"
+					className="pointer-events-none absolute top-0 right-2.5 left-0 z-10 flex h-5 items-start justify-center bg-gradient-to-b from-[var(--surface-elevated)] via-[var(--surface-elevated)]/85 to-transparent pt-0.5 text-[var(--ink-subtle)]"
 				>
 					<ChevronUp className="h-3 w-3" />
 				</div>
@@ -118,14 +120,17 @@ function ContextMenuScrollViewport({
 				style={{
 					maxHeight: `min(${maxHeightPx}px, var(--radix-context-menu-content-available-height, ${maxHeightPx}px))`,
 				}}
-				className="prune-context-menu-scroll space-y-0.5 overflow-y-auto overscroll-contain p-1.5"
+				className={cn(
+					"prune-context-menu-scroll space-y-0.5 overflow-y-auto overscroll-contain p-1.5",
+					isScrollable && "pr-2",
+				)}
 			>
 				{children}
 			</div>
 			{scrollFlags.canScrollDown && (
 				<div
 					aria-hidden="true"
-					className="pointer-events-none absolute inset-x-0 bottom-0 z-10 flex h-5 items-end justify-center bg-gradient-to-t from-[var(--surface-elevated)] via-[var(--surface-elevated)]/85 to-transparent pb-0.5 text-[var(--ink-subtle)]"
+					className="pointer-events-none absolute right-2.5 bottom-0 left-0 z-10 flex h-5 items-end justify-center bg-gradient-to-t from-[var(--surface-elevated)] via-[var(--surface-elevated)]/85 to-transparent pb-0.5 text-[var(--ink-subtle)]"
 				>
 					<ChevronDown className="h-3 w-3" />
 				</div>
@@ -146,7 +151,7 @@ const ContextMenuContent = React.forwardRef<
 			collisionPadding={8}
 			style={style}
 			className={cn(
-				"relative z-[var(--z-toast)] min-w-[15rem] overflow-hidden rounded-[8px] border border-[var(--border-default)] bg-[var(--surface-elevated)] text-xs text-[var(--ink-primary)] select-none [box-shadow:var(--shadow-overlay)]",
+				"relative z-[var(--z-toast)] min-w-[15rem] overflow-hidden rounded-[10px] border border-[var(--border-default)] bg-[var(--surface-elevated)] text-xs text-[var(--ink-primary)] select-none [box-shadow:var(--shadow-overlay)]",
 				className,
 			)}
 			{...props}
@@ -170,7 +175,7 @@ const ContextMenuItem = React.forwardRef<
 		ref={ref}
 		data-variant={variant}
 		className={cn(
-			"relative flex cursor-pointer select-none items-center gap-2.5 rounded-[5px] px-3 py-2 text-xs outline-none transition-colors data-[disabled]:pointer-events-none data-[disabled]:opacity-45",
+			"relative flex cursor-pointer select-none items-center gap-2.5 rounded-[6px] px-3 py-2 text-xs outline-none transition-colors data-[disabled]:pointer-events-none data-[disabled]:opacity-45",
 			variant === "destructive"
 				? "text-[var(--signal-danger)] focus:bg-[var(--signal-danger-soft)] focus:text-[var(--signal-danger)]"
 				: variant === "accent"
@@ -191,7 +196,7 @@ const ContextMenuCheckboxItem = React.forwardRef<
 	<ContextMenuPrimitive.CheckboxItem
 		ref={ref}
 		className={cn(
-			"relative flex cursor-pointer select-none items-center gap-2.5 rounded-[5px] py-2 pl-3 pr-8 text-xs text-[var(--ink-primary)] outline-none transition-colors focus:bg-[var(--surface-hover)] focus:text-[var(--ink-primary)] data-[state=checked]:bg-[var(--accent-prune-soft)] data-[state=checked]:font-medium data-[state=checked]:text-[var(--accent-prune)] data-[state=checked]:focus:bg-[var(--accent-prune-soft)] data-[disabled]:pointer-events-none data-[disabled]:opacity-45",
+			"relative flex cursor-pointer select-none items-center gap-2.5 rounded-[6px] py-2 pl-3 pr-8 text-xs text-[var(--ink-primary)] outline-none transition-colors focus:bg-[var(--surface-hover)] focus:text-[var(--ink-primary)] data-[state=checked]:bg-[var(--accent-prune-soft)] data-[state=checked]:font-medium data-[state=checked]:text-[var(--accent-prune)] data-[state=checked]:focus:bg-[var(--accent-prune-soft)] data-[disabled]:pointer-events-none data-[disabled]:opacity-45",
 			className,
 		)}
 		checked={checked}
@@ -215,7 +220,7 @@ const ContextMenuRadioItem = React.forwardRef<
 	<ContextMenuPrimitive.RadioItem
 		ref={ref}
 		className={cn(
-			"relative flex cursor-pointer select-none items-center rounded-[4px] py-1.5 pl-8 pr-2.5 text-xs text-[var(--ink-primary)] outline-none transition-colors focus:bg-[var(--surface-hover)] focus:text-[var(--ink-primary)] data-[disabled]:pointer-events-none data-[disabled]:opacity-45",
+			"relative flex cursor-pointer select-none items-center rounded-[6px] py-2 pl-8 pr-3 text-xs text-[var(--ink-primary)] outline-none transition-colors focus:bg-[var(--surface-hover)] focus:text-[var(--ink-primary)] data-[disabled]:pointer-events-none data-[disabled]:opacity-45",
 			className,
 		)}
 		{...props}

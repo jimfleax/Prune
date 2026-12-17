@@ -396,22 +396,23 @@ html:not([data-maximized="true"]) .prune-window-overlay {
 .prune-context-menu-scroll {
 	scrollbar-width: thin;
 	scrollbar-color: var(--border-strong) transparent;
+	scrollbar-gutter: stable;
 }
 
 .prune-context-menu-scroll::-webkit-scrollbar {
-	width: 6px;
-	height: 6px;
+	width: 8px;
+	height: 8px;
 }
 
 .prune-context-menu-scroll::-webkit-scrollbar-track {
 	background: transparent;
-	margin-block: 4px;
+	margin-block: 6px;
 }
 
 .prune-context-menu-scroll::-webkit-scrollbar-thumb {
 	background-color: var(--border-strong);
 	border-radius: 9999px;
-	border: 1.5px solid transparent;
+	border: 2px solid transparent;
 	background-clip: content-box;
 }
 
