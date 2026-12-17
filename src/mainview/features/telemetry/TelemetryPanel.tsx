@@ -171,30 +171,9 @@ export function TelemetryPanel() {
 							icon: <RefreshCw className="h-3.5 w-3.5" />,
 							onSelect: () => void loadHistory(windowRange),
 						},
-						{ type: "separator", id: "tel-page-sep-win" },
-						...WINDOWS.map((w) => ({
-							id: `tel-page-win-${w}`,
-							label: `Time Window: ${w}`,
-							checked: windowRange === w,
-							onSelect: () => setWindowRange(w),
-						})),
-						{ type: "separator", id: "tel-page-sep-tab" },
-						{
-							id: "tel-page-tab-proc",
-							label: "Show Running Processes",
-							checked: bottomTab === "processes",
-							onSelect: () => setBottomTab("processes"),
-						},
-						{
-							id: "tel-page-tab-sysd",
-							label: "Show Background Services",
-							checked: bottomTab === "systemd",
-							onSelect: () => setBottomTab("systemd"),
-						},
 					],
 					{
 						ariaLabel: "System Monitor page menu",
-						includeGlobal: true,
 					},
 				)
 			}
@@ -732,12 +711,6 @@ export function TelemetryPanel() {
 															icon: <Copy className="h-3.5 w-3.5" />,
 															onSelect: () =>
 																copyText(`${p.name} (PID ${p.pid})`),
-														},
-														{
-															id: `tel-proc-pid-${p.pid}`,
-															label: `Copy PID (${p.pid})`,
-															icon: <Copy className="h-3.5 w-3.5" />,
-															onSelect: () => copyText(String(p.pid)),
 														},
 													],
 													{ ariaLabel: `${p.name} process actions` },

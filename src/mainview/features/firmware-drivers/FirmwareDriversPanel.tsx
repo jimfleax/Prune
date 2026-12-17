@@ -98,7 +98,6 @@ export function FirmwareDriversPanel() {
 	};
 
 	const FirmwareIcon = NAV_ICON_BY_ID["firmware-drivers"];
-	const UpdatesIcon = NAV_ICON_BY_ID.updates;
 
 	const copyText = (text: string) => {
 		void navigator.clipboard?.writeText(text).catch(() => {});
@@ -126,15 +125,8 @@ export function FirmwareDriversPanel() {
 								probing || !shell.networkOnline || !report?.fwupdAvailable,
 							onSelect: () => triggerCheck(true),
 						},
-						{ type: "separator", id: "fw-page-sep" },
-						{
-							id: "fw-page-updates",
-							label: "Check Package Updates",
-							icon: <UpdatesIcon className="h-3.5 w-3.5" />,
-							onSelect: () => shell.navigate("updates"),
-						},
 					],
-					{ ariaLabel: "Firmware and Drivers page menu", includeGlobal: true },
+					{ ariaLabel: "Firmware and Drivers page menu" },
 				)
 			}
 			className="space-y-4"
@@ -238,16 +230,6 @@ export function FirmwareDriversPanel() {
 												tone: "accent",
 												disabled: !report.acPowerOnline,
 												onSelect: () => setSelectedFw(fw),
-											},
-											{ type: "separator", id: `fw-item-sep-${fw.deviceId}` },
-											{
-												id: `fw-item-copy-id-${fw.deviceId}`,
-												label: "Copy Device ID & Version",
-												icon: <Copy className="h-3.5 w-3.5" />,
-												onSelect: () =>
-													copyText(
-														`${fw.deviceName} (${fw.deviceId}): ${fw.currentVersion} -> ${fw.newVersion}`,
-													),
 											},
 											{
 												id: `fw-item-copy-cmd-${fw.deviceId}`,
@@ -382,21 +364,6 @@ export function FirmwareDriversPanel() {
 											openContextMenu(
 												e,
 												[
-													{
-														id: `drv-inspect-${d.device}`,
-														label: "Inspect Driver Details",
-														icon: <Info className="h-3.5 w-3.5" />,
-														onSelect: () =>
-															shell.inspectTarget({
-																title: d.device,
-																subtitle: `${d.category.toUpperCase()} · Driver: ${d.kernelDriver}`,
-																inspector: {
-																	paths: [d.kernelDriver],
-																	timestamp:
-																		report?.lastRefreshedAt ?? Date.now(),
-																},
-															}),
-													},
 													{
 														id: `drv-copy-both-${d.device}`,
 														label: "Copy Device & Driver",

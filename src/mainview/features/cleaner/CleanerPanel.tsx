@@ -1,8 +1,6 @@
 import {
 	AlertTriangle,
-	ArchiveRestore,
 	CheckSquare,
-	ChevronDown,
 	Copy,
 	Info,
 	Lock,
@@ -256,11 +254,6 @@ export function CleanerPanel() {
 											onSelect: () => toggleTarget(item.id),
 										},
 										{
-											id: `cl-item-only-${item.id}`,
-											label: "Select Only This Item",
-											onSelect: () => setSelectedIds(new Set([item.id])),
-										},
-										{
 											id: `cl-item-inspect-${item.id}`,
 											label: "Inspect Details & Paths",
 											icon: <Info className="h-3.5 w-3.5" />,
@@ -281,20 +274,6 @@ export function CleanerPanel() {
 														onSelect: () => {
 															void navigator.clipboard?.writeText(
 																copyablePaths.join("\n"),
-															);
-														},
-													},
-												]
-											: []),
-										...(item.inspector.argv && item.inspector.argv.length > 0
-											? [
-													{
-														id: `cl-item-copy-argv-${item.id}`,
-														label: "Copy Command",
-														icon: <Copy className="h-3.5 w-3.5" />,
-														onSelect: () => {
-															void navigator.clipboard?.writeText(
-																item.inspector.argv?.join(" ") ?? "",
 															);
 														},
 													},
@@ -379,14 +358,8 @@ export function CleanerPanel() {
 								tone: "accent",
 								onSelect: handleRunPreview,
 							},
-							{
-								id: "cl-empty-trash",
-								label: "Open Trash & History",
-								icon: <ArchiveRestore className="h-3.5 w-3.5" />,
-								onSelect: () => shell.navigate("trash-history"),
-							},
 						],
-						{ ariaLabel: "Cleaner page menu", includeGlobal: true },
+						{ ariaLabel: "Cleaner page menu" },
 					)
 				}
 			>
@@ -432,52 +405,40 @@ export function CleanerPanel() {
 							disabled: probing,
 							onSelect: handleRunPreview,
 						},
-						{
-							id: "cl-page-review",
-							label: `Review & Clean (${selectedItems.length})`,
-							icon: <ShieldCheck className="h-3.5 w-3.5" />,
-							disabled: selectedItems.length === 0 || probing,
-							tone: "accent",
-							onSelect: () => {
-								setExdevConfirmRequired(false);
-								setHighFrictionPhrase("");
-								setSheetOpen(true);
-							},
-						},
-						{ type: "separator", id: "cl-page-sep-sel" },
+						...(selectedItems.length > 0
+							? [
+									{
+										id: "cl-page-review",
+										label: `Review & Clean (${selectedItems.length})`,
+										icon: <ShieldCheck className="h-3.5 w-3.5" />,
+										disabled: probing,
+										tone: "accent" as const,
+										onSelect: () => {
+											setExdevConfirmRequired(false);
+											setHighFrictionPhrase("");
+											setSheetOpen(true);
+										},
+									},
+								]
+							: []),
 						{
 							id: "cl-page-safe-defaults",
 							label: "Select Safe Defaults",
 							icon: <CheckSquare className="h-3.5 w-3.5" />,
 							onSelect: selectSafeDefaults,
 						},
-						{
-							id: "cl-page-deselect-all",
-							label: "Deselect All Items",
-							icon: <Square className="h-3.5 w-3.5" />,
-							disabled: selectedIds.size === 0,
-							onSelect: () => setSelectedIds(new Set()),
-						},
-						{ type: "separator", id: "cl-page-sep-tiers" },
-						{
-							id: "cl-page-expand-all",
-							label: "Expand All Categories",
-							icon: <ChevronDown className="h-3.5 w-3.5" />,
-							onSelect: () => setOpenTiers(["safe", "review", "high-friction"]),
-						},
-						{
-							id: "cl-page-collapse-all",
-							label: "Collapse All Categories",
-							onSelect: () => setOpenTiers([]),
-						},
-						{
-							id: "cl-page-trash",
-							label: "Open Trash & History",
-							icon: <ArchiveRestore className="h-3.5 w-3.5" />,
-							onSelect: () => shell.navigate("trash-history"),
-						},
+						...(selectedIds.size > 0
+							? [
+									{
+										id: "cl-page-deselect-all",
+										label: "Deselect All Items",
+										icon: <Square className="h-3.5 w-3.5" />,
+										onSelect: () => setSelectedIds(new Set()),
+									},
+								]
+							: []),
 					],
-					{ ariaLabel: "Cleaner page menu", includeGlobal: true },
+					{ ariaLabel: "Cleaner page menu" },
 				)
 			}
 			className="space-y-4"
@@ -560,22 +521,9 @@ export function CleanerPanel() {
 							>
 								<AccordionTrigger
 									onContextMenu={(e) => {
-										const isOpen = openTiers.includes(tier);
 										openContextMenu(
 											e,
 											[
-												{
-													id: `cl-tier-toggle-${tier}`,
-													label: isOpen
-														? "Collapse Category"
-														: "Expand Category",
-													onSelect: () =>
-														setOpenTiers((prev) =>
-															isOpen
-																? prev.filter((t) => t !== tier)
-																: [...prev, tier],
-														),
-												},
 												{
 													id: `cl-tier-select-all-${tier}`,
 													label: "Select All in Category",

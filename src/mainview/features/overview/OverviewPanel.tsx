@@ -10,7 +10,6 @@ import {
 	type LucideIcon,
 	Minus,
 	Monitor,
-	PanelRight,
 	RefreshCw,
 	ScanSearch,
 	Terminal,
@@ -632,7 +631,6 @@ export function OverviewPanel() {
 					],
 					{
 						ariaLabel: "Overview page menu",
-						includeGlobal: true,
 					},
 				)
 			}
@@ -769,14 +767,6 @@ export function OverviewPanel() {
 												icon: <ScanSearch className="h-3.5 w-3.5" />,
 												disabled: smartScanActive,
 												onSelect: handleRunSmartScan,
-											},
-											{
-												id: "ov-btn-inspector",
-												label: shell.inspectorOpen
-													? "Hide Details & Logs"
-													: "Show Details & Logs",
-												icon: <PanelRight className="h-3.5 w-3.5" />,
-												onSelect: shell.toggleInspector,
 											},
 										],
 										{ ariaLabel: "One-tap optimization menu" },
@@ -969,13 +959,6 @@ export function OverviewPanel() {
 																		);
 																	},
 																},
-																{
-																	id: `ov-card-scan-${card.id}`,
-																	label: "Run Smart Scan",
-																	icon: <ScanSearch className="h-3.5 w-3.5" />,
-																	disabled: smartScanActive,
-																	onSelect: handleRunSmartScan,
-																},
 															],
 															{ ariaLabel: `${card.label} actions` },
 														);
@@ -1081,20 +1064,6 @@ export function OverviewPanel() {
 																				);
 																			},
 																		},
-																		...(optimizePhase === "idle" &&
-																		!activeOneTapJob
-																			? [
-																					{
-																						id: `ov-act-opt-${action.id}`,
-																						label: "Start One-Tap Optimization",
-																						icon: (
-																							<Zap className="h-3.5 w-3.5" />
-																						),
-																						tone: "accent" as const,
-																						onSelect: handleOptimizeClick,
-																					},
-																				]
-																			: []),
 																	],
 																	{ ariaLabel: `${action.title} actions` },
 																)

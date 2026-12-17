@@ -2,7 +2,6 @@ import {
 	Copy,
 	Info,
 	Minus,
-	PanelRight,
 	RefreshCw,
 	RotateCw,
 	Square,
@@ -47,7 +46,7 @@ export function TitleBar({
 	onMaximizedChange,
 	inspectorOpen,
 	onToggleInspector,
-	canToggleInspector = false,
+	canToggleInspector: _canToggleInspector = false,
 	onOpenAbout,
 }: TitleBarProps) {
 	const { openContextMenu } = useContextMenu();
@@ -177,18 +176,6 @@ export function TitleBar({
 					shortcut: "Ctrl+R",
 					onSelect: handleHardReload,
 				},
-				...(canToggleInspector
-					? [
-							{
-								id: "titlebar-inspector",
-								label: inspectorOpen
-									? "Hide Details & Logs"
-									: "Show Details & Logs",
-								icon: <PanelRight className="h-3.5 w-3.5" />,
-								onSelect: onToggleInspector,
-							},
-						]
-					: []),
 				{ type: "separator", id: "titlebar-sep-1" },
 				{
 					id: "titlebar-minimize",

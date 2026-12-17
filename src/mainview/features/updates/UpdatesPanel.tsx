@@ -175,7 +175,6 @@ export function UpdatesPanel() {
 			: "sudo zypper update # or sudo snap refresh";
 
 	const UpdatesIcon = NAV_ICON_BY_ID.updates;
-	const CleanerIcon = NAV_ICON_BY_ID.cleaner;
 
 	const copyText = (text: string) => {
 		void navigator.clipboard?.writeText(text).catch(() => {});
@@ -208,39 +207,8 @@ export function UpdatesPanel() {
 							disabled: checking || !shell.networkOnline,
 							onSelect: () => handleCheck(true),
 						},
-						...(canApplyUpdates
-							? [
-									{
-										id: "upd-page-apply",
-										label: `Review & Apply (${activeItems.length})`,
-										icon: <ShieldCheck className="h-3.5 w-3.5" />,
-										tone: "accent" as const,
-										onSelect: openPreviewSheet,
-									},
-								]
-							: []),
-						{ type: "separator", id: "upd-page-sep-src" },
-						{
-							id: "upd-page-src-system",
-							label: `Source: System (${nativeMgr ?? "none"})`,
-							checked: sourceTab === "system",
-							onSelect: () => setSourceTab("system"),
-						},
-						{
-							id: "upd-page-src-flatpak",
-							label: "Source: Flatpak Apps",
-							checked: sourceTab === "flatpak",
-							onSelect: () => setSourceTab("flatpak"),
-						},
-						{
-							id: "upd-page-src-best-effort",
-							label: "Source: Other Sources (View Only)",
-							checked: sourceTab === "best-effort",
-							onSelect: () => setSourceTab("best-effort"),
-						},
 						...(sourceTab === "flatpak" && filteredItems.length > 0
 							? [
-									{ type: "separator" as const, id: "upd-page-sep-fp" },
 									{
 										id: "upd-page-fp-select-all",
 										label: "Select All Flatpak Updates",
@@ -259,19 +227,19 @@ export function UpdatesPanel() {
 									},
 								]
 							: []),
-						...((summary?.orphanCount ?? 0) > 0
+						...(canApplyUpdates
 							? [
-									{ type: "separator" as const, id: "upd-page-sep-orphans" },
 									{
-										id: "upd-page-orphans",
-										label: `View ${summary?.orphanCount} Unused Packages in Cleaner`,
-										icon: <CleanerIcon className="h-3.5 w-3.5" />,
-										onSelect: () => shell.navigate("cleaner"),
+										id: "upd-page-apply",
+										label: `Review & Apply (${activeItems.length})`,
+										icon: <ShieldCheck className="h-3.5 w-3.5" />,
+										tone: "accent" as const,
+										onSelect: openPreviewSheet,
 									},
 								]
 							: []),
 					],
-					{ ariaLabel: "Updates page menu", includeGlobal: true },
+					{ ariaLabel: "Updates page menu" },
 				)
 			}
 			className="space-y-4"
@@ -538,15 +506,6 @@ export function UpdatesPanel() {
 															label: "Copy Package Name",
 															icon: <Copy className="h-3.5 w-3.5" />,
 															onSelect: () => copyText(pkg.name),
-														},
-														{
-															id: `upd-pkg-copy-ver-${pkg.name}`,
-															label: "Copy Version Change",
-															icon: <Copy className="h-3.5 w-3.5" />,
-															onSelect: () =>
-																copyText(
-																	`${pkg.name}: ${pkg.currentVersion} -> ${pkg.newVersion}`,
-																),
 														},
 													],
 													{ ariaLabel: `${pkg.name} actions` },

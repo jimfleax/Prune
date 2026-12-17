@@ -461,24 +461,6 @@ export function SidebarNav({
 								shortcut: "Ctrl+K",
 								onSelect: onOpenCommandPalette,
 							},
-							{
-								id: "nav-scan",
-								label: "Run Smart Scan",
-								icon: <ScanSearch className="h-3.5 w-3.5" />,
-								onSelect: onRunSmartScan,
-							},
-							{ type: "separator", id: `nav-sep-${item.id}` },
-							{
-								id: "nav-toggle-sidebar",
-								label: isCollapsed ? "Expand Sidebar" : "Collapse Sidebar",
-								icon: isCollapsed ? (
-									<PanelLeftOpen className="h-3.5 w-3.5" />
-								) : (
-									<PanelLeftClose className="h-3.5 w-3.5" />
-								),
-								disabled: isNarrowViewport,
-								onSelect: toggleManualCollapsed,
-							},
 						],
 						{ ariaLabel: `${item.label} navigation menu` },
 					)
@@ -597,7 +579,6 @@ export function SidebarNav({
 					],
 					{
 						ariaLabel: "Sidebar menu",
-						includeGlobal: true,
 					},
 				)
 			}
@@ -693,31 +674,24 @@ export function SidebarNav({
 			{/* Bottom Adaptive Status & Quick-Action Slot */}
 			{/* biome-ignore lint/a11y/noStaticElementInteractions: sidebar status footer exposes contextual status action */}
 			<div
-				onContextMenu={(e) =>
+				onContextMenu={(e) => {
+					if (footerMeta.actionKind === "none" || !footerMeta.actionLabel) {
+						return;
+					}
 					openContextMenu(
 						e,
 						[
-							...(footerMeta.actionKind !== "none" && footerMeta.actionLabel
-								? [
-										{
-											id: "sidebar-footer-action",
-											label: `${footerMeta.actionLabel} — ${footerMeta.label}`,
-											icon: footerStatusIcon,
-											tone: "accent" as const,
-											onSelect: handleFooterAction,
-										},
-									]
-								: []),
 							{
-								id: "sidebar-footer-scan",
-								label: "Run Smart Scan",
-								icon: <ScanSearch className="h-3.5 w-3.5" />,
-								onSelect: onRunSmartScan,
+								id: "sidebar-footer-action",
+								label: `${footerMeta.actionLabel} — ${footerMeta.label}`,
+								icon: footerStatusIcon,
+								tone: "accent",
+								onSelect: handleFooterAction,
 							},
 						],
-						{ ariaLabel: "Status slot actions", includeGlobal: true },
-					)
-				}
+						{ ariaLabel: "Status slot actions" },
+					);
+				}}
 				className="shrink-0 border-t border-[var(--border-subtle)] p-2"
 			>
 				{isCollapsed ? (

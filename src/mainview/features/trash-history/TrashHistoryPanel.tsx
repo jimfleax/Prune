@@ -6,7 +6,6 @@ import {
 	Info,
 	RefreshCw,
 	RotateCcw,
-	Square,
 	Terminal,
 	Trash2,
 } from "lucide-react";
@@ -142,22 +141,8 @@ export function TrashHistoryPanel() {
 							icon: <RefreshCw className="h-3.5 w-3.5" />,
 							onSelect: () => void refreshAll(),
 						},
-						{ type: "separator", id: "th-page-sep-tabs" },
-						{
-							id: "th-page-tab-trash",
-							label: `View Prune Trash (${trashItems.length})`,
-							checked: tab === "trash",
-							onSelect: () => setTab("trash"),
-						},
-						{
-							id: "th-page-tab-history",
-							label: `View Activity History (${historyItems.length})`,
-							checked: tab === "history",
-							onSelect: () => setTab("history"),
-						},
 						...(tab === "trash" && trashItems.length > 0
 							? [
-									{ type: "separator" as const, id: "th-page-sep-actions" },
 									{
 										id: "th-page-select-all",
 										label: "Select All Trash Items",
@@ -165,34 +150,29 @@ export function TrashHistoryPanel() {
 										onSelect: () =>
 											setSelectedIds(new Set(trashItems.map((i) => i.id))),
 									},
-									{
-										id: "th-page-deselect-all",
-										label: "Deselect All Trash Items",
-										icon: <Square className="h-3.5 w-3.5" />,
-										disabled: selectedIds.size === 0,
-										onSelect: () => setSelectedIds(new Set()),
-									},
-									{
-										id: "th-page-restore",
-										label: `Restore Selected (${selectedIds.size})`,
-										icon: <RotateCcw className="h-3.5 w-3.5" />,
-										disabled:
-											selectedIds.size === 0 || submittingAction !== null,
-										onSelect: () => void handleRestoreSelected(),
-									},
-									{
-										id: "th-page-purge",
-										label: `Delete Permanently (${formatBytes(selectedBytes)})`,
-										icon: <Trash2 className="h-3.5 w-3.5" />,
-										tone: "danger" as const,
-										disabled:
-											selectedIds.size === 0 || submittingAction !== null,
-										onSelect: () => setPurgeConfirmOpen(true),
-									},
+									...(selectedIds.size > 0
+										? [
+												{
+													id: "th-page-restore",
+													label: `Restore Selected (${selectedIds.size})`,
+													icon: <RotateCcw className="h-3.5 w-3.5" />,
+													disabled: submittingAction !== null,
+													onSelect: () => void handleRestoreSelected(),
+												},
+												{
+													id: "th-page-purge",
+													label: `Delete Permanently (${formatBytes(selectedBytes)})`,
+													icon: <Trash2 className="h-3.5 w-3.5" />,
+													tone: "danger" as const,
+													disabled: submittingAction !== null,
+													onSelect: () => setPurgeConfirmOpen(true),
+												},
+											]
+										: []),
 								]
 							: []),
 					],
-					{ ariaLabel: "Trash and History page menu", includeGlobal: true },
+					{ ariaLabel: "Trash and History page menu" },
 				)
 			}
 			className="space-y-4"
@@ -287,100 +267,73 @@ export function TrashHistoryPanel() {
 										</label>
 									</div>
 								</div>
-								{trashItems.map((item) => {
-									const isChecked = selectedIds.has(item.id);
-									return (
-										// biome-ignore lint/a11y/noStaticElementInteractions: staging trash row exposes restore/purge/copy context menu
-										<div
-											key={item.id}
-											onContextMenu={(e) =>
-												openContextMenu(
-													e,
-													[
-														{
-															id: `th-item-toggle-${item.id}`,
-															label: isChecked
-																? "Deselect Item"
-																: "Select Item",
-															icon: isChecked ? (
-																<Square className="h-3.5 w-3.5" />
-															) : (
-																<CheckSquare className="h-3.5 w-3.5" />
-															),
-															onSelect: () =>
-																setSelectedIds((prev) => {
-																	const next = new Set(prev);
-																	if (isChecked) next.delete(item.id);
-																	else next.add(item.id);
-																	return next;
-																}),
+								{trashItems.map((item) => (
+									// biome-ignore lint/a11y/noStaticElementInteractions: staging trash row exposes restore/purge/copy context menu
+									<div
+										key={item.id}
+										onContextMenu={(e) =>
+											openContextMenu(
+												e,
+												[
+													{
+														id: `th-item-restore-${item.id}`,
+														label: "Restore Item",
+														icon: <RotateCcw className="h-3.5 w-3.5" />,
+														disabled: submittingAction !== null,
+														tone: "accent",
+														onSelect: () => void handleRestoreIds([item.id]),
+													},
+													{
+														id: `th-item-copy-${item.id}`,
+														label: "Copy Original Path",
+														icon: <Copy className="h-3.5 w-3.5" />,
+														onSelect: () => copyText(item.originalPath),
+													},
+													{
+														id: `th-item-purge-${item.id}`,
+														label: "Delete Permanently...",
+														icon: <Trash2 className="h-3.5 w-3.5" />,
+														tone: "danger",
+														disabled: submittingAction !== null,
+														onSelect: () => {
+															setSelectedIds(new Set([item.id]));
+															setPurgeConfirmOpen(true);
 														},
-														{
-															id: `th-item-restore-${item.id}`,
-															label: "Restore Item",
-															icon: <RotateCcw className="h-3.5 w-3.5" />,
-															disabled: submittingAction !== null,
-															tone: "accent",
-															onSelect: () => void handleRestoreIds([item.id]),
-														},
-														{
-															id: `th-item-copy-${item.id}`,
-															label: "Copy Original Path",
-															icon: <Copy className="h-3.5 w-3.5" />,
-															onSelect: () => copyText(item.originalPath),
-														},
-														{
-															type: "separator",
-															id: `th-item-sep-${item.id}`,
-														},
-														{
-															id: `th-item-purge-${item.id}`,
-															label: "Delete Permanently...",
-															icon: <Trash2 className="h-3.5 w-3.5" />,
-															tone: "danger",
-															disabled: submittingAction !== null,
-															onSelect: () => {
-																setSelectedIds(new Set([item.id]));
-																setPurgeConfirmOpen(true);
-															},
-														},
-													],
-													{ ariaLabel: "Trash item actions" },
-												)
-											}
-											className="prune-row flex items-center justify-between gap-3 rounded-[var(--radius-control)] border border-[var(--border-subtle)] bg-[var(--surface-elevated)] px-3 py-1.5 text-xs"
-										>
-											<div className="flex min-w-0 flex-1 items-center gap-2.5">
-												<Checkbox
-													aria-label={`Select ${item.originalPath}`}
-													checked={selectedIds.has(item.id)}
-													onCheckedChange={(checked) =>
-														setSelectedIds((prev) => {
-															const next = new Set(prev);
-															if (checked) next.add(item.id);
-															else next.delete(item.id);
-															return next;
-														})
-													}
-												/>
-												<div className="min-w-0 flex-1 select-text">
-													<div className="truncate font-mono text-xs font-medium text-[var(--ink-primary)]">
-														{item.originalPath}
-													</div>
-													<div className="flex flex-wrap items-center gap-x-3 gap-y-0.5 text-xs text-[var(--ink-muted)]">
-														<span>Moved {formatTimestamp(item.createdAt)}</span>
-														<span>
-															Expires {formatTimestamp(item.expiresAt)}
-														</span>
-													</div>
+													},
+												],
+												{ ariaLabel: "Trash item actions" },
+											)
+										}
+										className="prune-row flex items-center justify-between gap-3 rounded-[var(--radius-control)] border border-[var(--border-subtle)] bg-[var(--surface-elevated)] px-3 py-1.5 text-xs"
+									>
+										<div className="flex min-w-0 flex-1 items-center gap-2.5">
+											<Checkbox
+												aria-label={`Select ${item.originalPath}`}
+												checked={selectedIds.has(item.id)}
+												onCheckedChange={(checked) =>
+													setSelectedIds((prev) => {
+														const next = new Set(prev);
+														if (checked) next.add(item.id);
+														else next.delete(item.id);
+														return next;
+													})
+												}
+											/>
+											<div className="min-w-0 flex-1 select-text">
+												<div className="truncate font-mono text-xs font-medium text-[var(--ink-primary)]">
+													{item.originalPath}
+												</div>
+												<div className="flex flex-wrap items-center gap-x-3 gap-y-0.5 text-xs text-[var(--ink-muted)]">
+													<span>Moved {formatTimestamp(item.createdAt)}</span>
+													<span>Expires {formatTimestamp(item.expiresAt)}</span>
 												</div>
 											</div>
-											<div className="shrink-0 font-mono text-xs tabular text-[var(--ink-muted)]">
-												{formatBytes(item.sizeBytes)}
-											</div>
 										</div>
-									);
-								})}
+										<div className="shrink-0 font-mono text-xs tabular text-[var(--ink-muted)]">
+											{formatBytes(item.sizeBytes)}
+										</div>
+									</div>
+								))}
 							</div>
 						)}
 					</PanelCard>

@@ -44,7 +44,6 @@ export function TechnicalInspector({
 	};
 
 	const handleInspectorContextMenu = (e: React.MouseEvent<HTMLElement>) => {
-		const targetPaths = target?.inspector.paths ?? [];
 		const argv =
 			target?.inspector.argv && target.inspector.argv.length > 0
 				? target.inspector.argv
@@ -52,16 +51,6 @@ export function TechnicalInspector({
 		openContextMenu(
 			e,
 			[
-				...(targetPaths.length > 0
-					? [
-							{
-								id: "insp-copy-paths",
-								label: `Copy Paths (${targetPaths.length})`,
-								icon: <Copy className="h-3.5 w-3.5" />,
-								onSelect: () => copyText(targetPaths.join("\n")),
-							},
-						]
-					: []),
 				...(argv.length > 0
 					? [
 							{
@@ -97,7 +86,6 @@ export function TechnicalInspector({
 			],
 			{
 				ariaLabel: "Details and logs menu",
-				includeGlobal: true,
 			},
 		);
 	};

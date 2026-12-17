@@ -121,7 +121,6 @@ export function PermissionGate({
 			],
 			{
 				ariaLabel: "Permission setup menu",
-				includeGlobal: true,
 			},
 		);
 	};

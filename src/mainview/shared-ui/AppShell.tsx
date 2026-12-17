@@ -340,7 +340,6 @@ export function AppShell({ children, onOpenAbout }: AppShellProps) {
 										],
 										{
 											ariaLabel: "Background tasks menu",
-											includeGlobal: true,
 										},
 									)
 								}
@@ -419,28 +418,8 @@ export function AppShell({ children, onOpenAbout }: AppShellProps) {
 																					onSelect: () =>
 																						shell.selectJobForInspector(job),
 																				},
-																				...(job.argvPreview.length > 0
-																					? [
-																							{
-																								id: `job-copy-cmd-${job.id}`,
-																								label: "Copy Command Preview",
-																								icon: (
-																									<Copy className="h-3.5 w-3.5" />
-																								),
-																								onSelect: () => {
-																									void navigator.clipboard?.writeText(
-																										job.argvPreview.join(" "),
-																									);
-																								},
-																							},
-																						]
-																					: []),
 																				...(canStop
 																					? [
-																							{
-																								type: "separator" as const,
-																								id: `job-sep-${job.id}`,
-																							},
 																							{
 																								id: `job-stop-${job.id}`,
 																								label:

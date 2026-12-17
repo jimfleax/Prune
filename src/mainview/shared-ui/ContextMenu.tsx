@@ -2,16 +2,10 @@ import {
 	Copy,
 	Info,
 	Lock,
-	Minus,
-	PanelRight,
 	RefreshCw,
 	RotateCw,
-	ScanSearch,
 	Search,
 	ShieldAlert,
-	Square,
-	Terminal,
-	X,
 } from "lucide-react";
 import {
 	createContext,
@@ -110,28 +104,6 @@ export function buildGlobalContextMenuEntries(
 				shortcut: "Ctrl+K",
 				onSelect: input.onOpenCommandPalette,
 			},
-			{
-				id: "global-smart-scan",
-				label: "Run Smart Scan",
-				icon: <ScanSearch className="h-3.5 w-3.5" />,
-				onSelect: input.onRunSmartScan,
-			},
-			{
-				id: "global-toggle-inspector",
-				label: input.inspectorOpen
-					? "Hide Details & Logs"
-					: "Show Details & Logs",
-				icon: <PanelRight className="h-3.5 w-3.5" />,
-				onSelect: input.onToggleInspector,
-			},
-			{
-				id: "global-toggle-jobs",
-				label: input.jobDrawerOpen
-					? "Hide Background Tasks"
-					: "Show Background Tasks",
-				icon: <Terminal className="h-3.5 w-3.5" />,
-				onSelect: input.onToggleJobDrawer,
-			},
 		);
 
 		if (input.canInstallHelper && input.needsHelperSetup) {
@@ -168,36 +140,12 @@ export function buildGlobalContextMenuEntries(
 			shortcut: "Ctrl+R",
 			onSelect: input.onReloadWindow,
 		},
-		{ type: "separator", id: "global-sep-wm" },
-		{
-			id: "global-minimize",
-			label: "Minimize",
-			icon: <Minus className="h-3.5 w-3.5" />,
-			onSelect: input.onMinimize,
-		},
-		{
-			id: "global-maximize",
-			label: input.isMaximized ? "Restore Window" : "Maximize Window",
-			icon: input.isMaximized ? (
-				<Copy className="h-3.5 w-3.5 rotate-180 scale-90" />
-			) : (
-				<Square className="h-3.5 w-3.5" />
-			),
-			onSelect: input.onToggleMaximize,
-		},
+		{ type: "separator", id: "global-sep-about" },
 		{
 			id: "global-about",
 			label: "About Prune",
 			icon: <Info className="h-3.5 w-3.5" />,
 			onSelect: input.onOpenAbout,
-		},
-		{ type: "separator", id: "global-sep-close" },
-		{
-			id: "global-close",
-			label: "Close Window",
-			icon: <X className="h-3.5 w-3.5" />,
-			tone: "danger",
-			onSelect: input.onCloseWindow,
 		},
 	);
 

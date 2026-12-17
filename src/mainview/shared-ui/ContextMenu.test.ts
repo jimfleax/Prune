@@ -60,10 +60,7 @@ describe("buildGlobalContextMenuEntries", () => {
 		expect(ids).toContain("global-command-palette");
 		expect(ids).toContain("global-refresh-data");
 		expect(ids).toContain("global-reload-window");
-		expect(ids).toContain("global-minimize");
-		expect(ids).toContain("global-maximize");
 		expect(ids).toContain("global-about");
-		expect(ids).toContain("global-close");
 
 		const activeNav = entries.find((e) => e.id === "global-nav-storage");
 		expect(activeNav && "checked" in activeNav ? activeNav.checked : null).toBe(
@@ -102,6 +99,6 @@ describe("buildGlobalContextMenuEntries", () => {
 		expect(ids).not.toContain("global-nav-overview");
 		expect(ids).toContain("global-refresh-data");
 		expect(ids).toContain("global-reload-window");
-		expect(ids).toContain("global-close");
+		expect(ids).toContain("global-about");
 	});
 });

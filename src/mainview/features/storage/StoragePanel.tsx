@@ -356,42 +356,14 @@ export function StoragePanel() {
 									},
 								]
 							: []),
-						{ type: "separator", id: "st-page-sep-basis" },
 						{
-							id: "st-page-basis-allocated",
-							label: "Size Basis: Disk Used (Allocated)",
-							checked: basis === "allocated",
-							onSelect: () => setBasis("allocated"),
-						},
-						{
-							id: "st-page-basis-apparent",
-							label: "Size Basis: File Size (Apparent)",
-							checked: basis === "apparent",
-							onSelect: () => setBasis("apparent"),
-						},
-						...(treemapTree
-							? [
-									{ type: "separator" as const, id: "st-page-sep-tab" },
-									{
-										id: "st-page-tab-folders",
-										label: "Show Folders Tab",
-										checked: rightTab === "folders",
-										onSelect: () => setRightTab("folders"),
-									},
-									{
-										id: "st-page-tab-large",
-										label: "Show Largest Files Tab",
-										checked: rightTab === "large",
-										onSelect: () => setRightTab("large"),
-									},
-								]
-							: []),
-						{ type: "separator", id: "st-page-sep-tools" },
-						{
-							id: "st-page-excluded",
-							label: `Skipped Drives (${shell.capabilities?.excludedMounts.length ?? 0})`,
-							icon: <HardDrive className="h-3.5 w-3.5" />,
-							onSelect: () => setExcludedOpen(true),
+							id: "st-page-basis-toggle",
+							label:
+								basis === "allocated"
+									? "Switch to File Size (Apparent)"
+									: "Switch to Disk Used (Allocated)",
+							onSelect: () =>
+								setBasis(basis === "allocated" ? "apparent" : "allocated"),
 						},
 						...(isBtrfsMount
 							? [
@@ -406,7 +378,6 @@ export function StoragePanel() {
 					],
 					{
 						ariaLabel: "Storage page menu",
-						includeGlobal: true,
 					},
 				)
 			}
@@ -425,13 +396,6 @@ export function StoragePanel() {
 								openContextMenu(
 									e,
 									[
-										{
-											id: `st-drive-select-${preset.path}`,
-											label: `Select ${preset.label}`,
-											icon: <HardDrive className="h-3.5 w-3.5" />,
-											checked: selectedRoot === preset.path,
-											onSelect: () => setSelectedRoot(preset.path),
-										},
 										{
 											id: `st-drive-scan-${preset.path}`,
 											label: `Scan ${preset.path}`,
@@ -530,12 +494,6 @@ export function StoragePanel() {
 									openContextMenu(
 										e,
 										[
-											{
-												id: `st-bc-open-${seg.path}`,
-												label: `Open ${seg.label}`,
-												icon: <FolderOpen className="h-3.5 w-3.5" />,
-												onSelect: () => setFocusPath(seg.path),
-											},
 											{
 												id: `st-bc-copy-${seg.path}`,
 												label: "Copy Path",
@@ -1041,21 +999,6 @@ export function StoragePanel() {
 												openContextMenu(
 													e,
 													[
-														{
-															id: `lf-inspect-${f.path}`,
-															label: "Inspect File Details",
-															icon: <Info className="h-3.5 w-3.5" />,
-															onSelect: () =>
-																shell.inspectTarget({
-																	title: fileName,
-																	subtitle: f.path,
-																	inspector: {
-																		paths: [f.path],
-																		accountingBasis: basis,
-																		timestamp: Date.now(),
-																	},
-																}),
-														},
 														{
 															id: `lf-copy-${f.path}`,
 															label: "Copy File Path",

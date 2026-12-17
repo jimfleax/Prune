@@ -1,5 +1,4 @@
 import {
-	Copy,
 	Database,
 	Download,
 	Moon,
@@ -116,14 +115,6 @@ export function SettingsPanel() {
 				openContextMenu(
 					e,
 					[
-						...SETTINGS_TABS.map((tab) => ({
-							id: `set-tab-${tab.id}`,
-							label: `Section: ${tab.label}`,
-							icon: TAB_ICONS[tab.id],
-							checked: activeTab === tab.id,
-							onSelect: () => setActiveTab(tab.id),
-						})),
-						{ type: "separator", id: "set-sep-theme" },
 						{
 							id: "set-theme-toggle",
 							label:
@@ -145,51 +136,34 @@ export function SettingsPanel() {
 							id: "set-density-toggle",
 							label:
 								s.density === "comfortable"
-									? "Row Spacing: Switch to Compact"
-									: "Row Spacing: Switch to Comfortable",
+									? "Switch to Compact Spacing"
+									: "Switch to Comfortable Spacing",
 							onSelect: () =>
 								void shell.updateSettings({
 									density:
 										s.density === "comfortable" ? "compact" : "comfortable",
 								}),
 						},
-						{ type: "separator", id: "set-sep-data" },
-						{
-							id: "set-refresh-db",
-							label: "Refresh Database Stats",
-							icon: <RefreshCw className="h-3.5 w-3.5" />,
-							onSelect: () => void loadDbStats(),
-						},
-						{
-							id: "set-compact-db",
-							label: dbUi.compactAction.label,
-							icon: <Database className="h-3.5 w-3.5" />,
-							disabled: dbUi.compactAction.disabled,
-							onSelect: () => void handleCompact(),
-						},
-						{
-							id: "set-export-diag",
-							label: dbUi.exportAction.label,
-							icon: <Download className="h-3.5 w-3.5" />,
-							disabled: dbUi.exportAction.disabled,
-							onSelect: () => void handleExportDiagnostics(),
-						},
-						...(exportResult
+						...(activeTab === "data"
 							? [
+									{ type: "separator" as const, id: "set-sep-data" },
 									{
-										id: "set-copy-diag-path",
-										label: "Copy Diagnostics Export Path",
-										icon: <Copy className="h-3.5 w-3.5" />,
-										onSelect: () => {
-											void navigator.clipboard?.writeText(
-												exportResult.exportPath,
-											);
-										},
+										id: "set-refresh-db",
+										label: "Refresh Database Stats",
+										icon: <RefreshCw className="h-3.5 w-3.5" />,
+										onSelect: () => void loadDbStats(),
+									},
+									{
+										id: "set-export-diag",
+										label: dbUi.exportAction.label,
+										icon: <Download className="h-3.5 w-3.5" />,
+										disabled: dbUi.exportAction.disabled,
+										onSelect: () => void handleExportDiagnostics(),
 									},
 								]
 							: []),
 					],
-					{ ariaLabel: "Settings page menu", includeGlobal: true },
+					{ ariaLabel: "Settings page menu" },
 				)
 			}
 			className="mx-auto max-w-3xl space-y-5"
