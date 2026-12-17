@@ -1,4 +1,4 @@
-import { existsSync, lstatSync } from "node:fs";
+import { existsSync, lstatSync, realpathSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, resolve } from "node:path";
 import type {
@@ -9,6 +9,7 @@ import type {
 	TrashService,
 } from "#bun/engine/index.ts";
 import { BunCommandRunner, type CommandRunner } from "#bun/platform/exec.ts";
+import { redactSensitiveText } from "#bun/platform/logger.ts";
 import { AppError } from "#shared/errors.ts";
 import type {
 	BtrfsSubvolumeEntry,
@@ -19,7 +20,32 @@ import type {
 	JobSubmitResult,
 	SystemCapabilities,
 } from "#shared/schemas/system.ts";
-import { runStorageScan } from "./scanner";
+import { findActiveMount, runStorageScan } from "./scanner";
+
+function normalizeRootPath(
+	rawPath: string,
+	caps: SystemCapabilities,
+	allowManualFuse = false,
+): string {
+	const resolved = resolve(rawPath);
+	const activeMount = findActiveMount(
+		resolved,
+		caps.mounts,
+		caps.excludedMounts,
+	);
+	if (
+		activeMount &&
+		(activeMount.classification === "excluded" ||
+			(activeMount.classification === "manual-fuse" && !allowManualFuse))
+	) {
+		return resolved;
+	}
+	try {
+		return realpathSync(resolved);
+	} catch {
+		return resolved;
+	}
+}
 
 export interface StorageSummarySnapshot {
 	homeFreeBytes?: number;
@@ -59,9 +85,9 @@ export class StorageService {
 		basis: AccountingBasis = "allocated",
 		allowManualFuse = false,
 	): JobSubmitResult {
-		const normalizedRoot = resolve(rootPath);
-		const normalizedBasis = basis === "apparent" ? "apparent" : "allocated";
 		const caps = this.getCapabilities();
+		const normalizedRoot = normalizeRootPath(rootPath, caps, allowManualFuse);
+		const normalizedBasis = basis === "apparent" ? "apparent" : "allocated";
 		return this.supervisor.submit({
 			domain: "storage",
 			kind: "storage_scan",
@@ -155,7 +181,7 @@ export class StorageService {
 	getLatestInsights(rootPath: string = homedir()): StorageInsights | null {
 		return this.db.getLatestScanSnapshot<StorageInsights>(
 			"storage-root",
-			resolve(rootPath),
+			normalizeRootPath(rootPath, this.getCapabilities()),
 		);
 	}
 
@@ -227,7 +253,20 @@ export class StorageService {
 			throw new AppError("NotFound", `Path does not exist: ${abs}`);
 		}
 		const target = lstatSync(abs).isDirectory() ? abs : dirname(abs);
-		await runner.run(["xdg-open", target], { timeoutMs: 4000 });
+		const argv = ["xdg-open", target];
+		const res = runner.launchDetached
+			? await runner.launchDetached(argv)
+			: await runner.run(argv, { timeoutMs: 4000 });
+		if (res.cancelled || res.timedOut || res.exitCode !== 0) {
+			const detail = redactSensitiveText(res.stderr.trim());
+			throw new AppError(
+				"CommandFailed",
+				detail
+					? `Failed to open file manager: ${detail}`
+					: `Failed to open file manager (exit code ${res.exitCode})`,
+				detail || undefined,
+			);
+		}
 		return { revealed: true, path: target };
 	}
 }

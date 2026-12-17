@@ -174,14 +174,90 @@ export interface ActionHistoryDto {
 	createdAt: number;
 }
 
+export const SETTINGS_THEMES = ["dark", "light"] as const;
+export const SETTINGS_DENSITIES = ["comfortable", "compact"] as const;
+export const SETTINGS_REDUCED_MOTIONS = ["auto", "on", "off"] as const;
+export const PRIVILEGE_LEASE_TIMEOUTS = [
+	"after-task",
+	"5m",
+	"10m",
+	"15m",
+] as const;
+export const TRASH_AUTO_PURGE_OPTIONS = ["off", "14d", "30d", "90d"] as const;
+
 export interface SettingsDto {
-	theme: "dark" | "light";
-	density: "comfortable" | "compact";
-	reducedMotion: "auto" | "on" | "off";
-	privilegeLeaseTimeout: "after-task" | "5m" | "10m" | "15m";
+	theme: (typeof SETTINGS_THEMES)[number];
+	density: (typeof SETTINGS_DENSITIES)[number];
+	reducedMotion: (typeof SETTINGS_REDUCED_MOTIONS)[number];
+	privilegeLeaseTimeout: (typeof PRIVILEGE_LEASE_TIMEOUTS)[number];
 	snapshotsDefaultOn: boolean;
-	trashAutoPurge: "off" | "14d" | "30d" | "90d";
+	trashAutoPurge: (typeof TRASH_AUTO_PURGE_OPTIONS)[number];
 	keepInTray: boolean;
+}
+
+const SETTINGS_VALIDATORS: {
+	[K in keyof SettingsDto]: (value: unknown) => value is SettingsDto[K];
+} = {
+	theme: (v): v is SettingsDto["theme"] =>
+		(SETTINGS_THEMES as readonly unknown[]).includes(v),
+	density: (v): v is SettingsDto["density"] =>
+		(SETTINGS_DENSITIES as readonly unknown[]).includes(v),
+	reducedMotion: (v): v is SettingsDto["reducedMotion"] =>
+		(SETTINGS_REDUCED_MOTIONS as readonly unknown[]).includes(v),
+	privilegeLeaseTimeout: (v): v is SettingsDto["privilegeLeaseTimeout"] =>
+		(PRIVILEGE_LEASE_TIMEOUTS as readonly unknown[]).includes(v),
+	snapshotsDefaultOn: (v): v is boolean => typeof v === "boolean",
+	trashAutoPurge: (v): v is SettingsDto["trashAutoPurge"] =>
+		(TRASH_AUTO_PURGE_OPTIONS as readonly unknown[]).includes(v),
+	keepInTray: (v): v is boolean => typeof v === "boolean",
+};
+
+/** Validates whether `value` is legal for settings key `key`. */
+export function isValidSettingValue<K extends keyof SettingsDto>(
+	key: K,
+	value: unknown,
+): value is SettingsDto[K];
+export function isValidSettingValue(key: string, value: unknown): boolean;
+export function isValidSettingValue(key: string, value: unknown): boolean {
+	if (!Object.hasOwn(SETTINGS_VALIDATORS, key)) {
+		return false;
+	}
+	return SETTINGS_VALIDATORS[key as keyof SettingsDto](value);
+}
+
+export type SettingsPatchValidationResult =
+	{ ok: true; patch: Partial<SettingsDto> } | { ok: false; message: string };
+
+/** Validates an untrusted settings patch object, skipping `undefined` fields. */
+export function validateSettingsPatch(
+	patch: unknown,
+): SettingsPatchValidationResult {
+	if (typeof patch !== "object" || patch === null || Array.isArray(patch)) {
+		return {
+			ok: false,
+			message: "Settings patch must be a plain object",
+		};
+	}
+	const clean: Partial<SettingsDto> = {};
+	for (const [key, value] of Object.entries(patch)) {
+		if (!Object.hasOwn(SETTINGS_VALIDATORS, key)) {
+			return {
+				ok: false,
+				message: `Unknown setting key: ${key}`,
+			};
+		}
+		if (value === undefined) {
+			continue;
+		}
+		if (!isValidSettingValue(key, value)) {
+			return {
+				ok: false,
+				message: `Invalid value for setting '${key}'`,
+			};
+		}
+		(clean as Record<string, unknown>)[key] = value;
+	}
+	return { ok: true, patch: clean };
 }
 
 export interface DatabaseMaintenanceStats {

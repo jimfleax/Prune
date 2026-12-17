@@ -2,22 +2,25 @@ import { Database } from "bun:sqlite";
 import { chmodSync, existsSync, mkdirSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
+import { AppError } from "#shared/errors.ts";
 import type {
 	OneTapOptimizeReport,
 	OverviewSummary,
 } from "#shared/schemas/overview.ts";
-import type {
-	ActionHistoryDto,
-	DatabaseMaintenanceStats,
-	DomainId,
-	InspectorMetadata,
-	JobLockScope,
-	JobLogEntry,
-	JobPhase,
-	JobRecord,
-	SettingsDto,
-	TrashItemDto,
-	TrashItemStatus,
+import {
+	type ActionHistoryDto,
+	type DatabaseMaintenanceStats,
+	type DomainId,
+	type InspectorMetadata,
+	isValidSettingValue,
+	type JobLockScope,
+	type JobLogEntry,
+	type JobPhase,
+	type JobRecord,
+	type SettingsDto,
+	type TrashItemDto,
+	type TrashItemStatus,
+	validateSettingsPatch,
 } from "#shared/schemas/system.ts";
 import type { TelemetrySnapshot } from "#shared/schemas/telemetry.ts";
 import { redactSensitiveText } from "../platform/logger";
@@ -56,19 +59,20 @@ const MIGRATIONS: Array<{ version: string; sql: string }> = [
 
 const DAY_MS = 86_400_000;
 
+const TRASH_RETENTION_MS: Record<SettingsDto["trashAutoPurge"], number | null> =
+	{
+		off: null,
+		"14d": 14 * DAY_MS,
+		"30d": 30 * DAY_MS,
+		"90d": 90 * DAY_MS,
+	};
+
 export function resolveTrashRetentionMs(
 	setting: SettingsDto["trashAutoPurge"],
 ): number | null {
-	switch (setting) {
-		case "off":
-			return null;
-		case "14d":
-			return 14 * DAY_MS;
-		case "30d":
-			return 30 * DAY_MS;
-		case "90d":
-			return 90 * DAY_MS;
-	}
+	return Object.hasOwn(TRASH_RETENTION_MS, setting)
+		? (TRASH_RETENTION_MS[setting] ?? null)
+		: null;
 }
 
 export function resolvePruneDataDir(): string {
@@ -185,8 +189,11 @@ export class PruneDatabase {
 		const merged: SettingsDto = { ...DEFAULT_SETTINGS };
 		for (const row of rows) {
 			try {
-				const parsed = JSON.parse(row.value_json);
-				if (row.key in merged) {
+				const parsed: unknown = JSON.parse(row.value_json);
+				if (
+					Object.hasOwn(merged, row.key) &&
+					isValidSettingValue(row.key, parsed)
+				) {
 					(merged as unknown as Record<string, unknown>)[row.key] = parsed;
 				}
 			} catch {
@@ -197,8 +204,13 @@ export class PruneDatabase {
 	}
 
 	updateSettings(patch: Partial<SettingsDto>): SettingsDto {
+		const validation = validateSettingsPatch(patch);
+		if (!validation.ok) {
+			throw new AppError("ValidationError", validation.message);
+		}
+		const cleanPatch = validation.patch;
 		const current = this.getSettings();
-		const next: SettingsDto = { ...current, ...patch };
+		const next: SettingsDto = { ...current, ...cleanPatch };
 		const now = Date.now();
 		const stmt = this.db.query(
 			"INSERT INTO settings (key, value_json, updated_at) VALUES (?, ?, ?) ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, updated_at = excluded.updated_at",
@@ -207,7 +219,7 @@ export class PruneDatabase {
 			for (const [key, value] of Object.entries(next)) {
 				stmt.run(key, JSON.stringify(value), now);
 			}
-			if (patch.trashAutoPurge !== undefined) {
+			if (cleanPatch.trashAutoPurge !== undefined) {
 				const retentionMs = resolveTrashRetentionMs(next.trashAutoPurge);
 				this.db
 					.query(
