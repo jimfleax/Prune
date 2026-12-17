@@ -437,6 +437,7 @@ describe("Updates parsers & UpdatesService", () => {
 		const history = db.getActionHistory(5);
 		expect(history[0]?.rollbackRef).toBe("41..42");
 		expect(history[0]?.status).toBe("failed");
+		expect(history[0]?.summary).toBe("Update (dnf) failed cleanly");
 	});
 
 	test("cancelling mid-pkg_upgrade aborts upgrade and still closes post-snapshot via allowAfterAbort", async () => {
@@ -526,7 +527,10 @@ describe("Updates parsers & UpdatesService", () => {
 		expect(postParams?.failed).toBe(true);
 		expect(postParams?.pre_id).toBe(51);
 		expect(db.getJob(job.jobId)?.status).toBe("cancelled");
-		expect(db.getActionHistory(5)[0]?.rollbackRef).toBe("51..52");
+		const history = db.getActionHistory(5);
+		expect(history[0]?.rollbackRef).toBe("51..52");
+		expect(history[0]?.status).toBe("cancelled");
+		expect(history[0]?.summary).toBe("Update (dnf) cancelled");
 	});
 
 	test("defers cancel during commit-guarded pkg_upgrade and rejects subsequent cancelJob with CommitGuarded", async () => {
@@ -699,6 +703,116 @@ describe("Updates parsers & UpdatesService", () => {
 		await Bun.sleep(80);
 		expect(db.getJob(job.jobId)?.cancelMode).toBe("commit-guarded");
 		expect(db.getJob(job.jobId)?.status).toBe("succeeded");
+	});
+
+	test("completes deferred-cancel pkg_upgrade as succeeded when pkg_upgrade emits verifying/immediate and snapshot_create_post emits preparing/immediate", async () => {
+		let upgradeReqId: string | null = null;
+		let frameCb: ((f: Record<string, unknown>) => void) | undefined;
+		let postParams: Record<string, unknown> | undefined;
+		let postPhaseEmitted = false;
+		let pkgVerifyingImmediateEmitted = false;
+
+		const transport: HelperTransport = {
+			async spawn(): Promise<HelperProcessHandle> {
+				setTimeout(() => {
+					frameCb?.({ type: "ready", protocol: 1, mode: "session", pid: 782 });
+				}, 5);
+				return {
+					sendLine: (line) => {
+						const req = JSON.parse(line) as {
+							id: string;
+							action: string;
+							target_id?: string;
+							params?: Record<string, unknown>;
+						};
+						if (req.action === "shutdown") return;
+						if (req.action === "cancel" && req.target_id) {
+							setTimeout(() => {
+								frameCb?.({
+									type: "cancel_deferred",
+									id: req.target_id,
+								});
+								setTimeout(() => {
+									pkgVerifyingImmediateEmitted = true;
+									frameCb?.({
+										type: "phase",
+										id: req.target_id,
+										phase: "verifying",
+										cancel_mode: "immediate",
+									});
+									frameCb?.({
+										type: "result",
+										id: req.target_id,
+										ok: true,
+										data: { exitCode: 0 },
+									});
+								}, 10);
+							}, 5);
+							return;
+						}
+						if (req.action === "snapshot_create_pre") {
+							setTimeout(() => {
+								frameCb?.({
+									type: "result",
+									id: req.id,
+									ok: true,
+									data: { snapshotId: 63 },
+								});
+							}, 5);
+						} else if (req.action === "pkg_upgrade") {
+							upgradeReqId = req.id;
+						} else if (req.action === "snapshot_create_post") {
+							postParams = req.params;
+							setTimeout(() => {
+								postPhaseEmitted = true;
+								frameCb?.({
+									type: "phase",
+									id: req.id,
+									phase: "preparing",
+									cancel_mode: "immediate",
+								});
+								frameCb?.({
+									type: "result",
+									id: req.id,
+									ok: true,
+									data: { snapshotId: 64 },
+								});
+							}, 5);
+						}
+					},
+					onFrame: (cb) => {
+						frameCb = cb;
+					},
+					onExit: () => {},
+					close: () => {},
+				};
+			},
+		};
+
+		const { svc } = createService({ transport });
+		const job = svc.startApply({
+			source: "dnf",
+			createSnapshot: true,
+			expectedCount: 1,
+		});
+
+		for (let i = 0; i < 40 && !upgradeReqId; i++) {
+			await Bun.sleep(5);
+		}
+		expect(upgradeReqId).not.toBeNull();
+
+		const cancelling = await supervisor.cancelJob(job.jobId);
+		expect(cancelling.status).toBe("cancelling");
+
+		await waitForJobTerminal(db, job.jobId);
+		expect(pkgVerifyingImmediateEmitted).toBe(true);
+		expect(postPhaseEmitted).toBe(true);
+		expect(postParams?.failed).toBe(false);
+		expect(db.getJob(job.jobId)?.status).toBe("succeeded");
+		const history = db.getActionHistory(5);
+		expect(history[0]?.rollbackRef).toBe("63..64");
+		expect(history[0]?.status).toBe("succeeded");
+		expect(history[0]?.summary).toBe("Updated dnf packages");
 	});
 
 	test("omits pre_id from snapshot_create_post when snapshot_create_pre returns non-numeric snapshotId", async () => {

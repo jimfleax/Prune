@@ -666,7 +666,7 @@ export class PrivilegeSessionManager {
 				req.onRequestId?.(id);
 			},
 			onPhase: (phase, mode) => {
-				ctx.setPhase(phase, mode);
+				ctx.setPhase(phase, req.allowAfterAbort ? undefined : mode);
 				req.onPhase?.(phase, mode);
 			},
 			onLog: (stream, line) => {
@@ -674,7 +674,9 @@ export class PrivilegeSessionManager {
 				req.onLog?.(stream, line);
 			},
 			onCancelDeferred: () => {
-				ctx.deferCancel();
+				if (!req.allowAfterAbort) {
+					ctx.deferCancel();
+				}
 				req.onCancelDeferred?.();
 			},
 			onProgress:
