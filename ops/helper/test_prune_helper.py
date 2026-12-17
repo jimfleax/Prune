@@ -4,6 +4,7 @@ import os
 import subprocess
 import sys
 import tempfile
+import threading
 import unittest
 from unittest import mock
 
@@ -900,6 +901,384 @@ class TestPruneHelperCore(unittest.TestCase):
         ):
             core._get_btrfs_space_bytes("/mnt")
         self.assertEqual(cancel_ctx.exception.code, "Cancelled")
+
+    def test_snapper_config_re_rejects_traversal_and_leading_dot_or_dash(self):
+        with mock.patch.object(core, "is_immutable_os", return_value=False):
+            for valid_cfg in ("root", "home", "_cfg", "my.cfg-1", "a" * 32):
+                argv, _ = core.validate_and_build_argv(
+                    "session",
+                    "snapshot_create_pre",
+                    {"tool": "snapper", "config": valid_cfg, "job_id": "job_1234"},
+                )
+                self.assertEqual(argv[2], valid_cfg)
+
+            for bad_cfg in (".", "..", ".hidden", "-dash", "", "a" * 33, "a/b"):
+                with self.assertRaises(core.HelperValidationError) as ctx:
+                    core.validate_and_build_argv(
+                        "session",
+                        "snapshot_create_pre",
+                        {"tool": "snapper", "config": bad_cfg, "job_id": "job_1234"},
+                    )
+                self.assertEqual(ctx.exception.code, "ValidationError")
+
+    def _make_fake_proc(self, returncode: int = 0) -> mock.MagicMock:
+        proc = mock.MagicMock()
+        proc.pid = 999999
+        proc.poll.return_value = None
+        proc.returncode = returncode
+        proc.wait.return_value = returncode
+        proc.stdout = mock.MagicMock()
+        proc.stderr = mock.MagicMock()
+        return proc
+
+    def test_cancel_and_stop_event_during_popen_and_preparing_gates(self):
+        # 1. cancel arriving during subprocess.Popen in _run_subcommand_multiplexed
+        stop_event = threading.Event()
+        state = core._ActiveChildState(stop_event=stop_event)
+        fake_proc = self._make_fake_proc()
+        fake_proc.stdout = None
+        fake_proc.stderr = None
+        frames: list[dict] = []
+
+        def popen_with_cancel(*_args, **_kwargs):
+            ok, deferred = state.request_cancel("req_race_1")
+            self.assertTrue(ok)
+            self.assertFalse(deferred)
+            return fake_proc
+
+        with (
+            mock.patch.object(core, "emit", side_effect=frames.append),
+            mock.patch.object(core, "verify_preparing_gates"),
+            mock.patch.object(core.subprocess, "Popen", side_effect=popen_with_cancel),
+            mock.patch.object(core._ActiveChildState, "_terminate_proc_group") as term_mock,
+        ):
+            core._run_subcommand_multiplexed(
+                "req_race_1",
+                "journal_vacuum",
+                {"retention": "7d"},
+                ["journalctl", "--vacuum-time=7d"],
+                False,
+                state,
+                stop_event=stop_event,
+            )
+
+        term_mock.assert_called_once_with(fake_proc)
+        fake_proc.wait.assert_called_once()
+        self.assertIsNone(state.proc)
+        self.assertIsNone(state.req_id)
+        self.assertFalse(state.commit_guarded)
+        self.assertEqual(frames[-1]["type"], "error")
+        self.assertEqual(frames[-1]["code"], "Cancelled")
+
+        # 2. cancel arriving during subprocess.Popen in _run_interruptible_probe
+        probe_state = core._ActiveChildState()
+        probe_state.req_id = "req_probe"
+        probe_proc = self._make_fake_proc()
+
+        def probe_popen_cancel(*_args, **_kwargs):
+            probe_state.request_cancel("req_probe")
+            return probe_proc
+
+        with (
+            mock.patch.object(core.subprocess, "Popen", side_effect=probe_popen_cancel),
+            mock.patch.object(core._ActiveChildState, "_terminate_proc_group") as term_probe,
+            self.assertRaises(core.HelperValidationError) as probe_err,
+        ):
+            core._run_interruptible_probe(["btrfs", "filesystem", "usage", "/"], probe_state)
+        self.assertEqual(probe_err.exception.code, "Cancelled")
+        term_probe.assert_called_once_with(probe_proc)
+        probe_proc.stdout.close.assert_called_once()
+        probe_proc.stderr.close.assert_called_once()
+        probe_proc.wait.assert_called_once()
+        self.assertIsNone(probe_state.proc)
+
+        # 3. stop_event set before preparing aborts before emitting preparing
+        pre_stop = threading.Event()
+        pre_stop.set()
+        pre_state = core._ActiveChildState(stop_event=pre_stop)
+        pre_frames: list[dict] = []
+        with mock.patch.object(core, "emit", side_effect=pre_frames.append):
+            core._run_subcommand_multiplexed(
+                "req_pre_stop",
+                "journal_vacuum",
+                {"retention": "7d"},
+                ["journalctl", "--vacuum-time=7d"],
+                False,
+                pre_state,
+            )
+        self.assertEqual(len(pre_frames), 1)
+        self.assertEqual(pre_frames[0]["type"], "error")
+        self.assertEqual(pre_frames[0]["code"], "Cancelled")
+
+        # 4. stop_event set during verify_preparing_gates aborts before commit_guarded or Popen
+        gate_stop = threading.Event()
+        gate_state = core._ActiveChildState(stop_event=gate_stop)
+        gate_frames: list[dict] = []
+
+        def trip_stop(*_args, **_kwargs):
+            gate_stop.set()
+
+        with (
+            mock.patch.object(core, "emit", side_effect=gate_frames.append),
+            mock.patch.object(core, "verify_preparing_gates", side_effect=trip_stop),
+            mock.patch.object(core.subprocess, "Popen") as popen_mock,
+        ):
+            core._run_subcommand_multiplexed(
+                "req_gate_stop",
+                "pkg_upgrade",
+                {"manager": "pacman"},
+                ["pacman", "-Syu", "--noconfirm"],
+                True,
+                gate_state,
+            )
+        popen_mock.assert_not_called()
+        self.assertEqual(gate_frames[-1]["type"], "error")
+        self.assertEqual(gate_frames[-1]["code"], "Cancelled")
+        self.assertFalse(gate_state.commit_guarded)
+        self.assertIsNone(gate_state.req_id)
+
+        # 5. stop_event set during Popen for non-guarded aborts, but guarded preserves commit
+        nonguarded_stop = threading.Event()
+        nonguarded_state = core._ActiveChildState(stop_event=nonguarded_stop)
+        ng_proc = self._make_fake_proc()
+        ng_frames: list[dict] = []
+
+        def ng_popen(*_args, **_kwargs):
+            nonguarded_stop.set()
+            return ng_proc
+
+        with (
+            mock.patch.object(core, "emit", side_effect=ng_frames.append),
+            mock.patch.object(core, "verify_preparing_gates"),
+            mock.patch.object(core.subprocess, "Popen", side_effect=ng_popen),
+            mock.patch.object(core._ActiveChildState, "_terminate_proc_group") as ng_term,
+        ):
+            core._run_subcommand_multiplexed(
+                "req_ng_stop",
+                "journal_vacuum",
+                {"retention": "7d"},
+                ["journalctl", "--vacuum-time=7d"],
+                False,
+                nonguarded_state,
+            )
+        ng_term.assert_called_once_with(ng_proc)
+        self.assertEqual(ng_frames[-1]["code"], "Cancelled")
+
+        guarded_stop = threading.Event()
+        guarded_state = core._ActiveChildState(stop_event=guarded_stop)
+        g_proc = self._make_fake_proc(returncode=0)
+        g_proc.stdout = None
+        g_proc.stderr = None
+        g_frames: list[dict] = []
+
+        def g_popen(*_args, **_kwargs):
+            guarded_stop.set()
+            self.assertFalse(guarded_state.kill_group())
+            return g_proc
+
+        with (
+            mock.patch.object(core, "emit", side_effect=g_frames.append),
+            mock.patch.object(core, "verify_preparing_gates"),
+            mock.patch.object(core.subprocess, "Popen", side_effect=g_popen),
+            mock.patch.object(core._ActiveChildState, "_terminate_proc_group") as g_term,
+        ):
+            core._run_subcommand_multiplexed(
+                "req_g_stop",
+                "pkg_upgrade",
+                {"manager": "pacman"},
+                ["pacman", "-Syu", "--noconfirm"],
+                True,
+                guarded_state,
+            )
+        g_term.assert_not_called()
+        phases = [f for f in g_frames if f.get("type") == "phase"]
+        self.assertEqual(
+            [(p["phase"], p["cancel_mode"]) for p in phases],
+            [
+                ("preparing", "immediate"),
+                ("committing", "commit-guarded"),
+                ("verifying", "immediate"),
+            ],
+        )
+        self.assertEqual(g_frames[-1]["type"], "result")
+        self.assertTrue(g_frames[-1]["ok"])
+
+    def test_spawn_oserror_maps_to_command_failed_and_cleans_state(self):
+        state = core._ActiveChildState()
+        frames: list[dict] = []
+        with (
+            mock.patch.object(core, "emit", side_effect=frames.append),
+            mock.patch.object(core, "verify_preparing_gates"),
+            mock.patch.object(
+                core.subprocess,
+                "Popen",
+                side_effect=FileNotFoundError("missing binary"),
+            ),
+        ):
+            core._run_subcommand_multiplexed(
+                "req_missing",
+                "journal_vacuum",
+                {"retention": "7d"},
+                ["nonexistent-bin"],
+                False,
+                state,
+            )
+        self.assertIsNone(state.proc)
+        self.assertIsNone(state.req_id)
+        self.assertFalse(state.commit_guarded)
+        self.assertEqual(frames[-1]["type"], "error")
+        self.assertEqual(frames[-1]["code"], "CommandFailed")
+
+        # _terminate_proc_group returns early without killpg if proc already exited
+        exited_proc = self._make_fake_proc(returncode=0)
+        exited_proc.poll.return_value = 0
+        with mock.patch.object(core.os, "killpg") as killpg_mock:
+            core._ActiveChildState._terminate_proc_group(exited_proc)
+        killpg_mock.assert_not_called()
+
+        # coredump_clean aborts cleanly when stop_event triggers during verify_preparing_gates
+        cd_stop = threading.Event()
+        cd_state = core._ActiveChildState(stop_event=cd_stop)
+        cd_frames: list[dict] = []
+        with (
+            mock.patch.object(core, "emit", side_effect=cd_frames.append),
+            mock.patch.object(
+                core, "verify_preparing_gates", side_effect=lambda *_a, **_k: cd_stop.set()
+            ),
+            mock.patch.object(core, "_clean_coredumps_scoped") as clean_mock,
+        ):
+            core._run_subcommand_multiplexed(
+                "req_cd_stop",
+                "coredump_clean",
+                {"expected_count": 0},
+                None,
+                False,
+                cd_state,
+            )
+        clean_mock.assert_not_called()
+        self.assertEqual(cd_frames[-1]["code"], "Cancelled")
+        self.assertIsNone(cd_state.req_id)
+
+    def test_sigterm_and_eof_commit_guard_and_queue_drain_in_sandbox(self):
+        import signal
+        import time
+
+        sandbox = self._create_sandbox()
+        helper_proc = None
+        try:
+            bin_dir = os.path.join(sandbox, "bin")
+            os.makedirs(bin_dir, exist_ok=True)
+            started_flag = os.path.join(sandbox, "started")
+            release_flag = os.path.join(sandbox, "release")
+            ran_second_flag = os.path.join(sandbox, "ran_second")
+
+            pacman_shim = os.path.join(bin_dir, "pacman")
+            with open(pacman_shim, "w", encoding="utf-8") as fh:
+                fh.write(
+                    "#!/usr/bin/env python3\n"
+                    "import os, sys, time\n"
+                    "if sys.argv[1:] == ['-Qdtq']:\n"
+                    "    print('orphan-a')\n"
+                    "    raise SystemExit(0)\n"
+                    f"with open({started_flag!r}, 'w', encoding='utf-8') as f:\n"
+                    "    f.write('1')\n"
+                    "print('COMMIT_STARTED', flush=True)\n"
+                    "deadline = time.monotonic() + 5.0\n"
+                    f"while not os.path.exists({release_flag!r}) and time.monotonic() < deadline:\n"
+                    "    time.sleep(0.02)\n"
+                    "print('COMMIT_DONE', flush=True)\n"
+                )
+            os.chmod(pacman_shim, 0o755)
+
+            journal_shim = os.path.join(bin_dir, "journalctl")
+            with open(journal_shim, "w", encoding="utf-8") as fh:
+                fh.write(
+                    "#!/usr/bin/env python3\n"
+                    f"with open({ran_second_flag!r}, 'w', encoding='utf-8') as f:\n"
+                    "    f.write('1')\n"
+                )
+            os.chmod(journal_shim, 0o755)
+
+            helper_env = dict(os.environ)
+            helper_env["PRUNE_HELPER_TEST_SANDBOX"] = sandbox
+            helper_proc = subprocess.Popen(
+                [
+                    sys.executable,
+                    "-u",
+                    "-c",
+                    f"import sys; sys.path.insert(0, {os.path.dirname(os.path.abspath(__file__))!r}); import prune_helper_core as c; c.main('session')",
+                ],
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                env=helper_env,
+            )
+            assert helper_proc.stdin and helper_proc.stdout
+            ready = json.loads(helper_proc.stdout.readline())
+            self.assertEqual(ready["type"], "ready")
+
+            # Queue commit-guarded request + queued second request, then close stdin (EOF) once guarded starts
+            helper_proc.stdin.write(
+                json.dumps(
+                    {
+                        "id": "req_guarded",
+                        "action": "pkg_remove_orphans",
+                        "params": {"manager": "pacman", "expected_packages": ["orphan-a"]},
+                    }
+                )
+                + "\n"
+            )
+            helper_proc.stdin.write(
+                json.dumps(
+                    {
+                        "id": "req_queued_2",
+                        "action": "journal_vacuum",
+                        "params": {"retention": "7d"},
+                    }
+                )
+                + "\n"
+            )
+            helper_proc.stdin.flush()
+
+            deadline = time.monotonic() + 3.0
+            while not os.path.exists(started_flag) and time.monotonic() < deadline:
+                time.sleep(0.02)
+            self.assertTrue(os.path.exists(started_flag))
+
+            # Send SIGTERM and EOF while commit_guarded is active
+            helper_proc.send_signal(signal.SIGTERM)
+            helper_proc.stdin.close()
+            time.sleep(0.1)
+            self.assertIsNone(helper_proc.poll())
+
+            with open(release_flag, "w", encoding="utf-8") as fh:
+                fh.write("go\n")
+
+            out_frames = [json.loads(line) for line in helper_proc.stdout.readlines() if line.strip()]
+            self.assertEqual(helper_proc.wait(timeout=3), 0)
+            res_frames = [f for f in out_frames if f.get("id") == "req_guarded" and f.get("type") == "result"]
+            self.assertEqual(len(res_frames), 1)
+            self.assertTrue(res_frames[0]["ok"])
+            verify_frames = [
+                f for f in out_frames if f.get("id") == "req_guarded" and f.get("phase") == "verifying"
+            ]
+            self.assertEqual(verify_frames[0]["cancel_mode"], "immediate")
+            # Second queued request must NOT execute after stop_event was set
+            self.assertFalse(os.path.exists(ran_second_flag))
+            self.assertFalse(any(f.get("id") == "req_queued_2" for f in out_frames))
+        finally:
+            if helper_proc is not None:
+                if helper_proc.poll() is None:
+                    helper_proc.kill()
+                    helper_proc.wait(timeout=2)
+                for pipe in (helper_proc.stdin, helper_proc.stdout, helper_proc.stderr):
+                    if pipe:
+                        try:
+                            pipe.close()
+                        except Exception:
+                            pass
+            self._cleanup_sandbox(sandbox)
 
 
 if __name__ == "__main__":

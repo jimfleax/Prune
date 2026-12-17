@@ -133,7 +133,7 @@ DEVICE_ID_RE = re.compile(r"^[a-zA-Z0-9._:-]{4,128}$")
 VERSION_RE = re.compile(r"^[a-zA-Z0-9.+_~:-]{1,64}$")
 JOB_ID_RE = re.compile(r"^job_[a-zA-Z0-9_-]{4,80}$")
 SAFE_DESC_RE = re.compile(r"^[a-zA-Z0-9 ._\[\]-]{1,80}$")
-SNAPPER_CONFIG_RE = re.compile(r"^[a-zA-Z0-9._-]{1,32}$")
+SNAPPER_CONFIG_RE = re.compile(r"^[a-zA-Z0-9_][a-zA-Z0-9._-]{0,31}$")
 DIGEST_RE = re.compile(r"^[a-fA-F0-9]{8,128}$")
 
 _emit_lock = threading.Lock()
@@ -220,12 +220,25 @@ def _is_action_blocked_by_immutable_os(action: str, params: dict[str, Any]) -> b
 
 
 class _ActiveChildState:
-    def __init__(self) -> None:
-        self.lock = threading.Lock()
+    def __init__(self, stop_event: threading.Event | None = None) -> None:
+        self.lock = threading.RLock()
+        self.stop_event = stop_event
         self.req_id: str | None = None
         self.proc: subprocess.Popen[str] | None = None
         self.commit_guarded: bool = False
         self.cancelled: bool = False
+
+    def _is_aborted_locked(
+        self,
+        check_stop_event: bool = True,
+        stop_event: threading.Event | None = None,
+    ) -> bool:
+        effective_stop = stop_event if stop_event is not None else self.stop_event
+        return self.cancelled or (
+            check_stop_event
+            and effective_stop is not None
+            and effective_stop.is_set()
+        )
 
     def request_cancel(self, target_id: str | None = None) -> tuple[bool, bool]:
         """
@@ -245,9 +258,11 @@ class _ActiveChildState:
 
     def kill_group(self, grace_sec: float = 1.5) -> bool:
         with self.lock:
+            if self.commit_guarded:
+                return False
             proc = self.proc
             if not proc or proc.poll() is not None:
-                if self.req_id and not self.commit_guarded:
+                if self.req_id:
                     self.cancelled = True
                     return True
                 return False
@@ -259,6 +274,8 @@ class _ActiveChildState:
     def _terminate_proc_group(
         proc: subprocess.Popen[str], grace_sec: float = 1.5
     ) -> None:
+        if proc.poll() is not None:
+            return
         pgid = proc.pid
         try:
             os.killpg(pgid, signal.SIGTERM)
@@ -275,36 +292,89 @@ class _ActiveChildState:
             pass
 
 
+def _cleanup_aborted_proc(proc: subprocess.Popen[str]) -> None:
+    _ActiveChildState._terminate_proc_group(proc)
+    if proc.stdout:
+        try:
+            proc.stdout.close()
+        except OSError:
+            pass
+    if proc.stderr:
+        try:
+            proc.stderr.close()
+        except OSError:
+            pass
+    try:
+        proc.wait()
+    except OSError:
+        pass
+
+
+def _spawn_tracked_popen(
+    argv: list[str],
+    active_state: _ActiveChildState | None,
+    *,
+    check_stop_event: bool = True,
+    cancel_message: str = "Operation cancelled during preparing phase",
+    stop_event: threading.Event | None = None,
+) -> subprocess.Popen[str]:
+    if active_state is not None:
+        with active_state.lock:
+            if active_state._is_aborted_locked(
+                check_stop_event=check_stop_event, stop_event=stop_event
+            ):
+                active_state.cancelled = True
+                raise HelperValidationError("Cancelled", cancel_message)
+    elif check_stop_event and stop_event is not None and stop_event.is_set():
+        raise HelperValidationError("Cancelled", cancel_message)
+
+    try:
+        proc = subprocess.Popen(
+            argv,
+            shell=False,
+            start_new_session=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            env=_get_scrubbed_env(),
+        )
+    except OSError as exc:
+        cmd = argv[0] if argv else ""
+        raise HelperValidationError(
+            "CommandFailed", f"Failed to spawn '{cmd}': {exc}"
+        ) from exc
+
+    if active_state is not None:
+        aborted = False
+        with active_state.lock:
+            active_state.proc = proc
+            if active_state._is_aborted_locked(
+                check_stop_event=check_stop_event, stop_event=stop_event
+            ):
+                active_state.cancelled = True
+                active_state.proc = None
+                aborted = True
+        if aborted:
+            _cleanup_aborted_proc(proc)
+            raise HelperValidationError("Cancelled", cancel_message)
+    elif check_stop_event and stop_event is not None and stop_event.is_set():
+        _cleanup_aborted_proc(proc)
+        raise HelperValidationError("Cancelled", cancel_message)
+
+    return proc
+
+
 def _run_interruptible_probe(
     argv: list[str],
     active_state: _ActiveChildState | None = None,
 ) -> subprocess.CompletedProcess[str]:
     """Run a read-only probe process registered on active_state so cancel/SIGTERM aborts it immediately."""
-    if active_state:
-        with active_state.lock:
-            if active_state.cancelled:
-                raise HelperValidationError(
-                    "Cancelled", "Operation cancelled during preparing phase"
-                )
-
-    proc = subprocess.Popen(
+    proc = _spawn_tracked_popen(
         argv,
-        shell=False,
-        start_new_session=True,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=True,
-        env=_get_scrubbed_env(),
+        active_state,
+        check_stop_event=True,
+        cancel_message="Operation cancelled during preparing phase",
     )
-    if active_state:
-        with active_state.lock:
-            if active_state.cancelled:
-                _ActiveChildState._terminate_proc_group(proc)
-                raise HelperValidationError(
-                    "Cancelled", "Operation cancelled during preparing phase"
-                )
-            active_state.proc = proc
-
     try:
         stdout, stderr = proc.communicate()
         exit_code = proc.returncode
@@ -316,7 +386,7 @@ def _run_interruptible_probe(
 
     if active_state:
         with active_state.lock:
-            if active_state.cancelled:
+            if active_state._is_aborted_locked(check_stop_event=True):
                 raise HelperValidationError(
                     "Cancelled", "Operation cancelled during preparing phase"
                 )
@@ -1279,26 +1349,51 @@ def _run_subcommand_multiplexed(
     argv: list[str] | None,
     commit_guarded: bool,
     active_state: _ActiveChildState,
+    stop_event: threading.Event | None = None,
 ) -> None:
-    emit(
-        {
-            "type": "phase",
-            "id": req_id,
-            "phase": "preparing",
-            "cancel_mode": "immediate",
-        }
-    )
-
+    effective_stop = stop_event if stop_event is not None else active_state.stop_event
+    aborted_early = False
     with active_state.lock:
-        active_state.req_id = req_id
-        active_state.commit_guarded = False
-        active_state.cancelled = False
+        if effective_stop is not None and effective_stop.is_set():
+            aborted_early = True
+        else:
+            prev_stop_event = active_state.stop_event
+            if stop_event is not None:
+                active_state.stop_event = stop_event
+            active_state.req_id = req_id
+            active_state.proc = None
+            active_state.commit_guarded = False
+            active_state.cancelled = False
 
+    if aborted_early:
+        emit(
+            {
+                "type": "error",
+                "id": req_id,
+                "code": "Cancelled",
+                "message": "Cancelled before preparing phase",
+            }
+        )
+        return
+
+    sel: selectors.BaseSelector | None = None
+    proc: subprocess.Popen[str] | None = None
+    proc_waited = False
     try:
+        emit(
+            {
+                "type": "phase",
+                "id": req_id,
+                "phase": "preparing",
+                "cancel_mode": "immediate",
+            }
+        )
+
         verify_preparing_gates(action, params, active_state)
+
         if action == "coredump_clean":
             with active_state.lock:
-                if active_state.cancelled:
+                if active_state._is_aborted_locked(True):
                     raise HelperValidationError(
                         "Cancelled", "Cancelled during preparing phase"
                     )
@@ -1321,154 +1416,154 @@ def _run_subcommand_multiplexed(
             )
             emit({"type": "result", "id": req_id, "ok": True, "data": result_data})
             return
-    except HelperValidationError as exc:
-        emit({"type": "error", "id": req_id, "code": exc.code, "message": exc.message})
-        return
-    finally:
-        if action == "coredump_clean":
-            with active_state.lock:
-                active_state.req_id = None
-                active_state.commit_guarded = False
 
-    if argv is None:
+        if argv is None:
+            return
+
         with active_state.lock:
-            active_state.req_id = None
-        return
+            if active_state._is_aborted_locked(True):
+                raise HelperValidationError(
+                    "Cancelled", "Cancelled during preparing phase"
+                )
+            active_state.commit_guarded = commit_guarded
 
-    with active_state.lock:
-        if active_state.cancelled:
-            active_state.req_id = None
+        if commit_guarded:
             emit(
                 {
-                    "type": "error",
+                    "type": "phase",
                     "id": req_id,
-                    "code": "Cancelled",
-                    "message": "Cancelled during preparing phase",
+                    "phase": "committing",
+                    "cancel_mode": "commit-guarded",
+                }
+            )
+
+        proc = _spawn_tracked_popen(
+            argv,
+            active_state,
+            check_stop_event=not commit_guarded,
+            cancel_message=(
+                "Command cancelled"
+                if commit_guarded
+                else "Cancelled during preparing phase"
+            ),
+            stop_event=effective_stop,
+        )
+
+        sel = selectors.DefaultSelector()
+        if proc.stdout:
+            sel.register(proc.stdout, selectors.EVENT_READ, data="stdout")
+        if proc.stderr:
+            sel.register(proc.stderr, selectors.EVENT_READ, data="stderr")
+
+        stdout_line_count = 0
+        tail_lines: collections.deque[str] = collections.deque(maxlen=16)
+
+        while sel.get_map():
+            for key, _events in sel.select():
+                stream_name = key.data
+                file_obj = key.fileobj
+                line = file_obj.readline()  # type: ignore[union-attr]
+                if not line:
+                    sel.unregister(file_obj)
+                    file_obj.close()  # type: ignore[union-attr]
+                    continue
+                clean = line.rstrip("\r\n")
+                if stream_name == "stdout":
+                    stdout_line_count += 1
+                    tail_lines.append(clean)
+                emit(
+                    {"type": "log", "id": req_id, "stream": stream_name, "line": clean}
+                )
+
+        exit_code = proc.wait()
+        proc_waited = True
+        with active_state.lock:
+            was_cancelled = active_state.cancelled
+            active_state.proc = None
+            active_state.req_id = None
+            active_state.commit_guarded = False
+
+        if was_cancelled:
+            raise HelperValidationError("Cancelled", "Command cancelled")
+
+        if action == "fwupd_update" and exit_code == 2:
+            emit(
+                {
+                    "type": "result",
+                    "id": req_id,
+                    "ok": True,
+                    "data": {
+                        "exitCode": 2,
+                        "noOp": True,
+                        "stdoutLines": stdout_line_count,
+                    },
                 }
             )
             return
-        active_state.commit_guarded = commit_guarded
 
-    if commit_guarded:
+        if exit_code != 0:
+            raise HelperValidationError(
+                "CommandFailed", f"Command exited with code {exit_code}"
+            )
+
         emit(
             {
                 "type": "phase",
                 "id": req_id,
-                "phase": "committing",
-                "cancel_mode": "commit-guarded",
+                "phase": "verifying",
+                "cancel_mode": "immediate",
             }
         )
 
-    proc = subprocess.Popen(
-        argv,
-        shell=False,
-        start_new_session=True,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=True,
-        env=_get_scrubbed_env(),
-    )
-    with active_state.lock:
-        active_state.proc = proc
-
-    sel = selectors.DefaultSelector()
-    if proc.stdout:
-        sel.register(proc.stdout, selectors.EVENT_READ, data="stdout")
-    if proc.stderr:
-        sel.register(proc.stderr, selectors.EVENT_READ, data="stderr")
-
-    stdout_line_count = 0
-    tail_lines: collections.deque[str] = collections.deque(maxlen=16)
-
-    while sel.get_map():
-        for key, _events in sel.select():
-            stream_name = key.data
-            file_obj = key.fileobj
-            line = file_obj.readline()  # type: ignore[union-attr]
-            if not line:
-                sel.unregister(file_obj)
-                file_obj.close()  # type: ignore[union-attr]
-                continue
-            clean = line.rstrip("\r\n")
-            if stream_name == "stdout":
-                stdout_line_count += 1
-                tail_lines.append(clean)
-            emit({"type": "log", "id": req_id, "stream": stream_name, "line": clean})
-    sel.close()
-
-    exit_code = proc.wait()
-    with active_state.lock:
-        was_cancelled = active_state.cancelled
-        active_state.proc = None
-        active_state.req_id = None
-        active_state.commit_guarded = False
-
-    if was_cancelled:
-        emit(
-            {
-                "type": "error",
-                "id": req_id,
-                "code": "Cancelled",
-                "message": "Command cancelled",
-            }
-        )
-        return
-
-    if action == "fwupd_update" and exit_code == 2:
-        emit(
-            {
-                "type": "result",
-                "id": req_id,
-                "ok": True,
-                "data": {"exitCode": 2, "noOp": True, "stdoutLines": stdout_line_count},
-            }
-        )
-        return
-
-    if exit_code != 0:
-        emit(
-            {
-                "type": "error",
-                "id": req_id,
-                "code": "CommandFailed",
-                "message": f"Command exited with code {exit_code}",
-            }
-        )
-        return
-
-    emit(
-        {
-            "type": "phase",
-            "id": req_id,
-            "phase": "verifying",
-            "cancel_mode": "commit-guarded" if commit_guarded else "immediate",
+        data: dict[str, Any] = {
+            "exitCode": exit_code,
+            "stdoutLines": stdout_line_count,
         }
-    )
+        snap_id = _extract_snapshot_id(action, tail_lines)
+        if snap_id is not None:
+            data["snapshotId"] = snap_id
 
-    data: dict[str, Any] = {
-        "exitCode": exit_code,
-        "stdoutLines": stdout_line_count,
-    }
-    snap_id = _extract_snapshot_id(action, tail_lines)
-    if snap_id is not None:
-        data["snapshotId"] = snap_id
-
-    emit({"type": "result", "id": req_id, "ok": True, "data": data})
+        emit({"type": "result", "id": req_id, "ok": True, "data": data})
+    except HelperValidationError as exc:
+        emit({"type": "error", "id": req_id, "code": exc.code, "message": exc.message})
+    finally:
+        if sel is not None:
+            try:
+                for key in list(sel.get_map().values()):
+                    try:
+                        sel.unregister(key.fileobj)
+                    except Exception:
+                        pass
+                sel.close()
+            except Exception:
+                pass
+        if proc is not None:
+            if not proc_waited:
+                _cleanup_aborted_proc(proc)
+            else:
+                for pipe in (proc.stdout, proc.stderr):
+                    if pipe is not None:
+                        try:
+                            pipe.close()
+                        except Exception:
+                            pass
+        with active_state.lock:
+            active_state.proc = None
+            active_state.req_id = None
+            active_state.commit_guarded = False
+            active_state.stop_event = prev_stop_event
 
 
 def main(mode: str) -> int:
     install_pdeathsig()
-    active_state = _ActiveChildState()
     stop_event = threading.Event()
+    active_state = _ActiveChildState(stop_event=stop_event)
     work_queue: collections.deque[dict[str, Any]] = collections.deque()
     queue_cond = threading.Condition()
 
     def on_sigterm(_signum: int, _frame: Any) -> None:
         stop_event.set()
-        with active_state.lock:
-            guarded = active_state.commit_guarded
-        if not guarded:
-            active_state.kill_group()
+        active_state.kill_group()
         with queue_cond:
             queue_cond.notify_all()
 
@@ -1636,25 +1731,22 @@ def main(mode: str) -> int:
                 queue_cond.notify()
 
         stop_event.set()
-        with active_state.lock:
-            guarded = active_state.commit_guarded
-        if not guarded:
-            active_state.kill_group()
+        active_state.kill_group()
         with queue_cond:
             queue_cond.notify_all()
 
     reader_thread = threading.Thread(target=stdin_reader, daemon=True)
     reader_thread.start()
 
-    while True:
+    while not stop_event.is_set():
         req_to_run: dict[str, Any] | None = None
         with queue_cond:
             while not work_queue and not stop_event.is_set():
                 queue_cond.wait(timeout=0.5)
+            if stop_event.is_set():
+                break
             if work_queue:
                 req_to_run = work_queue.popleft()
-            elif stop_event.is_set():
-                break
 
         if req_to_run is None:
             continue
@@ -1667,7 +1759,7 @@ def main(mode: str) -> int:
             argv, guarded = validate_and_build_argv(mode, action, params)
             if argv is not None or action == "coredump_clean":
                 _run_subcommand_multiplexed(
-                    req_id, action, params, argv, guarded, active_state
+                    req_id, action, params, argv, guarded, active_state, stop_event
                 )
         except HelperValidationError as exc:
             emit(
