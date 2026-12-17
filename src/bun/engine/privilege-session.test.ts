@@ -8,6 +8,7 @@ import {
 	type HelperProcessHandle,
 	type HelperTransport,
 	PrivilegeSessionManager,
+	TERMINATE_SIGKILL_GRACE_MS,
 } from "./privilege-session";
 
 function createTestJobContext(jobId = "job_test_bridge") {
@@ -1045,5 +1046,258 @@ describe("PrivilegeSessionManager", () => {
 		await expect(p3).resolves.toEqual({ pong: true });
 
 		await mgr.lock({ force: true });
+	});
+
+	test("passes { terminate: true } on pre-ready abort (post-spawn and mid-spawn) and omits it on graceful lock()", async () => {
+		const bus = new EngineEventBus();
+		const closeCalls: Array<{
+			handleIdx: number;
+			opts: { terminate?: boolean } | undefined;
+		}> = [];
+		let spawnIdx = 0;
+
+		const transport: HelperTransport = {
+			async spawn(): Promise<HelperProcessHandle> {
+				const idx = spawnIdx++;
+				let frameCb: ((f: Record<string, unknown>) => void) | undefined;
+				if (idx === 1) {
+					// Mid-spawn abort test: delay spawn resolution.
+					await Bun.sleep(30);
+				} else if (idx === 2) {
+					// Post-ready graceful lock test: emit ready.
+					setTimeout(() => {
+						frameCb?.({
+							type: "ready",
+							protocol: 1,
+							mode: "session",
+							pid: 7002,
+						});
+					}, 5);
+				}
+				return {
+					sendLine: (line) => {
+						const req = JSON.parse(line) as { id: string; action: string };
+						if (req.action === "shutdown") return;
+						setTimeout(() => {
+							frameCb?.({
+								type: "result",
+								id: req.id,
+								ok: true,
+								data: { pong: true },
+							});
+						}, 5);
+					},
+					onFrame: (cb) => {
+						frameCb = cb;
+					},
+					onExit: () => {},
+					close: (opts?: { terminate?: boolean }) => {
+						closeCalls.push({ handleIdx: idx, opts });
+					},
+				};
+			},
+		};
+
+		const mgr = new PrivilegeSessionManager(bus, transport);
+		mgr.configure({
+			helperInstalled: true,
+			helperPath: "/usr/lib/prune/prune-helper-session",
+			polkitAgentDetected: true,
+			leaseTimeout: "10m",
+		});
+
+		// 1. Post-spawn pre-ready abort
+		const jobPostSpawn = createTestJobContext("job_post_spawn_abort");
+		const pPostSpawn = mgr.executeForJob("session", jobPostSpawn.ctx, {
+			action: "ping",
+		});
+		await Bun.sleep(10);
+		jobPostSpawn.controller.abort();
+		await expect(pPostSpawn).rejects.toMatchObject({ code: "Cancelled" });
+
+		// 2. Mid-spawn pre-ready abort
+		const jobMidSpawn = createTestJobContext("job_mid_spawn_abort");
+		const pMidSpawn = mgr.executeForJob("session", jobMidSpawn.ctx, {
+			action: "ping",
+		});
+		await Bun.sleep(5);
+		jobMidSpawn.controller.abort();
+		await expect(pMidSpawn).rejects.toMatchObject({ code: "Cancelled" });
+		await Bun.sleep(40);
+
+		// 3. Post-ready execute + graceful lock()
+		await expect(mgr.execute("session", { action: "ping" })).resolves.toEqual({
+			pong: true,
+		});
+		await mgr.lock();
+
+		expect(closeCalls).toEqual([
+			{ handleIdx: 0, opts: { terminate: true } },
+			{ handleIdx: 1, opts: { terminate: true } },
+			{ handleIdx: 2, opts: undefined },
+		]);
+	});
+
+	test("executeForJob pre-ready abort terminates stdin-ignoring subprocess promptly via SIGTERM", async () => {
+		const bus = new EngineEventBus();
+		const script = [
+			"process.stdin.resume();",
+			'process.stdout.write(JSON.stringify({type:"armed",pid:process.pid})+"\\n");',
+			"const t=setInterval(()=>{},1000);",
+		].join("");
+
+		let childPid: number | undefined;
+		let armedResolve: (() => void) | undefined;
+		const armedPromise = new Promise<void>((resolve) => {
+			armedResolve = resolve;
+		});
+		let exitResolve: ((code: number) => void) | undefined;
+		const exitPromise = new Promise<number>((resolve) => {
+			exitResolve = resolve;
+		});
+
+		const baseTransport = createSubprocessTransport(() => [
+			process.execPath,
+			"-e",
+			script,
+		]);
+		const transport: HelperTransport = {
+			async spawn(scope, helperPath) {
+				const handle = await baseTransport.spawn(scope, helperPath);
+				handle.onFrame((frame) => {
+					if (frame.type === "armed") {
+						childPid = Number(frame.pid);
+						armedResolve?.();
+					}
+				});
+				handle.onExit((code) => {
+					exitResolve?.(code);
+				});
+				return handle;
+			},
+		};
+
+		const mgr = new PrivilegeSessionManager(bus, transport);
+		mgr.configure({
+			helperInstalled: true,
+			helperPath: "/usr/lib/prune/prune-helper-session",
+			polkitAgentDetected: true,
+			leaseTimeout: "10m",
+		});
+
+		const job = createTestJobContext("job_sigterm_abort");
+		try {
+			const execPromise = mgr.executeForJob("session", job.ctx, {
+				action: "ping",
+			});
+			await armedPromise;
+			const abortStart = performance.now();
+			job.controller.abort();
+
+			await expect(execPromise).rejects.toMatchObject({ code: "Cancelled" });
+			const exitResult = await Promise.race([
+				exitPromise.then((code) => ({ exited: true as const, code })),
+				Bun.sleep(TERMINATE_SIGKILL_GRACE_MS).then(() => ({
+					exited: false as const,
+				})),
+			]);
+			const elapsedMs = performance.now() - abortStart;
+			expect(exitResult.exited).toBe(true);
+			expect(elapsedMs).toBeLessThan(TERMINATE_SIGKILL_GRACE_MS);
+		} finally {
+			if (childPid) {
+				try {
+					process.kill(childPid, "SIGKILL");
+				} catch {
+					// Already exited.
+				}
+			}
+		}
+	});
+
+	test("createSubprocessTransport close({ terminate: true }) escalates to SIGKILL when SIGTERM is trapped", async () => {
+		const script = [
+			'process.on("SIGTERM",()=>{});',
+			"process.stdin.resume();",
+			'process.stdout.write(JSON.stringify({type:"armed",pid:process.pid})+"\\n");',
+			"const t=setInterval(()=>{},1000);",
+		].join("");
+
+		const transport = createSubprocessTransport(() => [
+			process.execPath,
+			"-e",
+			script,
+		]);
+		const handle = await transport.spawn(
+			"session",
+			"/usr/lib/prune/prune-helper-session",
+		);
+
+		let childPid: number | undefined;
+		let armedResolve: (() => void) | undefined;
+		const armedPromise = new Promise<void>((resolve) => {
+			armedResolve = resolve;
+		});
+		let exitResolve: ((code: number) => void) | undefined;
+		const exitPromise = new Promise<number>((resolve) => {
+			exitResolve = resolve;
+		});
+
+		handle.onFrame((frame) => {
+			if (frame.type === "armed") {
+				childPid = Number(frame.pid);
+				armedResolve?.();
+			}
+		});
+		handle.onExit((code) => {
+			exitResolve?.(code);
+		});
+
+		try {
+			await armedPromise;
+			const closeStart = performance.now();
+			handle.close({ terminate: true });
+			handle.close({ terminate: true });
+
+			const exitResult = await Promise.race([
+				exitPromise.then((code) => ({ exited: true as const, code })),
+				Bun.sleep(TERMINATE_SIGKILL_GRACE_MS + 1000).then(() => ({
+					exited: false as const,
+				})),
+			]);
+			const elapsedMs = performance.now() - closeStart;
+			expect(exitResult.exited).toBe(true);
+			expect(elapsedMs).toBeGreaterThanOrEqual(TERMINATE_SIGKILL_GRACE_MS - 50);
+			expect(elapsedMs).toBeLessThan(TERMINATE_SIGKILL_GRACE_MS + 1000);
+		} finally {
+			if (childPid) {
+				try {
+					process.kill(childPid, "SIGKILL");
+				} catch {
+					// Already exited.
+				}
+			}
+		}
+	});
+
+	test("createSubprocessTransport close({ terminate: true }) is idempotent after process exits", async () => {
+		const transport = createSubprocessTransport(() => [
+			process.execPath,
+			"-e",
+			"process.exit(0);",
+		]);
+		const handle = await transport.spawn(
+			"session",
+			"/usr/lib/prune/prune-helper-session",
+		);
+
+		await new Promise<number>((resolve) => {
+			handle.onExit((code) => resolve(code));
+		});
+
+		expect(() => {
+			handle.close({ terminate: true });
+			handle.close({ terminate: true });
+		}).not.toThrow();
 	});
 });
