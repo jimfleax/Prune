@@ -363,4 +363,208 @@ describe("Telemetry probes & TelemetryService", () => {
 		// getHistory uses injected clock rather than Date.now().
 		expect(svc.getHistory("5m").length).toBeGreaterThanOrEqual(1);
 	});
+
+	test("enforces single-flight loop across mid-flight setCadence transitions and handles hidden -> active", async () => {
+		let nowMs = 1_000_000;
+		let statReadsStarted = 0;
+		const pendingStatResolvers: Array<(val: string) => void> = [];
+
+		const mockFs: TelemetryFs = {
+			listDir: async () => [],
+			readText: async (p) => {
+				if (p === "/proc/stat") {
+					statReadsStarted += 1;
+					return new Promise<string>((resolve) => {
+						pendingStatResolvers.push(resolve);
+					});
+				}
+				if (p === "/proc/loadavg") return "0.10 0.10 0.10 1/100 100\n";
+				if (p === "/proc/meminfo") {
+					return "MemTotal: 16000000 kB\nMemAvailable: 8000000 kB\n";
+				}
+				return null;
+			},
+		};
+
+		const caps: SystemCapabilities = {
+			distroId: "fedora",
+			distroName: "Fedora",
+			distroFamily: "fedora",
+			packageManagers: [],
+			snapshotTools: [],
+			isImmutableOs: false,
+			hasSystemd: false,
+			hasPolkitAgent: false,
+			hasHelperInstalled: false,
+			hasFwupd: false,
+			hasPkexec: false,
+			hasJournalctl: false,
+			hasSensors: false,
+			mounts: [],
+			excludedMounts: [],
+		};
+
+		const origSetTimeout = globalThis.setTimeout;
+		const origClearTimeout = globalThis.clearTimeout;
+		const scheduledTimers: Array<{
+			id: number;
+			cb: () => void;
+			delay: number;
+			cleared: boolean;
+		}> = [];
+		let nextTimerId = 1;
+
+		globalThis.setTimeout = ((cb: () => void, delay?: number) => {
+			const entry = {
+				id: nextTimerId++,
+				cb,
+				delay: delay ?? 0,
+				cleared: false,
+			};
+			scheduledTimers.push(entry);
+			return entry.id as unknown as ReturnType<typeof setTimeout>;
+		}) as typeof setTimeout;
+
+		globalThis.clearTimeout = ((id: ReturnType<typeof setTimeout>) => {
+			const found = scheduledTimers.find(
+				(t) => t.id === (id as unknown as number),
+			);
+			if (found) found.cleared = true;
+		}) as typeof clearTimeout;
+
+		try {
+			const svc = new TelemetryService({
+				db,
+				bus,
+				runner: {
+					hasBinary: () => false,
+					async run() {
+						return { exitCode: 1, stdout: "", stderr: "" };
+					},
+					async stream() {
+						return { exitCode: 1, stdout: "", stderr: "" };
+					},
+				},
+				getCapabilities: () => caps,
+				fs: mockFs,
+				now: () => nowMs,
+			});
+
+			svc.start();
+			await Promise.resolve();
+			expect(statReadsStarted).toBe(1);
+
+			// Rapid mid-flight cadence transitions must not spawn concurrent sampleNow() calls.
+			svc.setCadence("active");
+			svc.setCadence("hidden");
+			svc.setCadence("active");
+			expect(statReadsStarted).toBe(1);
+			expect(scheduledTimers.length).toBe(0);
+
+			// Resolve first in-flight read -> schedules active 2000ms timer.
+			pendingStatResolvers.shift()?.("cpu 100 0 100 800 0 0 0 0\n");
+			await Bun.sleep(0);
+			await Bun.sleep(0);
+			expect(scheduledTimers.length).toBe(1);
+			expect(scheduledTimers[0]?.delay).toBe(2000);
+			expect(scheduledTimers[0]?.cleared).toBe(false);
+
+			// Fire timer -> starts second tick; switch to hidden mid-flight -> no reschedule.
+			nowMs += 2000;
+			const timer1 = scheduledTimers[0];
+			if (!timer1) throw new Error("expected scheduled timer");
+			timer1.cb();
+			await Promise.resolve();
+			expect(statReadsStarted).toBe(2);
+
+			svc.setCadence("hidden");
+			pendingStatResolvers.shift()?.("cpu 200 0 100 900 0 0 0 0\n");
+			await Bun.sleep(0);
+			await Bun.sleep(0);
+			expect(scheduledTimers.length).toBe(1);
+
+			// Invoking stale timer callback must be ignored by epoch guard.
+			timer1.cb();
+			await Promise.resolve();
+			expect(statReadsStarted).toBe(2);
+
+			// Resuming hidden -> active triggers immediate tick and schedules 2000ms timer.
+			nowMs += 5000;
+			svc.setCadence("active");
+			await Promise.resolve();
+			expect(statReadsStarted).toBe(3);
+
+			// Switching active -> background while in flight schedules 10_000ms timer upon completion.
+			svc.setCadence("background");
+			pendingStatResolvers.shift()?.("cpu 300 0 100 1000 0 0 0 0\n");
+			await Bun.sleep(0);
+			await Bun.sleep(0);
+			expect(scheduledTimers.length).toBe(2);
+			expect(scheduledTimers[1]?.delay).toBe(10_000);
+
+			svc.stop();
+			expect(scheduledTimers[1]?.cleared).toBe(true);
+		} finally {
+			globalThis.setTimeout = origSetTimeout;
+			globalThis.clearTimeout = origClearTimeout;
+		}
+	});
+
+	test("getHistory passes injected virtual clock to queryTelemetrySamples so 5m window is not downsampled against Date.now()", async () => {
+		let nowMs = 1_000_000_000; // 1970 virtual clock far from Date.now()
+		const mockFs: TelemetryFs = {
+			listDir: async () => [],
+			readText: async (p) => {
+				if (p === "/proc/stat") return "cpu 100 0 100 800 0 0 0 0\n";
+				if (p === "/proc/loadavg") return "0.10 0.10 0.10 1/100 100\n";
+				if (p === "/proc/meminfo") {
+					return "MemTotal: 16000000 kB\nMemAvailable: 8000000 kB\n";
+				}
+				return null;
+			},
+		};
+		const caps: SystemCapabilities = {
+			distroId: "fedora",
+			distroName: "Fedora",
+			distroFamily: "fedora",
+			packageManagers: [],
+			snapshotTools: [],
+			isImmutableOs: false,
+			hasSystemd: false,
+			hasPolkitAgent: false,
+			hasHelperInstalled: false,
+			hasFwupd: false,
+			hasPkexec: false,
+			hasJournalctl: false,
+			hasSensors: false,
+			mounts: [],
+			excludedMounts: [],
+		};
+
+		const svc = new TelemetryService({
+			db,
+			bus,
+			runner: {
+				hasBinary: () => false,
+				async run() {
+					return { exitCode: 1, stdout: "", stderr: "" };
+				},
+				async stream() {
+					return { exitCode: 1, stdout: "", stderr: "" };
+				},
+			},
+			getCapabilities: () => caps,
+			fs: mockFs,
+			now: () => nowMs,
+		});
+
+		for (let i = 0; i < 5; i++) {
+			await svc.sampleNow(false);
+			nowMs += 60_000;
+		}
+
+		// With virtual clock nowMs, 5m window has span 300s <= 2h and must return all 5 raw samples.
+		const hist5m = svc.getHistory("5m");
+		expect(hist5m.length).toBe(5);
+	});
 });

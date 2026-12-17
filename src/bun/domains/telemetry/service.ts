@@ -37,6 +37,8 @@ export class TelemetryService {
 	private cadence: TelemetryCadence = "background";
 	private timer: ReturnType<typeof setTimeout> | undefined;
 	private running = false;
+	private loopEpoch = 0;
+	private tickInFlight = false;
 
 	private prevCpu: CpuTicksSample | null = null;
 	private procJiffiesState: ProcessJiffiesState = {
@@ -77,28 +79,29 @@ export class TelemetryService {
 	start(): void {
 		if (this.running) return;
 		this.running = true;
-		void this.tickAndReschedule();
+		if (!this.tickInFlight && this.cadence !== "hidden") {
+			this.clearTimer();
+			void this.tickAndReschedule(++this.loopEpoch);
+		}
 	}
 
 	stop(): void {
 		this.running = false;
-		if (this.timer) {
-			clearTimeout(this.timer);
-			this.timer = undefined;
-		}
+		this.loopEpoch += 1;
+		this.clearTimer();
 	}
 
 	setCadence(next: TelemetryCadence): void {
 		if (this.cadence === next) return;
 		this.cadence = next;
 		if (!this.running) return;
-		if (this.timer) {
-			clearTimeout(this.timer);
-			this.timer = undefined;
+		this.clearTimer();
+		if (next === "hidden") {
+			this.loopEpoch += 1;
+			return;
 		}
-		if (next !== "hidden") {
-			void this.tickAndReschedule();
-		}
+		if (this.tickInFlight) return;
+		void this.tickAndReschedule(++this.loopEpoch);
 	}
 
 	async sampleNow(includeSlowProbes = false): Promise<TelemetrySnapshot> {
@@ -269,24 +272,48 @@ export class TelemetryService {
 			"30d": 30 * 24 * 60 * 60 * 1000,
 		};
 		const resolution = window === "7d" || window === "30d" ? "5m" : "raw";
-		return this.db.queryTelemetrySamples(resolution, now - msMap[window], 1000);
+		return this.db.queryTelemetrySamples(
+			resolution,
+			now - msMap[window],
+			1000,
+			now,
+		);
 	}
 
-	private async tickAndReschedule(): Promise<void> {
-		if (!this.running || (this.cadence as TelemetryCadence) === "hidden") {
+	private clearTimer(): void {
+		if (this.timer) {
+			clearTimeout(this.timer);
+			this.timer = undefined;
+		}
+	}
+
+	private async tickAndReschedule(epoch: number): Promise<void> {
+		if (
+			epoch !== this.loopEpoch ||
+			!this.running ||
+			(this.cadence as TelemetryCadence) === "hidden" ||
+			this.tickInFlight
+		) {
 			return;
 		}
+		this.clearTimer();
+		this.tickInFlight = true;
 		try {
 			await this.sampleNow(false);
 		} catch {
 			// Keep telemetry loop resilient on transient /proc read errors.
+		} finally {
+			this.tickInFlight = false;
 		}
 		if (!this.running || (this.cadence as TelemetryCadence) === "hidden") {
 			return;
 		}
+		const timerEpoch = this.loopEpoch;
 		const delay = this.cadence === "active" ? 2000 : 10_000;
+		this.clearTimer();
 		this.timer = setTimeout(() => {
-			void this.tickAndReschedule();
+			this.timer = undefined;
+			void this.tickAndReschedule(timerEpoch);
 		}, delay);
 	}
 }
