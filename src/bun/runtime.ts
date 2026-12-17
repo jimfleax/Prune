@@ -54,7 +54,7 @@ import {
 	HELPER_INSTALLER_ARGV,
 } from "#bun/platform/helper-assets.ts";
 import { log, redactSensitiveText } from "#bun/platform/logger.ts";
-import { ok, toRpcError } from "#shared/errors.ts";
+import { ok, type RpcResult, toRpcError } from "#shared/errors.ts";
 import type { PruneRequestHandlers } from "#shared/rpc.ts";
 import type {
 	DiagnosticsExportResult,
@@ -94,6 +94,14 @@ export interface BackendRuntimeDeps {
 export interface ShutdownOptions {
 	onCommitDeferred?: () => void;
 	shouldAbortAfterCommit?: () => boolean;
+}
+
+async function guardRpc<T>(fn: () => T | Promise<T>): Promise<RpcResult<T>> {
+	try {
+		return ok(await fn());
+	} catch (error) {
+		return toRpcError(error);
+	}
 }
 
 /**
@@ -421,10 +429,12 @@ export class BackendRuntime {
 					return toRpcError(error);
 				}
 			},
-			getSettings: async () => {
-				log("main", "info", "Webview RPC connected: getSettings()");
-				return ok(this.db.getSettings());
-			},
+			getSettings: () =>
+				guardRpc(() => {
+					const settings = this.db.getSettings();
+					log("main", "info", "Webview RPC connected: getSettings()");
+					return settings;
+				}),
 			updateSettings: async (patch) => {
 				try {
 					const next = this.db.updateSettings(patch);
@@ -435,10 +445,10 @@ export class BackendRuntime {
 					return toRpcError(error);
 				}
 			},
-			listJobs: async (params) => ok(this.db.listJobs(params?.limit)),
-			getJob: async ({ jobId }) => ok(this.db.getJob(jobId)),
-			getJobLogs: async ({ jobId, afterSeq }) =>
-				ok(this.db.getJobLogs(jobId, afterSeq)),
+			listJobs: (params) => guardRpc(() => this.db.listJobs(params?.limit)),
+			getJob: ({ jobId }) => guardRpc(() => this.db.getJob(jobId)),
+			getJobLogs: ({ jobId, afterSeq }) =>
+				guardRpc(() => this.db.getJobLogs(jobId, afterSeq)),
 			cancelJob: async ({ jobId }) => {
 				try {
 					return ok(await this.supervisor.cancelJob(jobId));
@@ -446,13 +456,13 @@ export class BackendRuntime {
 					return toRpcError(error);
 				}
 			},
-			listTrashItems: async (params) =>
-				ok(this.db.listTrashItems(params?.includeResolved)),
-			getActionHistory: async (params) =>
-				ok(this.db.getActionHistory(params?.limit)),
-			getDatabaseMaintenanceStats: async () =>
-				ok(this.db.getMaintenanceStats()),
-			compactDatabase: async () => ok(this.db.compactDatabase()),
+			listTrashItems: (params) =>
+				guardRpc(() => this.db.listTrashItems(params?.includeResolved)),
+			getActionHistory: (params) =>
+				guardRpc(() => this.db.getActionHistory(params?.limit)),
+			getDatabaseMaintenanceStats: () =>
+				guardRpc(() => this.db.getMaintenanceStats()),
+			compactDatabase: () => guardRpc(() => this.db.compactDatabase()),
 			exportDiagnostics: async () => {
 				try {
 					return ok(this.exportDiagnostics());
@@ -460,12 +470,12 @@ export class BackendRuntime {
 					return toRpcError(error);
 				}
 			},
-			privilegeStatus: async () => ok(this.privilegeSession.getStatus()),
-			getHelperInstallPlan: async () =>
-				ok({
+			privilegeStatus: () => guardRpc(() => this.privilegeSession.getStatus()),
+			getHelperInstallPlan: () =>
+				guardRpc(() => ({
 					argv: [...HELPER_INSTALLER_ARGV],
 					assets: getHelperInstallDigests(),
-				}),
+				})),
 			installPrivilegedHelper: async () => {
 				try {
 					const installRes = await this.privilegeSession.installHelper({

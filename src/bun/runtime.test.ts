@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test";
 import {
 	existsSync,
 	mkdirSync,
@@ -18,6 +18,8 @@ import {
 	PruneDatabase,
 } from "#bun/engine/index.ts";
 import type { CommandRunner } from "#bun/platform/exec.ts";
+import * as helperAssets from "#bun/platform/helper-assets.ts";
+import { AppError } from "#shared/errors.ts";
 import type { SystemCapabilities } from "#shared/schemas/system.ts";
 import { BackendRuntime } from "./runtime";
 
@@ -544,5 +546,296 @@ describe("BackendRuntime (sandboxed)", () => {
 		const finalCompleted = await runtime.shutdown();
 		expect(finalCompleted).toBe(true);
 		runtime = null;
+	});
+
+	test("DB RPC handlers return RpcResult error envelopes instead of rejecting on throw", async () => {
+		const { runner } = createMockRunner();
+		runtime = await BackendRuntime.create({
+			dbPath: join(sandboxDir, "prune.db"),
+			dataDir: join(sandboxDir, "data"),
+			runner,
+			probeCapabilities: async () => createBaseCapabilities(),
+			startTelemetry: false,
+		});
+
+		const currentRuntime = runtime;
+		const db = currentRuntime.db;
+
+		// Happy path outputs for all 8 DB handlers
+		for (const res of await Promise.all([
+			currentRuntime.rpcHandlers.getSettings(),
+			currentRuntime.rpcHandlers.listJobs({ limit: 10 }),
+			currentRuntime.rpcHandlers.getJob({ jobId: "job_1" }),
+			currentRuntime.rpcHandlers.getJobLogs({ jobId: "job_1", afterSeq: 0 }),
+			currentRuntime.rpcHandlers.listTrashItems({ includeResolved: true }),
+			currentRuntime.rpcHandlers.getActionHistory({ limit: 5 }),
+			currentRuntime.rpcHandlers.getDatabaseMaintenanceStats(),
+			currentRuntime.rpcHandlers.compactDatabase(),
+		])) {
+			expect(res.ok).toBe(true);
+		}
+
+		const invokeHandlers = () => [
+			{
+				name: "getSettings",
+				call: () => currentRuntime.rpcHandlers.getSettings(),
+			},
+			{
+				name: "listJobs",
+				call: () => currentRuntime.rpcHandlers.listJobs({ limit: 10 }),
+			},
+			{
+				name: "getJob",
+				call: () => currentRuntime.rpcHandlers.getJob({ jobId: "job_1" }),
+			},
+			{
+				name: "getJobLogs",
+				call: () =>
+					currentRuntime.rpcHandlers.getJobLogs({
+						jobId: "job_1",
+						afterSeq: 0,
+					}),
+			},
+			{
+				name: "listTrashItems",
+				call: () =>
+					currentRuntime.rpcHandlers.listTrashItems({ includeResolved: true }),
+			},
+			{
+				name: "getActionHistory",
+				call: () => currentRuntime.rpcHandlers.getActionHistory({ limit: 5 }),
+			},
+			{
+				name: "getDatabaseMaintenanceStats",
+				call: () => currentRuntime.rpcHandlers.getDatabaseMaintenanceStats(),
+			},
+			{
+				name: "compactDatabase",
+				call: () => currentRuntime.rpcHandlers.compactDatabase(),
+			},
+		];
+
+		const dbMethodNames = [
+			"getSettings",
+			"listJobs",
+			"getJob",
+			"getJobLogs",
+			"listTrashItems",
+			"getActionHistory",
+			"getMaintenanceStats",
+			"compactDatabase",
+		] as const;
+
+		// Error -> InternalError
+		for (const method of dbMethodNames) {
+			(db[method] as unknown as () => never) = () => {
+				throw new Error("db io failure");
+			};
+		}
+		for (const { call } of invokeHandlers()) {
+			await expect(call()).resolves.toEqual({
+				ok: false,
+				error: {
+					code: "InternalError",
+					message: "db io failure",
+					details: undefined,
+					recoverable: true,
+				},
+			});
+		}
+
+		// AppError -> preserves code, message, details, recoverable, meta
+		for (const method of dbMethodNames) {
+			(db[method] as unknown as () => never) = () => {
+				throw new AppError("ValidationError", "bad param", "detail", false, {
+					kind: "confirmLargeCrossFs",
+					crossFsBytes: 4096,
+				});
+			};
+		}
+		for (const { call } of invokeHandlers()) {
+			await expect(call()).resolves.toEqual({
+				ok: false,
+				error: {
+					code: "ValidationError",
+					message: "bad param",
+					details: "detail",
+					recoverable: false,
+					meta: {
+						kind: "confirmLargeCrossFs",
+						crossFsBytes: 4096,
+					},
+				},
+			});
+		}
+
+		// Async rejection -> caught by guardRpc
+		(db.getSettings as unknown as () => Promise<never>) = async () => {
+			throw new Error("async db failure");
+		};
+		await expect(runtime.rpcHandlers.getSettings()).resolves.toEqual({
+			ok: false,
+			error: {
+				code: "InternalError",
+				message: "async db failure",
+				details: undefined,
+				recoverable: true,
+			},
+		});
+
+		// Non-Error -> InternalError with String(error)
+		for (const method of dbMethodNames) {
+			(db[method] as unknown as () => never) = () => {
+				throw "raw";
+			};
+		}
+		for (const { call } of invokeHandlers()) {
+			await expect(call()).resolves.toEqual({
+				ok: false,
+				error: {
+					code: "InternalError",
+					message: "raw",
+					details: undefined,
+					recoverable: true,
+				},
+			});
+		}
+	});
+
+	test("DB RPC handlers return InternalError envelope when runtime.db is closed", async () => {
+		const { runner } = createMockRunner();
+		runtime = await BackendRuntime.create({
+			dbPath: join(sandboxDir, "prune.db"),
+			dataDir: join(sandboxDir, "data"),
+			runner,
+			probeCapabilities: async () => createBaseCapabilities(),
+			startTelemetry: false,
+		});
+
+		runtime.db.close();
+
+		const results = await Promise.all([
+			runtime.rpcHandlers.getSettings(),
+			runtime.rpcHandlers.listJobs(),
+			runtime.rpcHandlers.getJob({ jobId: "missing" }),
+			runtime.rpcHandlers.getJobLogs({ jobId: "missing" }),
+			runtime.rpcHandlers.listTrashItems(),
+			runtime.rpcHandlers.getActionHistory(),
+			runtime.rpcHandlers.getDatabaseMaintenanceStats(),
+			runtime.rpcHandlers.compactDatabase(),
+		]);
+
+		for (const res of results) {
+			expect(res.ok).toBe(false);
+			if (!res.ok) {
+				expect(res.error.code).toBe("InternalError");
+				expect(res.error.message.length).toBeGreaterThan(0);
+			}
+		}
+	});
+
+	test("privilegeStatus returns happy path and normalizes throws to RpcResult error envelopes", async () => {
+		const { runner } = createMockRunner();
+		runtime = await BackendRuntime.create({
+			dbPath: join(sandboxDir, "prune.db"),
+			dataDir: join(sandboxDir, "data"),
+			runner,
+			probeCapabilities: async () => createBaseCapabilities(),
+			startTelemetry: false,
+		});
+
+		const happyRes = await runtime.rpcHandlers.privilegeStatus();
+		expect(happyRes.ok).toBe(true);
+		if (happyRes.ok) {
+			expect(happyRes.data.state).toBe("unavailable");
+		}
+
+		const origGetStatus = runtime.privilegeSession.getStatus.bind(
+			runtime.privilegeSession,
+		);
+		try {
+			runtime.privilegeSession.getStatus = () => {
+				throw new AppError("HelperNotInstalled", "helper missing");
+			};
+			await expect(runtime.rpcHandlers.privilegeStatus()).resolves.toEqual({
+				ok: false,
+				error: {
+					code: "HelperNotInstalled",
+					message: "helper missing",
+					details: undefined,
+					recoverable: true,
+				},
+			});
+
+			runtime.privilegeSession.getStatus = () => {
+				throw new Error("boom");
+			};
+			await expect(runtime.rpcHandlers.privilegeStatus()).resolves.toEqual({
+				ok: false,
+				error: {
+					code: "InternalError",
+					message: "boom",
+					details: undefined,
+					recoverable: true,
+				},
+			});
+
+			runtime.privilegeSession.getStatus = () => {
+				throw "raw-priv";
+			};
+			await expect(runtime.rpcHandlers.privilegeStatus()).resolves.toEqual({
+				ok: false,
+				error: {
+					code: "InternalError",
+					message: "raw-priv",
+					details: undefined,
+					recoverable: true,
+				},
+			});
+		} finally {
+			runtime.privilegeSession.getStatus = origGetStatus;
+		}
+	});
+
+	test("getHelperInstallPlan returns happy path and normalizes throws to RpcResult error envelope", async () => {
+		const { runner } = createMockRunner();
+		runtime = await BackendRuntime.create({
+			dbPath: join(sandboxDir, "prune.db"),
+			dataDir: join(sandboxDir, "data"),
+			runner,
+			probeCapabilities: async () => createBaseCapabilities(),
+			startTelemetry: false,
+		});
+
+		const happyRes = await runtime.rpcHandlers.getHelperInstallPlan();
+		expect(happyRes.ok).toBe(true);
+		if (happyRes.ok) {
+			expect(happyRes.data.argv).toEqual([
+				...helperAssets.HELPER_INSTALLER_ARGV,
+			]);
+			expect(happyRes.data.assets.length).toBeGreaterThan(0);
+		}
+
+		const spy = spyOn(
+			helperAssets,
+			"getHelperInstallDigests",
+		).mockImplementation(() => {
+			throw new Error("asset read failed");
+		});
+		try {
+			await expect(runtime.rpcHandlers.getHelperInstallPlan()).resolves.toEqual(
+				{
+					ok: false,
+					error: {
+						code: "InternalError",
+						message: "asset read failed",
+						details: undefined,
+						recoverable: true,
+					},
+				},
+			);
+		} finally {
+			spy.mockRestore();
+		}
 	});
 });
