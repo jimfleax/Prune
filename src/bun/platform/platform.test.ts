@@ -255,6 +255,35 @@ describe("BunCommandRunner", () => {
 		expect(res.cancelled).toBe(true);
 		expect(elapsedMs).toBeLessThan(2000);
 	});
+
+	test("launchDetached handles empty argv, missing binary, fast failure, and detached settleMs timeout", async () => {
+		const runner = new BunCommandRunner();
+
+		const emptyRes = await runner.launchDetached([]);
+		expect(emptyRes.exitCode).toBe(2);
+
+		const missingRes = await runner.launchDetached([
+			"prune-nonexistent-binary-12345",
+		]);
+		expect(missingRes.exitCode).toBe(127);
+
+		const failRes = await runner.launchDetached([
+			process.execPath,
+			"-e",
+			"console.error('boom'); process.exit(3);",
+		]);
+		expect(failRes.exitCode).toBe(3);
+		expect(failRes.stderr).toContain("boom");
+
+		const start = Date.now();
+		const detachedRes = await runner.launchDetached(
+			[process.execPath, "-e", "setTimeout(() => {}, 800);"],
+			{ settleMs: 80 },
+		);
+		const elapsedMs = Date.now() - start;
+		expect(detachedRes).toEqual({ exitCode: 0, stdout: "", stderr: "" });
+		expect(elapsedMs).toBeLessThan(400);
+	});
 });
 
 describe("redactSensitiveText", () => {

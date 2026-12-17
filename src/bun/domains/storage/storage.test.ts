@@ -645,4 +645,283 @@ describe("Storage scanner & TrashService (sandboxed)", () => {
 		expect(bySlash?.rootPath).toBe(canonicalRoot);
 		expect(byRelative?.rootPath).toBe(canonicalRoot);
 	});
+
+	test("blocks symlink escapes into excluded or unconfirmed manual-fuse mounts before lstat/readdir and maps ELOOP", async () => {
+		const realExcluded = join(sandboxDir, "excluded-target");
+		const realFuse = join(sandboxDir, "fuse-target");
+		mkdirSync(realExcluded);
+		mkdirSync(realFuse);
+		const linkToExcluded = join(sandboxDir, "link-to-excluded");
+		const linkToFuse = join(sandboxDir, "link-to-fuse");
+		symlinkSync(realExcluded, linkToExcluded);
+		symlinkSync(realFuse, linkToFuse);
+
+		let realpathCalled = false;
+		let lstatCalled = false;
+		let readdirCalled = false;
+
+		const excludedMount: MountInfoEntry = {
+			mountPoint: realExcluded,
+			source: "nfs:/share",
+			fsType: "nfs4",
+			normalizedFs: "other",
+			classification: "excluded",
+			excludeReason: "Network filesystem",
+			isReadOnly: false,
+		};
+		const manualFuseMount: MountInfoEntry = {
+			mountPoint: realFuse,
+			source: "/dev/sdb1",
+			fsType: "fuseblk",
+			normalizedFs: "fuseblk",
+			classification: "manual-fuse",
+			isReadOnly: false,
+		};
+
+		// Direct excluded path must fail pre-FS before realpath/lstat/readdir
+		await expect(
+			runStorageScan({
+				rootPath: realExcluded,
+				basis: "allocated",
+				mounts: [],
+				excludedMounts: [excludedMount],
+				realpath: async (p) => {
+					realpathCalled = true;
+					return p;
+				},
+				lstat: async () => {
+					lstatCalled = true;
+					throw new Error("should not reach lstat");
+				},
+				readdir: async () => {
+					readdirCalled = true;
+					return [];
+				},
+			}),
+		).rejects.toMatchObject({ code: "ValidationError" });
+		expect(realpathCalled).toBe(false);
+		expect(lstatCalled).toBe(false);
+		expect(readdirCalled).toBe(false);
+
+		// Symlink pointing into excluded mount must fail after realpath before lstat/readdir
+		await expect(
+			runStorageScan({
+				rootPath: linkToExcluded,
+				basis: "allocated",
+				mounts: [],
+				excludedMounts: [excludedMount],
+				lstat: async () => {
+					lstatCalled = true;
+					throw new Error("should not reach lstat");
+				},
+				readdir: async () => {
+					readdirCalled = true;
+					return [];
+				},
+			}),
+		).rejects.toMatchObject({ code: "ValidationError" });
+		expect(lstatCalled).toBe(false);
+		expect(readdirCalled).toBe(false);
+
+		// Symlink pointing into unconfirmed manual-fuse mount must fail before lstat/readdir
+		await expect(
+			runStorageScan({
+				rootPath: linkToFuse,
+				basis: "allocated",
+				mounts: [],
+				excludedMounts: [manualFuseMount],
+				lstat: async () => {
+					lstatCalled = true;
+					throw new Error("should not reach lstat");
+				},
+				readdir: async () => {
+					readdirCalled = true;
+					return [];
+				},
+			}),
+		).rejects.toMatchObject({ code: "ValidationError" });
+		expect(lstatCalled).toBe(false);
+		expect(readdirCalled).toBe(false);
+
+		// ELOOP maps to ValidationError
+		await expect(
+			runStorageScan({
+				rootPath: join(sandboxDir, "loop"),
+				basis: "allocated",
+				mounts: [],
+				excludedMounts: [],
+				realpath: async () => {
+					const err = new Error(
+						"too many symbolic links",
+					) as NodeJS.ErrnoException;
+					err.code = "ELOOP";
+					throw err;
+				},
+			}),
+		).rejects.toMatchObject({ code: "ValidationError" });
+	});
+
+	test("StorageService normalizes symlinks for startScan dedupeKey, deltas, and getLatestInsights", async () => {
+		const realRoot = join(sandboxDir, "real-root");
+		mkdirSync(realRoot);
+		writeFileSync(join(realRoot, "file.bin"), "data");
+		const linkRoot = join(sandboxDir, "link-root");
+		symlinkSync(realRoot, linkRoot);
+		const canonicalReal = realpathSync(realRoot);
+
+		const deltas: StorageTreeDeltaEvent[] = [];
+		bus.attachSink({
+			jobUpdated: () => {},
+			jobLogBatch: () => {},
+			storageTreeDelta: (delta) => deltas.push(delta),
+			telemetryTick: () => {},
+			privilegeStateChanged: () => {},
+			trashUpdated: () => {},
+			oneTapProgress: () => {},
+		});
+
+		const caps: SystemCapabilities = {
+			distroId: "fedora",
+			distroName: "Fedora",
+			distroFamily: "fedora",
+			packageManagers: [],
+			snapshotTools: [],
+			isImmutableOs: false,
+			hasSystemd: false,
+			hasPolkitAgent: false,
+			hasHelperInstalled: false,
+			hasFwupd: false,
+			hasPkexec: false,
+			hasJournalctl: false,
+			hasSensors: false,
+			mounts: [],
+			excludedMounts: [],
+		};
+
+		const svc = new StorageService({
+			supervisor,
+			db,
+			bus,
+			privilegeSession: new PrivilegeSessionManager(bus),
+			trashService,
+			getCapabilities: () => caps,
+		});
+
+		const first = svc.startScan(linkRoot, "allocated");
+		const second = svc.startScan(realRoot, "allocated");
+		expect(second.deduplicated).toBe(true);
+		expect(second.jobId).toBe(first.jobId);
+
+		for (let i = 0; i < 20; i++) {
+			const job = db.getJob(first.jobId);
+			if (job && job.status !== "queued" && job.status !== "running") break;
+			await Bun.sleep(10);
+		}
+		bus.flushAll();
+
+		expect(db.getJob(first.jobId)?.status).toBe("succeeded");
+		expect(deltas.length).toBeGreaterThanOrEqual(1);
+		for (const delta of deltas) {
+			expect(delta.rootPath).toBe(canonicalReal);
+		}
+		expect(svc.getLatestInsights(linkRoot)?.rootPath).toBe(canonicalReal);
+		expect(svc.getLatestInsights(realRoot)?.rootPath).toBe(canonicalReal);
+	});
+
+	test("revealInFileManager prefers launchDetached and throws redacted CommandFailed on non-zero/timeout/cancel", async () => {
+		const targetDir = join(sandboxDir, "reveal-fail-dir");
+		mkdirSync(targetDir);
+		const detachedCalls: string[][] = [];
+		let nextResult = {
+			exitCode: 0,
+			stdout: "",
+			stderr: "",
+			cancelled: false,
+			timedOut: false,
+		};
+
+		const caps: SystemCapabilities = {
+			distroId: "fedora",
+			distroName: "Fedora",
+			distroFamily: "fedora",
+			packageManagers: [],
+			snapshotTools: [],
+			isImmutableOs: false,
+			hasSystemd: false,
+			hasPolkitAgent: false,
+			hasHelperInstalled: false,
+			hasFwupd: false,
+			hasPkexec: false,
+			hasJournalctl: false,
+			hasSensors: false,
+			mounts: [],
+			excludedMounts: [],
+		};
+
+		const svc = new StorageService({
+			supervisor,
+			db,
+			bus,
+			privilegeSession: new PrivilegeSessionManager(bus),
+			trashService,
+			getCapabilities: () => caps,
+			runner: {
+				hasBinary: () => true,
+				run: async () => {
+					throw new Error(
+						"run should not be called when launchDetached exists",
+					);
+				},
+				stream: async () => ({ exitCode: 0, stdout: "", stderr: "" }),
+				launchDetached: async (argv) => {
+					detachedCalls.push(argv);
+					return nextResult;
+				},
+			},
+		});
+
+		const okRes = await svc.revealInFileManager(targetDir);
+		expect(okRes).toEqual({ revealed: true, path: targetDir });
+		expect(detachedCalls).toEqual([["xdg-open", targetDir]]);
+
+		nextResult = {
+			exitCode: 1,
+			stdout: "",
+			stderr: "xdg-open failed token=mysecret123",
+			cancelled: false,
+			timedOut: false,
+		};
+		let err1: unknown;
+		try {
+			await svc.revealInFileManager(targetDir);
+		} catch (e) {
+			err1 = e;
+		}
+		expect(err1).toBeInstanceOf(AppError);
+		expect((err1 as AppError).code).toBe("CommandFailed");
+		expect((err1 as AppError).message).not.toContain("mysecret123");
+		expect((err1 as AppError).message).toContain("[REDACTED]");
+
+		nextResult = {
+			exitCode: 0,
+			stdout: "",
+			stderr: "",
+			cancelled: false,
+			timedOut: true,
+		};
+		await expect(svc.revealInFileManager(targetDir)).rejects.toMatchObject({
+			code: "CommandFailed",
+		});
+
+		nextResult = {
+			exitCode: 0,
+			stdout: "",
+			stderr: "",
+			cancelled: true,
+			timedOut: false,
+		};
+		await expect(svc.revealInFileManager(targetDir)).rejects.toMatchObject({
+			code: "CommandFailed",
+		});
+	});
 });

@@ -1,10 +1,11 @@
 import { randomUUID } from "node:crypto";
 import { AppError, type PruneErrorCode } from "#shared/errors.ts";
-import type {
-	CancelMode,
-	JobPhase,
-	PrivilegeStatusDto,
-	SettingsDto,
+import {
+	type CancelMode,
+	isValidSettingValue,
+	type JobPhase,
+	type PrivilegeStatusDto,
+	type SettingsDto,
 } from "#shared/schemas/system.ts";
 import {
 	buildPrivilegedInstallerStdinScript,
@@ -485,7 +486,12 @@ export class PrivilegeSessionManager {
 		this.helperInstalled = opts.helperInstalled;
 		this.helperPath = opts.helperPath ?? null;
 		this.polkitAgentDetected = opts.polkitAgentDetected;
-		this.leaseTimeoutSetting = opts.leaseTimeout;
+		this.leaseTimeoutSetting = isValidSettingValue(
+			"privilegeLeaseTimeout",
+			opts.leaseTimeout,
+		)
+			? opts.leaseTimeout
+			: "10m";
 		this.bus.publishPrivilegeState(this.getStatus());
 	}
 
@@ -1069,7 +1075,9 @@ export class PrivilegeSessionManager {
 
 	private scheduleIdleLock(): void {
 		this.clearIdleTimer();
-		const ttl = LEASE_MS[this.leaseTimeoutSetting];
+		const ttl = Object.hasOwn(LEASE_MS, this.leaseTimeoutSetting)
+			? (LEASE_MS[this.leaseTimeoutSetting] ?? LEASE_MS["10m"])
+			: LEASE_MS["10m"];
 		if (ttl <= 0) {
 			this.expiresAt = null;
 			this.idleDeadlineMono = null;

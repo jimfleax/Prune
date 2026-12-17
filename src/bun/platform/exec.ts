@@ -28,6 +28,11 @@ export interface CommandOptions {
 	gracePeriodMs?: number;
 }
 
+export interface DetachedCommandOptions {
+	settleMs?: number;
+	env?: Record<string, string>;
+}
+
 export type StreamLineHandler = (
 	stream: "stdout" | "stderr",
 	line: string,
@@ -39,6 +44,10 @@ export interface CommandRunner {
 		argv: string[],
 		onLine: StreamLineHandler,
 		options?: CommandOptions,
+	): Promise<CommandResult>;
+	launchDetached?(
+		argv: string[],
+		options?: DetachedCommandOptions,
 	): Promise<CommandResult>;
 	hasBinary(name: string): boolean;
 }
@@ -136,6 +145,93 @@ export class BunCommandRunner implements CommandRunner {
 		options: CommandOptions = {},
 	): Promise<CommandResult> {
 		return this.execInternal(argv, onLine, options);
+	}
+
+	/** Launches a detached GUI/background command without blocking on long-lived children. */
+	async launchDetached(
+		argv: string[],
+		options: DetachedCommandOptions = {},
+	): Promise<CommandResult> {
+		const [cmd, ...rest] = argv;
+		if (!cmd) {
+			return { exitCode: 2, stdout: "", stderr: "Empty command argv" };
+		}
+
+		let proc: ReturnType<typeof Bun.spawn>;
+		try {
+			proc = Bun.spawn([cmd, ...rest], {
+				detached: true,
+				stdin: "ignore",
+				stdout: "ignore",
+				stderr: "pipe",
+				env: options.env ? { ...process.env, ...options.env } : process.env,
+			});
+		} catch (error) {
+			return {
+				exitCode: 127,
+				stdout: "",
+				stderr: error instanceof Error ? error.message : String(error),
+			};
+		}
+
+		const settleMs = options.settleMs ?? 400;
+		const reader =
+			proc.stderr && typeof proc.stderr !== "number"
+				? proc.stderr.getReader()
+				: null;
+
+		const readStderr = async (): Promise<string> => {
+			if (!reader) return "";
+			const decoder = new TextDecoder();
+			const chunks: string[] = [];
+			try {
+				while (true) {
+					const { value, done } = await reader.read();
+					if (done) break;
+					chunks.push(decoder.decode(value, { stream: true }));
+				}
+				const tail = decoder.decode();
+				if (tail) chunks.push(tail);
+			} catch {
+				// Stream may close or cancel when detached process settles.
+			} finally {
+				reader.releaseLock();
+			}
+			return chunks.join("");
+		};
+
+		const stderrPromise = readStderr();
+		let settledByTimer = false;
+		let settleTimer: ReturnType<typeof setTimeout> | undefined;
+
+		const outcome = await Promise.race([
+			proc.exited.then((exitCode) => ({ kind: "exited" as const, exitCode })),
+			new Promise<{ kind: "settled" }>((resolve) => {
+				settleTimer = setTimeout(() => {
+					settledByTimer = true;
+					void reader?.cancel().catch(() => {});
+					proc.unref();
+					resolve({ kind: "settled" });
+				}, settleMs);
+				settleTimer.unref?.();
+			}),
+		]);
+
+		if (settleTimer) {
+			clearTimeout(settleTimer);
+		}
+
+		if (outcome.kind === "settled" || settledByTimer) {
+			await stderrPromise;
+			return { exitCode: 0, stdout: "", stderr: "" };
+		}
+
+		const stderr = await stderrPromise;
+		return {
+			exitCode: outcome.exitCode,
+			stdout: "",
+			stderr,
+		};
 	}
 
 	private async execInternal(

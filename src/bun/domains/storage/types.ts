@@ -15,6 +15,7 @@ export interface StorageScanOptions {
 	topN?: number;
 	largeFileMinBytes?: number;
 	signal?: AbortSignal;
+	realpath?: (path: string) => Promise<string>;
 	lstat?: (path: string) => Promise<Stats>;
 	readdir?: (path: string, opts: { withFileTypes: true }) => Promise<Dirent[]>;
 	onDelta?: (delta: {

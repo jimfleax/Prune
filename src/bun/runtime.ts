@@ -362,8 +362,9 @@ export class BackendRuntime {
 		);
 	}
 
-	/** Drops telemetry cadence to `hidden` and flushes/detaches the active webview sink. */
+	/** Drops telemetry cadence to `hidden`, clears reopen-abort flag, and flushes/detaches the active webview sink. */
 	onWindowHidden(): void {
+		this.abortedByReopen = false;
 		this.telemetry.setCadence("hidden");
 		this.bus.flushAll();
 		this.bus.attachSink(null);

@@ -1,5 +1,5 @@
 import type { Dirent, Stats } from "node:fs";
-import { lstat, readdir } from "node:fs/promises";
+import { lstat, readdir, realpath } from "node:fs/promises";
 import { basename, join, resolve } from "node:path";
 import { AppError } from "#shared/errors.ts";
 import type { LargeFileEntry, StorageNode } from "#shared/schemas/storage.ts";
@@ -52,6 +52,48 @@ function findMatchingMount(
 		}
 	}
 	return best;
+}
+
+export function findActiveMount(
+	targetPath: string,
+	mounts: MountInfoEntry[],
+	excludedMounts: MountInfoEntry[],
+): MountInfoEntry | undefined {
+	const excludedMatch = findMatchingMount(targetPath, excludedMounts);
+	const normalMatch = findMatchingMount(targetPath, mounts);
+	return excludedMatch &&
+		(!normalMatch ||
+			excludedMatch.mountPoint.length >= normalMatch.mountPoint.length)
+		? excludedMatch
+		: normalMatch;
+}
+
+function assertMountAllowed(
+	targetPath: string,
+	mounts: MountInfoEntry[],
+	excludedMounts: MountInfoEntry[],
+	allowManualFuse?: boolean,
+): MountInfoEntry | undefined {
+	const activeMount = findActiveMount(targetPath, mounts, excludedMounts);
+
+	if (activeMount && activeMount.classification === "excluded") {
+		throw new AppError(
+			"ValidationError",
+			`Refusing to scan excluded mount '${activeMount.mountPoint}' (${activeMount.excludeReason ?? activeMount.fsType})`,
+		);
+	}
+	if (
+		activeMount &&
+		activeMount.classification === "manual-fuse" &&
+		!allowManualFuse
+	) {
+		throw new AppError(
+			"ValidationError",
+			`Mount '${activeMount.mountPoint}' is manual-only (fuseblk); confirm manual scan to proceed`,
+		);
+	}
+
+	return activeMount;
 }
 
 function collapseTree(
@@ -124,41 +166,52 @@ function insertLargeFile(
 export async function runStorageScan(
 	opts: StorageScanOptions,
 ): Promise<StorageScanOutput> {
-	const rootPath = resolve(opts.rootPath);
+	const resolvedRoot = resolve(opts.rootPath);
 	const maxDepth = opts.maxDepth ?? DEFAULT_MAX_DEPTH;
 	const topN = opts.topN ?? DEFAULT_TOP_N;
 	const largeMin = opts.largeFileMinBytes ?? DEFAULT_LARGE_FILE_MIN;
 	const startMs = Date.now();
+	const realpathFn = opts.realpath ?? realpath;
 	const lstatFn = opts.lstat ?? lstat;
 	const readdirFn =
 		opts.readdir ??
 		((dirPath: string, options: { withFileTypes: true }) =>
 			readdir(dirPath, options));
 
-	// Enforce excluded / manual-fuse mount boundary policy before scanning.
-	const excludedMatch = findMatchingMount(rootPath, opts.excludedMounts);
-	const normalMatch = findMatchingMount(rootPath, opts.mounts);
-	const activeMount =
-		excludedMatch &&
-		(!normalMatch ||
-			excludedMatch.mountPoint.length >= normalMatch.mountPoint.length)
-			? excludedMatch
-			: normalMatch;
+	// Enforce excluded / manual-fuse mount boundary policy pre-FS, then re-verify after symlink resolution.
+	let activeMount = assertMountAllowed(
+		resolvedRoot,
+		opts.mounts,
+		opts.excludedMounts,
+		opts.allowManualFuse,
+	);
 
-	if (activeMount && activeMount.classification === "excluded") {
-		throw new AppError(
-			"ValidationError",
-			`Refusing to scan excluded mount '${activeMount.mountPoint}' (${activeMount.excludeReason ?? activeMount.fsType})`,
-		);
+	let rootPath: string;
+	try {
+		rootPath = await realpathFn(resolvedRoot);
+	} catch (err) {
+		const code = (err as NodeJS.ErrnoException).code;
+		if (code === "ENOENT" || code === "ENOTDIR") {
+			throw new AppError(
+				"NotFound",
+				`Root path does not exist: ${resolvedRoot}`,
+			);
+		}
+		if (code === "ELOOP") {
+			throw new AppError(
+				"ValidationError",
+				`Symlink loop resolving root path: ${resolvedRoot}`,
+			);
+		}
+		throw err;
 	}
-	if (
-		activeMount &&
-		activeMount.classification === "manual-fuse" &&
-		!opts.allowManualFuse
-	) {
-		throw new AppError(
-			"ValidationError",
-			`Mount '${activeMount.mountPoint}' is manual-only (fuseblk); confirm manual scan to proceed`,
+
+	if (rootPath !== resolvedRoot) {
+		activeMount = assertMountAllowed(
+			rootPath,
+			opts.mounts,
+			opts.excludedMounts,
+			opts.allowManualFuse,
 		);
 	}
 

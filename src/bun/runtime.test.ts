@@ -1381,4 +1381,70 @@ describe("BackendRuntime (sandboxed)", () => {
 		expect(pruneCalls).toBe(callsAfterShutdown);
 		runtime = null;
 	});
+
+	test("updateSettings RPC returns ValidationError envelope on invalid patch without invoking onSettingsUpdated", async () => {
+		const { runner } = createMockRunner();
+		let updatedCount = 0;
+		runtime = await BackendRuntime.create({
+			dbPath: join(sandboxDir, "prune.db"),
+			dataDir: join(sandboxDir, "data"),
+			runner,
+			probeCapabilities: async () => createBaseCapabilities(),
+			onSettingsUpdated: () => {
+				updatedCount += 1;
+			},
+			startTelemetry: false,
+		});
+
+		const badRes = await runtime.rpcHandlers.updateSettings({
+			theme: "neon-invalid" as never,
+		});
+		expect(badRes).toMatchObject({
+			ok: false,
+			error: { code: "ValidationError" },
+		});
+		expect(updatedCount).toBe(0);
+		expect(runtime.db.getSettings().theme).toBe("dark");
+	});
+
+	test("onWindowHidden clears reopen-abort flag so subsequent hidden shutdown completes after commit", async () => {
+		const { runner } = createMockRunner();
+		runtime = await BackendRuntime.create({
+			dbPath: join(sandboxDir, "prune.db"),
+			dataDir: join(sandboxDir, "data"),
+			runner,
+			probeCapabilities: async () => createBaseCapabilities(),
+			startTelemetry: false,
+		});
+
+		let releaseCommit!: () => void;
+		const commitGate = new Promise<void>((resolve) => {
+			releaseCommit = resolve;
+		});
+
+		runtime.supervisor.submit({
+			domain: "updates",
+			kind: "pkg_upgrade",
+			lane: "mutation",
+			run: async (ctx) => {
+				ctx.setPhase("committing", "commit-guarded");
+				await commitGate;
+			},
+		});
+		await Bun.sleep(20);
+
+		const shutdownPromise = runtime.shutdown();
+		await Bun.sleep(20);
+		expect(runtime.isDeferredShutdownActive).toBe(true);
+
+		// Reopen mid-commit, then hide again before commit finishes -> shutdown should proceed
+		runtime.onWindowShown(createNoopSink());
+		runtime.onWindowHidden();
+		releaseCommit();
+
+		const completed = await shutdownPromise;
+		expect(completed).toBe(true);
+		expect(runtime.isDeferredShutdownActive).toBe(false);
+		runtime = null;
+	});
 });
