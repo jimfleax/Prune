@@ -1,3 +1,4 @@
+import type { Dirent, Stats } from "node:fs";
 import type { LargeFileEntry, StorageNode } from "#shared/schemas/storage.ts";
 import type {
 	AccountingBasis,
@@ -14,6 +15,8 @@ export interface StorageScanOptions {
 	topN?: number;
 	largeFileMinBytes?: number;
 	signal?: AbortSignal;
+	lstat?: (path: string) => Promise<Stats>;
+	readdir?: (path: string, opts: { withFileTypes: true }) => Promise<Dirent[]>;
 	onDelta?: (delta: {
 		scannedFiles: number;
 		scannedBytes: number;

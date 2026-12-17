@@ -59,26 +59,30 @@ export class StorageService {
 		basis: AccountingBasis = "allocated",
 		allowManualFuse = false,
 	): JobSubmitResult {
+		const normalizedRoot = resolve(rootPath);
 		const normalizedBasis = basis === "apparent" ? "apparent" : "allocated";
 		const caps = this.getCapabilities();
 		return this.supervisor.submit({
 			domain: "storage",
 			kind: "storage_scan",
 			lane: "scan",
-			dedupeKey: `storage:scan:${rootPath}:${normalizedBasis}:${allowManualFuse ? "1" : "0"}`,
+			dedupeKey: `storage:scan:${normalizedRoot}:${normalizedBasis}:${allowManualFuse ? "1" : "0"}`,
 			argvPreview: [
 				"readdir+lstat",
 				`--basis=${normalizedBasis}`,
 				"--max-depth=5",
 				"--top-n=40",
-				rootPath,
+				normalizedRoot,
 			],
 			run: async (ctx) => {
 				ctx.setPhase("preparing", "immediate");
-				ctx.log("meta", `Starting ${normalizedBasis} traversal on ${rootPath}`);
+				ctx.log(
+					"meta",
+					`Starting ${normalizedBasis} traversal on ${normalizedRoot}`,
+				);
 
 				const output = await runStorageScan({
-					rootPath,
+					rootPath: normalizedRoot,
 					basis: normalizedBasis,
 					allowManualFuse,
 					mounts: caps.mounts,
@@ -87,7 +91,7 @@ export class StorageService {
 					onDelta: (delta) => {
 						this.bus.publishStorageDelta({
 							jobId: ctx.jobId,
-							rootPath: rootPath,
+							rootPath: normalizedRoot,
 							scannedFiles: delta.scannedFiles,
 							scannedBytes: delta.scannedBytes,
 							eaccesCount: delta.eaccesCount,
@@ -151,7 +155,7 @@ export class StorageService {
 	getLatestInsights(rootPath: string = homedir()): StorageInsights | null {
 		return this.db.getLatestScanSnapshot<StorageInsights>(
 			"storage-root",
-			rootPath,
+			resolve(rootPath),
 		);
 	}
 
