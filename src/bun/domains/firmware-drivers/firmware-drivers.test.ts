@@ -547,4 +547,194 @@ describe("FirmwareDriversService & hardware probes", () => {
 		expect(history[0]?.summary).toContain("Failed");
 		expect(history[0]?.summary).toContain("checksum mismatch");
 	});
+
+	test("probeReportNow throws Cancelled on pre-aborted signal or cancelled fwupdmgr run without saving snapshot", async () => {
+		let runCalls = 0;
+		const runner: CommandRunner = {
+			hasBinary: () => true,
+			async run() {
+				runCalls++;
+				return {
+					exitCode: 130,
+					stdout: "",
+					stderr: "Aborted",
+					cancelled: true,
+				};
+			},
+			async stream() {
+				return { exitCode: 1, stdout: "", stderr: "" };
+			},
+		};
+		const priv = new PrivilegeSessionManager(bus);
+		const svc = new FirmwareDriversService({
+			supervisor,
+			db,
+			runner,
+			privilegeSession: priv,
+			getCapabilities: () => createTestCaps(true),
+			env: {
+				sysPowerPath: join(sandboxDir, "missing-power"),
+				sysPciPath: join(sandboxDir, "missing-pci"),
+				efiVarsDir: join(sandboxDir, "missing-efivars"),
+			},
+		});
+
+		const controller = new AbortController();
+		controller.abort();
+		await expect(svc.probeReportNow(controller.signal)).rejects.toMatchObject({
+			code: "Cancelled",
+		});
+		expect(runCalls).toBe(0);
+		expect(svc.getCachedReport()).toBeNull();
+
+		await expect(svc.probeReportNow()).rejects.toMatchObject({
+			code: "Cancelled",
+		});
+		expect(runCalls).toBe(1);
+		expect(svc.getCachedReport()).toBeNull();
+	});
+
+	test("startApply rejects empty or blank deviceIds with ValidationError", () => {
+		const powerDir = join(sandboxDir, "power-ac");
+		writePowerSupply(powerDir, "ac");
+		const svc = new FirmwareDriversService({
+			supervisor,
+			db,
+			runner: createNoopRunner(),
+			privilegeSession: new PrivilegeSessionManager(bus),
+			getCapabilities: () => createTestCaps(true),
+			env: { sysPowerPath: powerDir },
+		});
+
+		expect(() => svc.startApply([])).toThrow(
+			expect.objectContaining({ code: "ValidationError" }),
+		);
+		expect(() =>
+			svc.startApply(["   ", "\t"], { expectedVersions: { "": "1.0" } }),
+		).toThrow(expect.objectContaining({ code: "ValidationError" }));
+	});
+
+	test("startApply rejects missing, blank, or non-string expectedVersions without throwing TypeError", () => {
+		const powerDir = join(sandboxDir, "power-ac");
+		writePowerSupply(powerDir, "ac");
+		const svc = new FirmwareDriversService({
+			supervisor,
+			db,
+			runner: createNoopRunner(),
+			privilegeSession: new PrivilegeSessionManager(bus),
+			getCapabilities: () => createTestCaps(true),
+			env: { sysPowerPath: powerDir },
+		});
+
+		expect(() => svc.startApply(["dev_nvme_0"])).toThrow(
+			expect.objectContaining({
+				code: "ValidationError",
+				message: "Missing expected firmware version for device 'dev_nvme_0'",
+			}),
+		);
+
+		expect(() =>
+			svc.startApply(["dev_nvme_0"], {
+				expectedVersions: {
+					dev_nvme_0: 123 as unknown as string,
+				},
+			}),
+		).toThrow(
+			expect.objectContaining({
+				code: "ValidationError",
+				message: "Missing expected firmware version for device 'dev_nvme_0'",
+			}),
+		);
+
+		expect(() =>
+			svc.startApply(["dev_nvme_0"], {
+				expectedVersions: {
+					dev_nvme_0: "   ",
+				},
+			}),
+		).toThrow(
+			expect.objectContaining({
+				code: "ValidationError",
+				message: "Missing expected firmware version for device 'dev_nvme_0'",
+			}),
+		);
+	});
+
+	test("startApply trims/dedupes deviceIds and builds clean resolvedExpectedVersions with only uniqueDeviceIds keys", async () => {
+		let capturedParams: Record<string, unknown> | undefined;
+		const transport: HelperTransport = {
+			async spawn(): Promise<HelperProcessHandle> {
+				let frameCb: ((f: Record<string, unknown>) => void) | undefined;
+				setTimeout(() => {
+					frameCb?.({ type: "ready", protocol: 1, mode: "firmware", pid: 904 });
+				}, 5);
+				return {
+					sendLine: (line) => {
+						const req = JSON.parse(line) as {
+							id: string;
+							action: string;
+							params?: Record<string, unknown>;
+						};
+						if (req.action === "fwupd_update") {
+							capturedParams = req.params;
+							setTimeout(() => {
+								frameCb?.({
+									type: "result",
+									id: req.id,
+									ok: true,
+									data: { exitCode: 0 },
+								});
+							}, 5);
+						}
+					},
+					onFrame: (cb) => {
+						frameCb = cb;
+					},
+					onExit: () => {},
+					close: () => {},
+				};
+			},
+		};
+
+		const priv = new PrivilegeSessionManager(bus, transport);
+		priv.configure({
+			helperInstalled: true,
+			helperPath: "/usr/lib/prune/prune-helper-session",
+			polkitAgentDetected: true,
+			leaseTimeout: "10m",
+		});
+
+		const powerDir = join(sandboxDir, "power-ac");
+		writePowerSupply(powerDir, "ac");
+		const svc = new FirmwareDriversService({
+			supervisor,
+			db,
+			runner: createNoopRunner(),
+			privilegeSession: priv,
+			getCapabilities: () => createTestCaps(true),
+			env: { sysPowerPath: powerDir },
+		});
+
+		const job = svc.startApply([" dev_a ", "dev_b", "dev_a"], {
+			expectedVersions: {
+				dev_a: " 2.1 ",
+				dev_b: "1.5",
+				extra_device: "9.9",
+			},
+		});
+		await Bun.sleep(60);
+
+		expect(db.getJob(job.jobId)?.status).toBe("succeeded");
+		expect(capturedParams?.device_ids).toEqual(["dev_a", "dev_b"]);
+		expect(capturedParams?.expected_versions).toEqual({
+			dev_a: "2.1",
+			dev_b: "1.5",
+		});
+		expect(capturedParams?.preview_digest).toBe(
+			computeFirmwarePreviewDigest([
+				{ deviceId: "dev_a", version: "2.1" },
+				{ deviceId: "dev_b", version: "1.5" },
+			]),
+		);
+	});
 });

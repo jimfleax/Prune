@@ -878,6 +878,108 @@ describe("Updates parsers & UpdatesService", () => {
 		expect(postParams).toBeDefined();
 		expect("pre_id" in (postParams ?? {})).toBe(false);
 	});
+
+	test("probeSummary throws Cancelled on pre-aborted signal without running commands or saving snapshot", async () => {
+		let runCalls = 0;
+		const runner = makeNoopRunner({
+			hasBinary: () => true,
+			async run() {
+				runCalls++;
+				return { exitCode: 0, stdout: "", stderr: "" };
+			},
+		});
+		const { svc } = createService({ runner });
+		const controller = new AbortController();
+		controller.abort();
+
+		await expect(
+			svc.probeSummary(false, controller.signal),
+		).rejects.toMatchObject({
+			code: "Cancelled",
+		});
+		expect(runCalls).toBe(0);
+		expect(svc.getCachedSummary()).toBeNull();
+	});
+
+	test("probeSummary throws Cancelled when probe returns cancelled=true or aborts during orphan probe, skipping offline fallback and snapshot save", async () => {
+		const seedSummary = {
+			items: [
+				{
+					source: "dnf" as const,
+					name: "bash",
+					currentVersion: "5.1",
+					newVersion: "5.2",
+					tags: [],
+				},
+			],
+			orphanCount: 0,
+			lastCheckedAt: 1000,
+			isOfflineFallback: false,
+			rebootRequired: false,
+			snapshotConfigured: true,
+			batteryLow: false,
+			inspector: {
+				argv: ["dnf", "check-upgrade", "-q"],
+				accountingBasis: "repo-reported" as const,
+				timestamp: 1000,
+			},
+		};
+		db.saveScanSnapshot(
+			"updates-summary",
+			"system",
+			seedSummary,
+			0,
+			1,
+			0,
+			1000,
+		);
+
+		const cancelledRunner = makeNoopRunner({
+			hasBinary: () => true,
+			async run() {
+				return {
+					exitCode: 130,
+					stdout: "",
+					stderr: "Aborted",
+					cancelled: true,
+				};
+			},
+		});
+		const { svc: cancelledSvc } = createService({ runner: cancelledRunner });
+		await expect(cancelledSvc.probeSummary()).rejects.toMatchObject({
+			code: "Cancelled",
+		});
+		expect(cancelledSvc.getCachedSummary()?.lastCheckedAt).toBe(1000);
+
+		const controller = new AbortController();
+		const abortMidOrphanRunner = makeNoopRunner({
+			hasBinary: () => true,
+			async run(argv) {
+				if (argv.includes("check-upgrade")) {
+					return { exitCode: 0, stdout: "", stderr: "" };
+				}
+				if (argv.includes("autoremove")) {
+					controller.abort();
+					return {
+						exitCode: 130,
+						stdout: "",
+						stderr: "Aborted",
+						cancelled: true,
+					};
+				}
+				return { exitCode: 0, stdout: "", stderr: "" };
+			},
+		});
+		const { svc: orphanAbortSvc } = createService({
+			runner: abortMidOrphanRunner,
+		});
+		await expect(
+			orphanAbortSvc.probeSummary(false, controller.signal),
+		).rejects.toMatchObject({
+			code: "Cancelled",
+		});
+		expect(orphanAbortSvc.getCachedSummary()?.lastCheckedAt).toBe(1000);
+	});
 });
 
 const HELPER_SESSION_SCRIPT = resolve(
