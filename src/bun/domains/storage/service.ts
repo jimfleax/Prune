@@ -167,6 +167,7 @@ export class StorageService {
 				ctx.setPhase("committing", "immediate");
 				const res = this.trashService.stagePaths(ctx.jobId, "storage", paths, {
 					confirmLargeCrossFs,
+					signal: ctx.signal,
 				});
 				ctx.log(
 					"meta",

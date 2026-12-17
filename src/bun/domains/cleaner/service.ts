@@ -429,7 +429,10 @@ export class CleanerService {
 						ctx.jobId,
 						"cleaner",
 						candidates,
-						{ confirmLargeCrossFs: opts.confirmLargeCrossFs },
+						{
+							confirmLargeCrossFs: opts.confirmLargeCrossFs,
+							signal: ctx.signal,
+						},
 					);
 					stagedCount += staged.stagedItems.length;
 					freedBytes += staged.totalBytes;
@@ -444,7 +447,9 @@ export class CleanerService {
 			} else if (id === "prune_staging_trash") {
 				const activeIds = this.db.listTrashItems(false).map((t) => t.id);
 				if (activeIds.length > 0) {
-					const purged = this.trashService.purgeItems(ctx.jobId, activeIds);
+					const purged = this.trashService.purgeItems(ctx.jobId, activeIds, {
+						signal: ctx.signal,
+					});
 					freedBytes += purged.purgedBytes;
 				}
 				applied.push(id);

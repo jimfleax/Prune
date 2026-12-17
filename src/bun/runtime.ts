@@ -233,7 +233,9 @@ export class BackendRuntime {
 		const supervisor = deps.supervisor ?? new JobSupervisor(db, bus);
 		const privilegeSession =
 			deps.privilegeSession ?? new PrivilegeSessionManager(bus);
-		const trashService = deps.trashService ?? new TrashService(db, bus);
+		const nowFn = deps.now ?? Date.now;
+		const trashService =
+			deps.trashService ?? new TrashService(db, bus, { now: nowFn });
 
 		const reconciledJobs = supervisor.reconcileOnStartup();
 		const reconciledTrash = trashService.reconcileOnStartup();
@@ -249,7 +251,9 @@ export class BackendRuntime {
 				`Startup reconciliation: ${reconciledJobs.interruptedJobs} interrupted jobs, ${reconciledTrash.recoveredTrashItems} recovered trash, ${reconciledTrash.cleanedPartialStaging} cleaned partial staging, ${reconciledTrash.missingTrashItems} missing`,
 			);
 		}
-		db.pruneRetention();
+		const startupNow = nowFn();
+		trashService.purgeExpired(startupNow);
+		db.pruneRetention(startupNow);
 
 		const probeCapabilities = deps.probeCapabilities ?? probeSystemCapabilities;
 		const capabilities = await probeCapabilities(runner);
@@ -271,7 +275,7 @@ export class BackendRuntime {
 			overviewEnv: deps.overviewEnv,
 			startTelemetryEnabled: deps.startTelemetry ?? true,
 			onSettingsUpdated: deps.onSettingsUpdated,
-			now: deps.now ?? Date.now,
+			now: nowFn,
 		});
 	}
 
@@ -452,7 +456,15 @@ export class BackendRuntime {
 				ok(this.db.getActionHistory(params?.limit)),
 			getDatabaseMaintenanceStats: async () =>
 				ok(this.db.getMaintenanceStats()),
-			compactDatabase: async () => ok(this.db.compactDatabase()),
+			compactDatabase: async () => {
+				try {
+					const now = this.now();
+					this.trashService.purgeExpired(now);
+					return ok(this.db.compactDatabase(now));
+				} catch (error) {
+					return toRpcError(error);
+				}
+			},
 			exportDiagnostics: async () => {
 				try {
 					return ok(this.exportDiagnostics());
