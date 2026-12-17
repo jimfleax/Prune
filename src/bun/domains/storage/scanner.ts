@@ -129,6 +129,11 @@ export async function runStorageScan(
 	const topN = opts.topN ?? DEFAULT_TOP_N;
 	const largeMin = opts.largeFileMinBytes ?? DEFAULT_LARGE_FILE_MIN;
 	const startMs = Date.now();
+	const lstatFn = opts.lstat ?? lstat;
+	const readdirFn =
+		opts.readdir ??
+		((dirPath: string, options: { withFileTypes: true }) =>
+			readdir(dirPath, options));
 
 	// Enforce excluded / manual-fuse mount boundary policy before scanning.
 	const excludedMatch = findMatchingMount(rootPath, opts.excludedMounts);
@@ -154,6 +159,23 @@ export async function runStorageScan(
 		throw new AppError(
 			"ValidationError",
 			`Mount '${activeMount.mountPoint}' is manual-only (fuseblk); confirm manual scan to proceed`,
+		);
+	}
+
+	let rootStat: Stats;
+	try {
+		rootStat = await lstatFn(rootPath);
+	} catch (err) {
+		const code = (err as NodeJS.ErrnoException).code;
+		if (code === "ENOENT" || code === "ENOTDIR") {
+			throw new AppError("NotFound", `Root path does not exist: ${rootPath}`);
+		}
+		throw err;
+	}
+	if (!rootStat.isDirectory()) {
+		throw new AppError(
+			"ValidationError",
+			`Root path is not a directory: ${rootPath}`,
 		);
 	}
 
@@ -185,6 +207,9 @@ export async function runStorageScan(
 			activeMount?.normalizedFs === "btrfs" && Boolean(activeMount.subvolume),
 		children: [],
 	};
+	if (rootNode.isSubvolume) {
+		btrfsSubvolsSeen.add(rootPath);
+	}
 
 	const seenHardlinks = new Set<string>();
 	const largeFiles: LargeFileEntry[] = [];
@@ -196,10 +221,18 @@ export async function runStorageScan(
 		dirPath: string;
 		depth: number;
 		ancestors: MutableNode[];
+		dirDev: number;
+		dirFs: string | undefined;
 	}
 
 	const pending: QueueTask[] = [
-		{ dirPath: rootPath, depth: 0, ancestors: [rootNode] },
+		{
+			dirPath: rootPath,
+			depth: 0,
+			ancestors: [rootNode],
+			dirDev: Number(rootStat.dev),
+			dirFs: activeMount?.normalizedFs,
+		},
 	];
 
 	const maybeEmitDelta = (force = false) => {
@@ -223,14 +256,20 @@ export async function runStorageScan(
 
 		const batch = pending.splice(0, DEFAULT_CONCURRENCY);
 		await Promise.all(
-			batch.map(async ({ dirPath, depth, ancestors }) => {
+			batch.map(async ({ dirPath, depth, ancestors, dirDev, dirFs }) => {
 				if (opts.signal?.aborted) return;
 
 				let entries: Dirent[];
 				try {
-					entries = await readdir(dirPath, { withFileTypes: true });
+					entries = await readdirFn(dirPath, { withFileTypes: true });
 				} catch (err) {
 					const code = (err as NodeJS.ErrnoException).code;
+					if (depth === 0 && (code === "ENOENT" || code === "ENOTDIR")) {
+						throw new AppError(
+							"NotFound",
+							`Root path does not exist: ${rootPath}`,
+						);
+					}
 					if (code === "EACCES" || code === "EPERM") {
 						eaccesCount += 1;
 					}
@@ -250,7 +289,7 @@ export async function runStorageScan(
 
 					let st: Stats;
 					try {
-						st = await lstat(childPath);
+						st = await lstatFn(childPath);
 					} catch (err) {
 						const code = (err as NodeJS.ErrnoException).code;
 						if (code === "EACCES" || code === "EPERM") {
@@ -265,16 +304,18 @@ export async function runStorageScan(
 							btrfsSnapshotsActive = true;
 							continue;
 						}
+						const childDev = Number(st.dev);
+						const childFs = mountForChild?.normalizedFs ?? dirFs;
 						const isSubvol =
 							Boolean(
 								mountForChild?.normalizedFs === "btrfs" &&
 									mountForChild.subvolume,
 							) ||
-							(activeMount?.normalizedFs === "btrfs" &&
-								Number(st.dev) !==
-									(mountByPath.get(dirPath) ? Number(st.dev) : Number(st.dev)));
+							(dirFs === "btrfs" &&
+								(!mountForChild || mountForChild.normalizedFs === "btrfs") &&
+								childDev !== dirDev);
 
-						if (mountForChild?.normalizedFs === "btrfs") {
+						if (isSubvol) {
 							btrfsSubvolsSeen.add(childPath);
 						}
 
@@ -288,20 +329,18 @@ export async function runStorageScan(
 							isSubvolume: isSubvol,
 							children: [],
 						};
+						const nextAncestors =
+							depth < maxDepth ? [...ancestors, childNode] : ancestors;
 						if (depth < maxDepth) {
 							parentNode.children.push(childNode);
-							pending.push({
-								dirPath: childPath,
-								depth: depth + 1,
-								ancestors: [...ancestors, childNode],
-							});
-						} else {
-							pending.push({
-								dirPath: childPath,
-								depth: depth + 1,
-								ancestors,
-							});
 						}
+						pending.push({
+							dirPath: childPath,
+							depth: depth + 1,
+							ancestors: nextAncestors,
+							dirDev: childDev,
+							dirFs: childFs,
+						});
 						continue;
 					}
 

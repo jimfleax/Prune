@@ -11,7 +11,8 @@ import {
 	symlinkSync,
 	writeFileSync,
 } from "node:fs";
-import { join } from "node:path";
+import { lstat } from "node:fs/promises";
+import { join, resolve } from "node:path";
 import {
 	EngineEventBus,
 	JobSupervisor,
@@ -20,6 +21,7 @@ import {
 	TrashService,
 } from "#bun/engine/index.ts";
 import { AppError, toRpcError } from "#shared/errors.ts";
+import type { StorageTreeDeltaEvent } from "#shared/schemas/storage.ts";
 import type {
 	MountInfoEntry,
 	SystemCapabilities,
@@ -420,5 +422,227 @@ describe("Storage scanner & TrashService (sandboxed)", () => {
 			argv: ["xdg-open", subDir],
 			timeoutMs: 4000,
 		});
+	});
+
+	test("detects Btrfs subvolumes via st.dev without retagging nested dirs or non-Btrfs child mounts", async () => {
+		const root = join(sandboxDir, "btrfs-root");
+		const subvolA = join(root, "subvol-a");
+		const nested = join(subvolA, "nested");
+		const plainDir = join(root, "plain-dir");
+		const ext4Mnt = join(root, "ext4-mnt");
+
+		mkdirSync(nested, { recursive: true });
+		mkdirSync(plainDir, { recursive: true });
+		mkdirSync(ext4Mnt, { recursive: true });
+		writeFileSync(join(nested, "a.txt"), "nested");
+		writeFileSync(join(plainDir, "p.txt"), "plain");
+		writeFileSync(join(ext4Mnt, "e.txt"), "ext4");
+
+		const devForPath = (targetPath: string): number => {
+			if (targetPath === subvolA || targetPath.startsWith(`${subvolA}/`)) {
+				return 101;
+			}
+			if (targetPath === ext4Mnt || targetPath.startsWith(`${ext4Mnt}/`)) {
+				return 102;
+			}
+			return 100;
+		};
+
+		const res = await runStorageScan({
+			rootPath: root,
+			basis: "apparent",
+			mounts: [
+				{
+					mountPoint: root,
+					source: "/dev/nvme0n1p2",
+					fsType: "btrfs",
+					normalizedFs: "btrfs",
+					classification: "tier1",
+					isReadOnly: false,
+					subvolume: "/@",
+				},
+				{
+					mountPoint: ext4Mnt,
+					source: "/dev/sdb1",
+					fsType: "ext4",
+					normalizedFs: "ext4",
+					classification: "tier1",
+					isReadOnly: false,
+				},
+			],
+			excludedMounts: [],
+			lstat: async (targetPath) => {
+				const st = await lstat(targetPath);
+				const overrideDev = devForPath(targetPath);
+				return new Proxy(st, {
+					get(target, prop) {
+						if (prop === "dev") return overrideDev;
+						const value = Reflect.get(target, prop, target);
+						return typeof value === "function" ? value.bind(target) : value;
+					},
+				});
+			},
+		});
+
+		expect(res.tree.isSubvolume).toBe(true);
+		const subvolNode = res.tree.children?.find((c) => c.name === "subvol-a");
+		const nestedNode = subvolNode?.children?.find((c) => c.name === "nested");
+		const plainNode = res.tree.children?.find((c) => c.name === "plain-dir");
+		const ext4Node = res.tree.children?.find((c) => c.name === "ext4-mnt");
+
+		expect(subvolNode?.isSubvolume).toBe(true);
+		expect(nestedNode?.isSubvolume).toBeUndefined();
+		expect(plainNode?.isSubvolume).toBeUndefined();
+		expect(ext4Node?.isSubvolume).toBeUndefined();
+		expect(res.btrfsSnapshotsActive).toBe(true);
+	});
+
+	test("rejects missing or non-directory rootPath with NotFound/ValidationError and fails job without snapshot", async () => {
+		const missingRoot = join(sandboxDir, "does-not-exist");
+		await expect(
+			runStorageScan({
+				rootPath: missingRoot,
+				basis: "allocated",
+				mounts: [],
+				excludedMounts: [],
+			}),
+		).rejects.toMatchObject({ code: "NotFound" });
+
+		const fileRoot = join(sandboxDir, "not-a-dir.txt");
+		writeFileSync(fileRoot, "hello");
+		await expect(
+			runStorageScan({
+				rootPath: fileRoot,
+				basis: "allocated",
+				mounts: [],
+				excludedMounts: [],
+			}),
+		).rejects.toMatchObject({ code: "ValidationError" });
+
+		const toctouRoot = join(sandboxDir, "toctou-root");
+		mkdirSync(toctouRoot);
+		await expect(
+			runStorageScan({
+				rootPath: toctouRoot,
+				basis: "allocated",
+				mounts: [],
+				excludedMounts: [],
+				readdir: async () => {
+					const err = new Error(
+						`ENOENT: no such file or directory, scandir '${toctouRoot}'`,
+					) as NodeJS.ErrnoException;
+					err.code = "ENOENT";
+					throw err;
+				},
+			}),
+		).rejects.toMatchObject({ code: "NotFound" });
+
+		const caps: SystemCapabilities = {
+			distroId: "fedora",
+			distroName: "Fedora",
+			distroFamily: "fedora",
+			packageManagers: [],
+			snapshotTools: [],
+			isImmutableOs: false,
+			hasSystemd: false,
+			hasPolkitAgent: false,
+			hasHelperInstalled: false,
+			hasFwupd: false,
+			hasPkexec: false,
+			hasJournalctl: false,
+			hasSensors: false,
+			mounts: [],
+			excludedMounts: [],
+		};
+
+		const svc = new StorageService({
+			supervisor,
+			db,
+			bus,
+			privilegeSession: new PrivilegeSessionManager(bus),
+			trashService,
+			getCapabilities: () => caps,
+		});
+
+		const submitted = svc.startScan(missingRoot, "allocated");
+		for (let i = 0; i < 20; i++) {
+			const job = db.getJob(submitted.jobId);
+			if (job && job.status !== "queued" && job.status !== "running") break;
+			await Bun.sleep(10);
+		}
+		const failedJob = db.getJob(submitted.jobId);
+		expect(failedJob?.status).toBe("failed");
+		expect(failedJob?.errorCode).toBe("NotFound");
+		expect(svc.getLatestInsights(missingRoot)).toBeNull();
+	});
+
+	test("normalizes rootPath across startScan dedupeKey, delta events, and getLatestInsights", async () => {
+		const root = join(sandboxDir, "norm-root");
+		mkdirSync(join(root, "sub"), { recursive: true });
+		writeFileSync(join(root, "sub", "item.bin"), "payload");
+
+		const deltas: StorageTreeDeltaEvent[] = [];
+		bus.attachSink({
+			jobUpdated: () => {},
+			jobLogBatch: () => {},
+			storageTreeDelta: (delta) => deltas.push(delta),
+			telemetryTick: () => {},
+			privilegeStateChanged: () => {},
+			trashUpdated: () => {},
+			oneTapProgress: () => {},
+		});
+
+		const caps: SystemCapabilities = {
+			distroId: "fedora",
+			distroName: "Fedora",
+			distroFamily: "fedora",
+			packageManagers: [],
+			snapshotTools: [],
+			isImmutableOs: false,
+			hasSystemd: false,
+			hasPolkitAgent: false,
+			hasHelperInstalled: false,
+			hasFwupd: false,
+			hasPkexec: false,
+			hasJournalctl: false,
+			hasSensors: false,
+			mounts: [],
+			excludedMounts: [],
+		};
+
+		const svc = new StorageService({
+			supervisor,
+			db,
+			bus,
+			privilegeSession: new PrivilegeSessionManager(bus),
+			trashService,
+			getCapabilities: () => caps,
+		});
+
+		const canonicalRoot = resolve(root);
+		const first = svc.startScan(`${root}/`, "allocated");
+		const second = svc.startScan(join(root, ".", "sub", ".."), "allocated");
+		expect(second.deduplicated).toBe(true);
+		expect(second.jobId).toBe(first.jobId);
+
+		for (let i = 0; i < 20; i++) {
+			const job = db.getJob(first.jobId);
+			if (job && job.status !== "queued" && job.status !== "running") break;
+			await Bun.sleep(10);
+		}
+		bus.flushAll();
+
+		expect(db.getJob(first.jobId)?.status).toBe("succeeded");
+		expect(deltas.length).toBeGreaterThanOrEqual(1);
+		for (const delta of deltas) {
+			expect(delta.rootPath).toBe(canonicalRoot);
+		}
+
+		const bySlash = svc.getLatestInsights(`${root}/`);
+		const byRelative = svc.getLatestInsights(join(root, ".", "sub", ".."));
+		expect(bySlash).not.toBeNull();
+		expect(byRelative).not.toBeNull();
+		expect(bySlash?.rootPath).toBe(canonicalRoot);
+		expect(byRelative?.rootPath).toBe(canonicalRoot);
 	});
 });
