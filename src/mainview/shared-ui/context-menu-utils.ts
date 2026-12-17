@@ -1,7 +1,7 @@
 import type { ReactNode } from "react";
 
-export const CONTEXT_MENU_DEFAULT_WIDTH_PX = 248;
-export const CONTEXT_MENU_MAX_HEIGHT_PX = 360;
+export const CONTEXT_MENU_DEFAULT_WIDTH_PX = 260;
+export const CONTEXT_MENU_MAX_HEIGHT_PX = 400;
 
 export type ContextMenuEntry =
 	| {

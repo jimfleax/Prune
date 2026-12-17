@@ -317,6 +317,14 @@ html:not([data-maximized="true"]) .prune-window-overlay {
 	outline-offset: 2px;
 }
 
+/* Context menu uses tinted backgrounds rather than focus outlines */
+[data-radix-menu-content]:focus,
+[data-radix-menu-content]:focus-visible,
+[data-radix-menu-content] :focus,
+[data-radix-menu-content] :focus-visible {
+	outline: none;
+}
+
 /* Row density helper synchronized with --row-height (40px comfortable / 32px compact) */
 .prune-row {
 	min-height: var(--row-height);

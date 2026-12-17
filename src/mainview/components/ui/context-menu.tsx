@@ -1,11 +1,5 @@
 import * as ContextMenuPrimitive from "@radix-ui/react-context-menu";
-import {
-	Check,
-	ChevronDown,
-	ChevronRight,
-	ChevronUp,
-	Circle,
-} from "lucide-react";
+import { ChevronDown, ChevronRight, ChevronUp, Circle } from "lucide-react";
 import * as React from "react";
 import { cn } from "@/shared-ui/format";
 
@@ -30,7 +24,7 @@ const ContextMenuSubTrigger = React.forwardRef<
 	<ContextMenuPrimitive.SubTrigger
 		ref={ref}
 		className={cn(
-			"flex cursor-pointer select-none items-center rounded-[4px] px-2.5 py-1.5 text-xs outline-none focus:bg-[var(--surface-hover)] focus:text-[var(--ink-primary)] data-[state=open]:bg-[var(--surface-hover)] data-[state=open]:text-[var(--ink-primary)]",
+			"flex cursor-pointer select-none items-center gap-2.5 rounded-[5px] px-3 py-2 text-xs outline-none focus:bg-[var(--surface-hover)] focus:text-[var(--ink-primary)] data-[state=open]:bg-[var(--surface-hover)] data-[state=open]:text-[var(--ink-primary)]",
 			inset && "pl-8",
 			className,
 		)}
@@ -49,7 +43,7 @@ const ContextMenuSubContent = React.forwardRef<
 	<ContextMenuPrimitive.SubContent
 		ref={ref}
 		className={cn(
-			"z-[var(--z-toast)] min-w-[10rem] overflow-hidden rounded-[var(--radius-control)] border border-[var(--border-default)] bg-[var(--surface-elevated)] p-1 text-xs text-[var(--ink-primary)] select-none [box-shadow:var(--shadow-overlay)]",
+			"z-[var(--z-toast)] min-w-[11rem] overflow-hidden rounded-[8px] border border-[var(--border-default)] bg-[var(--surface-elevated)] p-1.5 text-xs text-[var(--ink-primary)] select-none [box-shadow:var(--shadow-overlay)]",
 			className,
 		)}
 		{...props}
@@ -57,12 +51,13 @@ const ContextMenuSubContent = React.forwardRef<
 ));
 ContextMenuSubContent.displayName = ContextMenuPrimitive.SubContent.displayName;
 
-const ContextMenuContent = React.forwardRef<
-	React.ElementRef<typeof ContextMenuPrimitive.Content>,
-	React.ComponentPropsWithoutRef<typeof ContextMenuPrimitive.Content> & {
-		maxHeightPx?: number;
-	}
->(({ className, children, maxHeightPx = 360, style, ...props }, ref) => {
+function ContextMenuScrollViewport({
+	children,
+	maxHeightPx,
+}: {
+	children: React.ReactNode;
+	maxHeightPx: number;
+}) {
 	const scrollRef = React.useRef<HTMLDivElement | null>(null);
 	const [scrollFlags, setScrollFlags] = React.useState<{
 		canScrollUp: boolean;
@@ -71,67 +66,97 @@ const ContextMenuContent = React.forwardRef<
 
 	const syncScrollIndicators = React.useCallback(() => {
 		const el = scrollRef.current;
-		if (!el) {
-			setScrollFlags({ canScrollUp: false, canScrollDown: false });
-			return;
+		let nextUp = false;
+		let nextDown = false;
+		if (el) {
+			const maxScrollTop = el.scrollHeight - el.clientHeight;
+			if (maxScrollTop > 2) {
+				nextUp = el.scrollTop > 2;
+				nextDown = el.scrollTop < maxScrollTop - 2;
+			}
 		}
-		const maxScrollTop = el.scrollHeight - el.clientHeight;
-		if (maxScrollTop <= 2) {
-			setScrollFlags({ canScrollUp: false, canScrollDown: false });
-			return;
-		}
-		setScrollFlags({
-			canScrollUp: el.scrollTop > 2,
-			canScrollDown: el.scrollTop < maxScrollTop - 2,
-		});
+		setScrollFlags((prev) =>
+			prev.canScrollUp === nextUp && prev.canScrollDown === nextDown
+				? prev
+				: { canScrollUp: nextUp, canScrollDown: nextDown },
+		);
 	}, []);
 
 	React.useLayoutEffect(() => {
 		syncScrollIndicators();
-	});
+		const el = scrollRef.current;
+		if (!el) return;
+		const ro =
+			typeof ResizeObserver !== "undefined"
+				? new ResizeObserver(syncScrollIndicators)
+				: null;
+		ro?.observe(el);
+		const mo =
+			typeof MutationObserver !== "undefined"
+				? new MutationObserver(syncScrollIndicators)
+				: null;
+		mo?.observe(el, { childList: true, subtree: true });
+		return () => {
+			ro?.disconnect();
+			mo?.disconnect();
+		};
+	}, [syncScrollIndicators]);
 
 	return (
-		<ContextMenuPrimitive.Portal>
-			<ContextMenuPrimitive.Content
-				ref={ref}
-				collisionPadding={8}
+		<>
+			{scrollFlags.canScrollUp && (
+				<div
+					aria-hidden="true"
+					className="pointer-events-none absolute inset-x-0 top-0 z-10 flex h-5 items-start justify-center bg-gradient-to-b from-[var(--surface-elevated)] via-[var(--surface-elevated)]/85 to-transparent pt-0.5 text-[var(--ink-subtle)]"
+				>
+					<ChevronUp className="h-3 w-3" />
+				</div>
+			)}
+			<div
+				ref={scrollRef}
+				onScroll={syncScrollIndicators}
 				style={{
-					...style,
 					maxHeight: `min(${maxHeightPx}px, var(--radix-context-menu-content-available-height, ${maxHeightPx}px))`,
 				}}
-				className={cn(
-					"relative z-[var(--z-toast)] flex min-w-[14rem] flex-col overflow-hidden rounded-[var(--radius-control)] border border-[var(--border-default)] bg-[var(--surface-elevated)] text-xs text-[var(--ink-primary)] select-none [box-shadow:var(--shadow-overlay)]",
-					className,
-				)}
-				{...props}
+				className="prune-context-menu-scroll space-y-0.5 overflow-y-auto overscroll-contain p-1.5"
 			>
-				{scrollFlags.canScrollUp && (
-					<div
-						aria-hidden="true"
-						className="pointer-events-none absolute inset-x-0 top-0 z-10 flex h-5 items-start justify-center bg-gradient-to-b from-[var(--surface-elevated)] via-[var(--surface-elevated)]/85 to-transparent pt-0.5 text-[var(--ink-subtle)]"
-					>
-						<ChevronUp className="h-3 w-3" />
-					</div>
-				)}
+				{children}
+			</div>
+			{scrollFlags.canScrollDown && (
 				<div
-					ref={scrollRef}
-					onScroll={syncScrollIndicators}
-					className="prune-context-menu-scroll min-h-0 flex-1 overflow-y-auto overscroll-contain p-1"
+					aria-hidden="true"
+					className="pointer-events-none absolute inset-x-0 bottom-0 z-10 flex h-5 items-end justify-center bg-gradient-to-t from-[var(--surface-elevated)] via-[var(--surface-elevated)]/85 to-transparent pb-0.5 text-[var(--ink-subtle)]"
 				>
-					{children}
+					<ChevronDown className="h-3 w-3" />
 				</div>
-				{scrollFlags.canScrollDown && (
-					<div
-						aria-hidden="true"
-						className="pointer-events-none absolute inset-x-0 bottom-0 z-10 flex h-5 items-end justify-center bg-gradient-to-t from-[var(--surface-elevated)] via-[var(--surface-elevated)]/85 to-transparent pb-0.5 text-[var(--ink-subtle)]"
-					>
-						<ChevronDown className="h-3 w-3" />
-					</div>
-				)}
-			</ContextMenuPrimitive.Content>
-		</ContextMenuPrimitive.Portal>
+			)}
+		</>
 	);
-});
+}
+
+const ContextMenuContent = React.forwardRef<
+	React.ElementRef<typeof ContextMenuPrimitive.Content>,
+	React.ComponentPropsWithoutRef<typeof ContextMenuPrimitive.Content> & {
+		maxHeightPx?: number;
+	}
+>(({ className, children, maxHeightPx = 400, style, ...props }, ref) => (
+	<ContextMenuPrimitive.Portal>
+		<ContextMenuPrimitive.Content
+			ref={ref}
+			collisionPadding={8}
+			style={style}
+			className={cn(
+				"relative z-[var(--z-toast)] min-w-[15rem] overflow-hidden rounded-[8px] border border-[var(--border-default)] bg-[var(--surface-elevated)] text-xs text-[var(--ink-primary)] select-none [box-shadow:var(--shadow-overlay)]",
+				className,
+			)}
+			{...props}
+		>
+			<ContextMenuScrollViewport maxHeightPx={maxHeightPx}>
+				{children}
+			</ContextMenuScrollViewport>
+		</ContextMenuPrimitive.Content>
+	</ContextMenuPrimitive.Portal>
+));
 ContextMenuContent.displayName = ContextMenuPrimitive.Content.displayName;
 
 const ContextMenuItem = React.forwardRef<
@@ -145,7 +170,7 @@ const ContextMenuItem = React.forwardRef<
 		ref={ref}
 		data-variant={variant}
 		className={cn(
-			"relative flex cursor-pointer select-none items-center gap-2 rounded-[4px] px-2.5 py-1.5 text-xs outline-none transition-colors data-[disabled]:pointer-events-none data-[disabled]:opacity-45",
+			"relative flex cursor-pointer select-none items-center gap-2.5 rounded-[5px] px-3 py-2 text-xs outline-none transition-colors data-[disabled]:pointer-events-none data-[disabled]:opacity-45",
 			variant === "destructive"
 				? "text-[var(--signal-danger)] focus:bg-[var(--signal-danger-soft)] focus:text-[var(--signal-danger)]"
 				: variant === "accent"
@@ -166,16 +191,16 @@ const ContextMenuCheckboxItem = React.forwardRef<
 	<ContextMenuPrimitive.CheckboxItem
 		ref={ref}
 		className={cn(
-			"relative flex cursor-pointer select-none items-center gap-2 rounded-[4px] py-1.5 pl-2.5 pr-7 text-xs text-[var(--ink-primary)] outline-none transition-colors focus:bg-[var(--surface-hover)] focus:text-[var(--ink-primary)] data-[disabled]:pointer-events-none data-[disabled]:opacity-45",
+			"relative flex cursor-pointer select-none items-center gap-2.5 rounded-[5px] py-2 pl-3 pr-8 text-xs text-[var(--ink-primary)] outline-none transition-colors focus:bg-[var(--surface-hover)] focus:text-[var(--ink-primary)] data-[state=checked]:bg-[var(--accent-prune-soft)] data-[state=checked]:font-medium data-[state=checked]:text-[var(--accent-prune)] data-[state=checked]:focus:bg-[var(--accent-prune-soft)] data-[disabled]:pointer-events-none data-[disabled]:opacity-45",
 			className,
 		)}
 		checked={checked}
 		{...props}
 	>
 		{children}
-		<span className="pointer-events-none absolute right-2 flex h-3.5 w-3.5 items-center justify-center">
+		<span className="pointer-events-none absolute right-3 flex h-3.5 w-3.5 items-center justify-center">
 			<ContextMenuPrimitive.ItemIndicator>
-				<Check className="h-3 w-3 text-[var(--accent-prune)]" />
+				<span className="h-1.5 w-1.5 rounded-full bg-[var(--accent-prune)]" />
 			</ContextMenuPrimitive.ItemIndicator>
 		</span>
 	</ContextMenuPrimitive.CheckboxItem>
@@ -229,7 +254,7 @@ const ContextMenuSeparator = React.forwardRef<
 >(({ className, ...props }, ref) => (
 	<ContextMenuPrimitive.Separator
 		ref={ref}
-		className={cn("my-1 h-px bg-[var(--border-subtle)]", className)}
+		className={cn("mx-1 my-1.5 h-px bg-[var(--border-subtle)]", className)}
 		{...props}
 	/>
 ));
@@ -242,7 +267,7 @@ function ContextMenuShortcut({
 	return (
 		<kbd
 			className={cn(
-				"pointer-events-none ml-auto inline-flex h-3.5 w-fit min-w-3.5 select-none items-center justify-center rounded-[3px] border border-[var(--border-subtle)] bg-[var(--surface-recessed)] px-1 font-mono text-[9px] font-medium leading-none tracking-tight text-[var(--ink-subtle)]",
+				"pointer-events-none ml-auto inline-flex h-4 w-fit min-w-4 select-none items-center justify-center rounded-[4px] bg-[var(--surface-recessed)] px-1.5 font-mono text-[9px] font-medium leading-none tracking-tight text-[var(--ink-subtle)]",
 				className,
 			)}
 			{...props}

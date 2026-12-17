@@ -89,12 +89,6 @@ export function buildGlobalContextMenuEntries(
 	const entries: ContextMenuEntry[] = [];
 
 	if (input.canNavigate) {
-		entries.push({
-			type: "label",
-			id: "global-nav-label",
-			label: "Navigation",
-		});
-
 		for (const item of ALL_NAV_ITEMS) {
 			const Icon = item.icon;
 			const isActive = input.activeTab === item.id;
@@ -109,11 +103,6 @@ export function buildGlobalContextMenuEntries(
 
 		entries.push(
 			{ type: "separator", id: "global-sep-actions" },
-			{
-				type: "label",
-				id: "global-actions-label",
-				label: "Workspace",
-			},
 			{
 				id: "global-command-palette",
 				label: "Quick Search & Actions",
@@ -166,11 +155,6 @@ export function buildGlobalContextMenuEntries(
 
 	entries.push(
 		{ type: "separator", id: "global-sep-window" },
-		{
-			type: "label",
-			id: "global-window-label",
-			label: "App & Window",
-		},
 		{
 			id: "global-refresh-data",
 			label: "Refresh Data",
