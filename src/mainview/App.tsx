@@ -3,6 +3,7 @@ import {
 	useCallback,
 	useEffect,
 	useMemo,
+	useRef,
 	useState,
 	useSyncExternalStore,
 } from "react";
@@ -43,6 +44,7 @@ export function App() {
 	const [bootComplete, setBootComplete] = useState(false);
 	const [aboutOpen, setAboutOpen] = useState(false);
 	const [appVersion, setAppVersion] = useState("");
+	const startupSmartScanTriggeredRef = useRef(false);
 
 	// Sync Theme, Density, and Reduced Motion attributes onto <html> and localStorage.
 	const settings = state.settings;
@@ -71,6 +73,27 @@ export function App() {
 	}, [state.isMaximized]);
 
 	const permissionGateState = resolvePermissionGateState(state.capabilities);
+
+	// Run a read-only Smart System Scan automatically once after startup completes.
+	useEffect(() => {
+		if (!bootComplete || permissionGateState !== "ready") return;
+		if (startupSmartScanTriggeredRef.current) return;
+		startupSmartScanTriggeredRef.current = true;
+
+		const hasActiveOverviewJob = store
+			.getSnapshot()
+			.jobs.some(
+				(j) =>
+					(j.kind === "smart_scan" || j.kind === "one_tap_optimize") &&
+					(j.status === "queued" ||
+						j.status === "running" ||
+						j.status === "waiting-for-lock" ||
+						j.status === "cancelling"),
+			);
+		if (!hasActiveOverviewJob) {
+			void store.runSmartScan();
+		}
+	}, [bootComplete, permissionGateState, store]);
 
 	// Ctrl+K Command Palette shortcut in WebKitGTK (active only after boot and unlock).
 	useEffect(() => {

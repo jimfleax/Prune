@@ -487,14 +487,21 @@ export function Progress({
 	value,
 	className,
 	barClassName,
+	"aria-label": ariaLabel,
 }: {
 	value: number;
 	className?: string;
 	barClassName?: string;
+	"aria-label"?: string;
 }) {
 	const pct = Math.max(0, Math.min(100, value));
 	return (
 		<div
+			role="progressbar"
+			aria-label={ariaLabel}
+			aria-valuemin={0}
+			aria-valuemax={100}
+			aria-valuenow={Math.round(pct)}
 			className={cn(
 				"h-1.5 w-full overflow-hidden rounded-[var(--radius-pill)] bg-[var(--surface-recessed)]",
 				className,

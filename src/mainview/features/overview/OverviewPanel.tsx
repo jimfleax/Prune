@@ -211,6 +211,8 @@ export function OverviewPanel() {
 	oneTapRef.current = oneTap;
 	const reducedRef = useRef(reduced);
 	reducedRef.current = reduced;
+	const reconciledSmartScanIdRef = useRef<string | null>(null);
+	const wasSmartScanningRef = useRef(false);
 
 	const loadOverviewData = useCallback(async () => {
 		const [overviewRes, fwRes] = await Promise.all([
@@ -254,6 +256,10 @@ export function OverviewPanel() {
 				(job.kind === "smart_scan" || job.kind === "one_tap_optimize") &&
 				job.status === "succeeded"
 			) {
+				if (job.kind === "smart_scan") {
+					reconciledSmartScanIdRef.current = job.id;
+					mosaicRef.current?.emitRipple();
+				}
 				void loadOverviewData();
 			} else if (
 				job.kind === "one_tap_optimize" &&
@@ -300,11 +306,36 @@ export function OverviewPanel() {
 		return () => ro.disconnect();
 	}, []);
 
-	const smartScanActive = shell.jobs.some(
+	const activeSmartScanJob = shell.jobs.find(
 		(j) =>
 			j.kind === "smart_scan" &&
-			(j.status === "running" || j.status === "queued"),
+			(j.status === "running" ||
+				j.status === "queued" ||
+				j.status === "waiting-for-lock" ||
+				j.status === "cancelling"),
 	);
+	const smartScanActive = Boolean(activeSmartScanJob);
+	const smartScanPct = activeSmartScanJob?.progressPct ?? 0;
+
+	useEffect(() => {
+		if (smartScanActive) {
+			wasSmartScanningRef.current = true;
+			return;
+		}
+		if (!wasSmartScanningRef.current) return;
+		wasSmartScanningRef.current = false;
+		const latestSucceeded = shell.jobs.find(
+			(j) => j.kind === "smart_scan" && j.status === "succeeded",
+		);
+		if (
+			latestSucceeded &&
+			reconciledSmartScanIdRef.current !== latestSucceeded.id
+		) {
+			reconciledSmartScanIdRef.current = latestSucceeded.id;
+			mosaicRef.current?.emitRipple();
+			void loadOverviewData();
+		}
+	}, [loadOverviewData, shell.jobs, smartScanActive]);
 
 	const activeOneTapJob = shell.jobs.find(
 		(j) =>
@@ -362,7 +393,7 @@ export function OverviewPanel() {
 			handleDismissCompleting();
 			return;
 		}
-		if (oneTap.phase !== "idle" || activeOneTapJob) return;
+		if (smartScanActive || oneTap.phase !== "idle" || activeOneTapJob) return;
 
 		dispatchOneTap({
 			type: "START",
@@ -382,6 +413,7 @@ export function OverviewPanel() {
 		handleDismissCompleting,
 		oneTap.phase,
 		shell,
+		smartScanActive,
 	]);
 
 	const handleCancelOneTap = useCallback(() => {
@@ -391,6 +423,13 @@ export function OverviewPanel() {
 		});
 	}, [activeOneTapJob, shell]);
 
+	const handleCancelSmartScan = useCallback(() => {
+		if (!activeSmartScanJob) return;
+		void rpc.request.cancelJob({ jobId: activeSmartScanJob.id }).then((res) => {
+			if (!res.ok) shell.reportRpcError(res.error);
+		});
+	}, [activeSmartScanJob, shell]);
+
 	const handleChargePulse = useCallback(() => {
 		mosaicRef.current?.emitRipple();
 	}, []);
@@ -398,7 +437,9 @@ export function OverviewPanel() {
 	const optimizePhase = oneTap.phase;
 	const oneTapReport = oneTap.report;
 	const completionBanner = oneTap.completionBanner;
-	const isFocusMode = optimizePhase !== "idle";
+	const isOneTapFocus = optimizePhase !== "idle";
+	const isSmartScanFocus = smartScanActive && !isOneTapFocus;
+	const isFocusMode = isOneTapFocus || isSmartScanFocus;
 	const activeDiameterPx = isFocusMode
 		? OPTIMIZE_CHARGING_DIAMETER_PX
 		: OPTIMIZE_CIRCLE_DIAMETER_PX;
@@ -440,10 +481,16 @@ export function OverviewPanel() {
 		{
 			id: "storage",
 			label: "Free Storage",
-			value: summary ? formatBytes(summary.diskFreeBytes) : "Not scanned yet",
+			value: summary
+				? formatBytes(summary.diskFreeBytes)
+				: smartScanActive
+					? "Scanning..."
+					: "Not scanned yet",
 			meta: summary
 				? `of ${formatBytes(summary.diskTotalBytes)} total`
-				: "Main drive space",
+				: smartScanActive
+					? "Measuring drive space"
+					: "Main drive space",
 			icon: NAV_ICON_BY_ID.storage,
 			targetTab: "storage",
 		},
@@ -460,10 +507,18 @@ export function OverviewPanel() {
 		{
 			id: "health",
 			label: "System Health",
-			value: summary ? summary.status : loading ? "Checking..." : "Ready",
+			value: summary
+				? summary.status
+				: loading || smartScanActive
+					? "Checking..."
+					: "Ready",
 			meta: summary
-				? `Checked ${formatTimestamp(summary.scannedAt)}`
-				: "Run Smart Scan to check health",
+				? smartScanActive
+					? `Checked ${formatTimestamp(summary.scannedAt)} · Refreshing...`
+					: `Checked ${formatTimestamp(summary.scannedAt)}`
+				: smartScanActive
+					? "Smart System Scan in progress"
+					: "Run Smart Scan to check health",
 			icon: NAV_ICON_BY_ID.telemetry,
 			statusTone: summary ? statusTone : undefined,
 			targetTab: "telemetry",
@@ -560,6 +615,24 @@ export function OverviewPanel() {
 		optimizePhase === "completing" ? 100 : (oneTapReport?.progressPct ?? 0);
 	const isCommitGuarded = activeOneTapJob?.cancelMode === "commit-guarded";
 	const isCancelling = activeOneTapJob?.status === "cancelling";
+	const smartScanActivityLine = useMemo(() => {
+		if (!activeSmartScanJob) return "Scanning system...";
+		if (activeSmartScanJob.status === "waiting-for-lock") {
+			return "Waiting for package manager lock...";
+		}
+		if (activeSmartScanJob.status === "queued") {
+			return "Preparing Smart System Scan...";
+		}
+		const logs = shell.jobLogsById[activeSmartScanJob.id];
+		if (logs && logs.length > 0) {
+			for (let i = logs.length - 1; i >= 0; i -= 1) {
+				const line = logs[i]?.line.trim();
+				if (line) return line;
+			}
+		}
+		return "Scanning disk, caches, updates, and system health...";
+	}, [activeSmartScanJob, shell.jobLogsById]);
+
 	const liveActivityLine = useMemo(() => {
 		const jobId = activeOneTapJob?.id ?? oneTapReport?.jobId;
 		const logs = jobId ? shell.jobLogsById[jobId] : undefined;
@@ -587,6 +660,7 @@ export function OverviewPanel() {
 										label: "Start One-Tap Optimization",
 										icon: <Zap className="h-3.5 w-3.5" />,
 										tone: "accent" as const,
+										disabled: smartScanActive,
 										onSelect: handleOptimizeClick,
 									},
 								]
@@ -721,7 +795,8 @@ export function OverviewPanel() {
 							<OptimizePowerButton
 								diameterPx={activeDiameterPx}
 								phase={optimizePhase}
-								progressPct={displayedPct}
+								smartScanning={isSmartScanFocus}
+								progressPct={isSmartScanFocus ? smartScanPct : displayedPct}
 								onClick={handleOptimizeClick}
 								onChargePulse={handleChargePulse}
 								onContextMenu={(e) =>
@@ -735,6 +810,7 @@ export function OverviewPanel() {
 															label: "Start One-Tap Optimization",
 															icon: <Zap className="h-3.5 w-3.5" />,
 															tone: "accent" as const,
+															disabled: smartScanActive,
 															onSelect: handleOptimizeClick,
 														},
 													]
@@ -775,7 +851,7 @@ export function OverviewPanel() {
 							/>
 
 							<AnimatePresence>
-								{isFocusMode && (
+								{isOneTapFocus && (
 									<motion.div
 										key="optimize-focus-hud"
 										initial={{ opacity: 0, y: 6 }}
@@ -877,6 +953,57 @@ export function OverviewPanel() {
 												)}
 											</div>
 										)}
+									</motion.div>
+								)}
+								{isSmartScanFocus && (
+									<motion.div
+										key="smart-scan-focus-hud"
+										initial={{ opacity: 0, y: 6 }}
+										animate={{ opacity: 1, y: 0 }}
+										exit={{ opacity: 0, y: 4 }}
+										transition={{ duration: reduced ? 0.06 : 0.2 }}
+										className="absolute top-full mt-4 flex w-[380px] max-w-[92vw] flex-col items-center gap-3"
+									>
+										<div className="flex items-center gap-2 font-mono text-xs font-medium tracking-[0.06em] uppercase text-[var(--accent-prune)]">
+											<span>Smart System Scan</span>
+											<span className="tabular font-semibold">
+												<PruneNumberFlow value={smartScanPct} suffix="%" />
+											</span>
+										</div>
+
+										<div className="w-full rounded-[var(--radius-card)] border border-[var(--border-default)] bg-[var(--surface-panel)]/95 px-3.5 py-2.5 shadow-sm">
+											<div className="flex items-center gap-2 font-mono text-xs text-[var(--ink-muted)]">
+												<Terminal className="h-3 w-3 shrink-0 text-[var(--accent-prune)]" />
+												<span
+													className="truncate"
+													title={smartScanActivityLine}
+												>
+													{smartScanActivityLine}
+												</span>
+											</div>
+
+											{activeSmartScanJob && (
+												<div className="mt-2 flex items-center justify-between border-t border-[var(--border-subtle)] pt-2">
+													<span className="text-xs text-[var(--ink-muted)]">
+														{activeSmartScanJob.status === "cancelling"
+															? "Stopping safely..."
+															: "Read-only system check"}
+													</span>
+													<Button
+														size="sm"
+														variant="ghost"
+														disabled={
+															activeSmartScanJob.status === "cancelling"
+														}
+														onClick={handleCancelSmartScan}
+													>
+														{activeSmartScanJob.status === "cancelling"
+															? "Stopping..."
+															: "Cancel"}
+													</Button>
+												</div>
+											)}
+										</div>
 									</motion.div>
 								)}
 							</AnimatePresence>

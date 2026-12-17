@@ -1,3 +1,4 @@
+import { Search } from "lucide-react";
 import { AnimatePresence, motion } from "motion/react";
 import { useEffect, useId, useState } from "react";
 import {
@@ -13,6 +14,7 @@ export type OptimizeButtonPhase =
 export interface OptimizePowerButtonProps {
 	diameterPx?: number;
 	phase?: OptimizeButtonPhase;
+	smartScanning?: boolean;
 	progressPct?: number;
 	onClick: () => void;
 	onChargePulse?: () => void;
@@ -52,6 +54,7 @@ const CHARGE_CYCLE_SEC = 1.5;
 export function OptimizePowerButton({
 	diameterPx = 86,
 	phase = "idle",
+	smartScanning = false,
 	progressPct = 0,
 	onClick,
 	onChargePulse,
@@ -68,7 +71,8 @@ export function OptimizePowerButton({
 	const isScanning = phase === "scanning";
 	const isOptimizing = phase === "optimizing";
 	const isCompleting = phase === "completing";
-	const isBusy = isScanning || isOptimizing || isCompleting;
+	const isSmartScanning = phase === "idle" && smartScanning;
+	const isBusy = isScanning || isOptimizing || isCompleting || isSmartScanning;
 
 	const clampedPct = Math.max(0, Math.min(100, progressPct));
 	const progressFraction = isCompleting ? 1 : clampedPct / 100;
@@ -100,24 +104,27 @@ export function OptimizePowerButton({
 		? `${SCAN_SEGMENT.toFixed(2)} ${SCAN_GAP}`
 		: undefined;
 
-	const baseRingOpacity = isOptimizing
-		? 0.18
-		: isCompleting
-			? 0.22
-			: hovered || isScanning
-				? 0.98
-				: 0.78;
+	const baseRingOpacity =
+		isOptimizing || isSmartScanning
+			? 0.18
+			: isCompleting
+				? 0.22
+				: hovered || isScanning
+					? 0.98
+					: 0.78;
 
-	const showDeterminateArc = isOptimizing || isCompleting;
+	const showDeterminateArc = isOptimizing || isCompleting || isSmartScanning;
 	const determinateOpacity = isCompleting || clampedPct > 0 ? 0.98 : 0;
 
-	const tooltipLabel = isScanning
-		? "Scanning & diagnosing system..."
-		: isOptimizing
-			? `Optimizing system (${Math.round(clampedPct)}%)`
-			: isCompleting
-				? "Optimization complete (click to view dashboard)"
-				: "One-tap System Optimization";
+	const tooltipLabel = isSmartScanning
+		? `Smart System Scan (${Math.round(clampedPct)}%)`
+		: isScanning
+			? "Scanning & diagnosing system..."
+			: isOptimizing
+				? `Optimizing system (${Math.round(clampedPct)}%)`
+				: isCompleting
+					? "Optimization complete (click to view dashboard)"
+					: "One-tap System Optimization";
 
 	return (
 		<motion.div
@@ -135,13 +142,13 @@ export function OptimizePowerButton({
 					<motion.button
 						type="button"
 						aria-label={tooltipLabel}
-						aria-busy={isScanning || isOptimizing}
+						aria-busy={isScanning || isOptimizing || isSmartScanning}
 						onClick={onClick}
 						onContextMenu={onContextMenu}
 						onHoverStart={() => setHovered(true)}
 						onHoverEnd={() => setHovered(false)}
 						whileTap={
-							reduced || isScanning || isOptimizing
+							reduced || isScanning || isOptimizing || isSmartScanning
 								? undefined
 								: { scale: 0.94 }
 						}
@@ -161,7 +168,7 @@ export function OptimizePowerButton({
 						}
 						className="group relative flex h-full w-full cursor-pointer items-center justify-center rounded-full bg-transparent text-[var(--accent-prune)] focus-visible:outline-2 focus-visible:outline-offset-4 focus-visible:outline-[var(--border-focus)]"
 					>
-						{/* Base Ring SVG (solid at idle/hover, 4 rotating arcs while scanning, muted track while optimizing) */}
+						{/* Base Ring SVG (solid at idle/hover, 4 rotating arcs while scanning, muted track while optimizing/smart-scanning) */}
 						<motion.svg
 							viewBox="0 0 100 100"
 							aria-hidden="true"
@@ -202,11 +209,12 @@ export function OptimizePowerButton({
 								animate={{
 									r: ringRadius,
 									strokeWidth: ringStrokeWidth + 4,
-									strokeOpacity: isOptimizing
-										? 0.08
-										: hovered || isBusy
-											? 0.34
-											: 0.16,
+									strokeOpacity:
+										isOptimizing || isSmartScanning
+											? 0.08
+											: hovered || isBusy
+												? 0.34
+												: 0.16,
 								}}
 								transition={
 									reduced
@@ -309,7 +317,7 @@ export function OptimizePowerButton({
 							</svg>
 						)}
 
-						{/* Centered Icon: Thunderbolt (idle/scanning/optimizing) -> Drawn Checkmark (completing) */}
+						{/* Centered Icon: Search (smart-scanning), Thunderbolt (idle/scanning/optimizing), or Checkmark (completing) */}
 						<div className="pointer-events-none relative z-10 flex h-[40%] w-[40%] items-center justify-center">
 							<AnimatePresence mode="wait" initial={false}>
 								{isCompleting ? (
@@ -342,6 +350,23 @@ export function OptimizePowerButton({
 											}}
 										/>
 									</motion.svg>
+								) : isSmartScanning ? (
+									<motion.div
+										key="search"
+										initial={{ opacity: 0, scale: 0.78 }}
+										animate={{ opacity: 1, scale: 1 }}
+										exit={{ opacity: 0, scale: 0.72 }}
+										transition={{
+											duration: reduced ? 0.08 : 0.18,
+											ease: [0.2, 0.8, 0.2, 1],
+										}}
+										className="flex h-full w-full items-center justify-center text-current"
+									>
+										<Search
+											className="h-full w-full stroke-[1.9]"
+											aria-hidden="true"
+										/>
+									</motion.div>
 								) : (
 									<motion.svg
 										key="bolt"
