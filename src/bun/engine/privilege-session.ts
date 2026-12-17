@@ -15,6 +15,7 @@ import type { EngineEventBus } from "./event-bus";
 import type { JobExecutionContext } from "./jobs";
 
 export const MAX_NDJSON_FRAME_BYTES = 65_536;
+export const TERMINATE_SIGKILL_GRACE_MS = 500;
 
 export type HelperScope = "session" | "firmware";
 
@@ -180,7 +181,7 @@ export interface HelperProcessHandle {
 	sendLine(jsonLine: string): void;
 	onFrame(handler: (frame: Record<string, unknown>) => void): void;
 	onExit(handler: (exitCode: number, stderr: string) => void): void;
-	close(): void;
+	close(opts?: { terminate?: boolean }): void;
 }
 
 export type HelperInstallerExecutor = (
@@ -301,6 +302,27 @@ export function createSubprocessTransport(
 			const exitHandlers = new Set<(code: number, stderr: string) => void>();
 			const stderrChunks: string[] = [];
 
+			let exited = false;
+			let closed = false;
+			let terminated = false;
+			let sigkillTimer: ReturnType<typeof setTimeout> | undefined;
+
+			const safeKill = (signal: "SIGTERM" | "SIGKILL") => {
+				try {
+					proc.kill(signal);
+				} catch {
+					// Ignore already-exited / ESRCH / EPERM errors.
+				}
+			};
+
+			void proc.exited.then(() => {
+				exited = true;
+				if (sigkillTimer !== undefined) {
+					clearTimeout(sigkillTimer);
+					sigkillTimer = undefined;
+				}
+			});
+
 			void (async () => {
 				if (!proc.stdout) return;
 				const reader = proc.stdout.getReader();
@@ -350,11 +372,25 @@ export function createSubprocessTransport(
 				onExit(handler) {
 					exitHandlers.add(handler);
 				},
-				close() {
-					try {
-						proc.stdin?.end();
-					} catch {
-						// Ignore already-closed stdin.
+				close(opts?: { terminate?: boolean }) {
+					if (!closed) {
+						closed = true;
+						try {
+							proc.stdin?.end();
+						} catch {
+							// Ignore already-closed stdin.
+						}
+					}
+					if (opts?.terminate && !terminated && !exited) {
+						terminated = true;
+						safeKill("SIGTERM");
+						sigkillTimer = setTimeout(() => {
+							sigkillTimer = undefined;
+							if (!exited) {
+								safeKill("SIGKILL");
+							}
+						}, TERMINATE_SIGKILL_GRACE_MS);
+						sigkillTimer.unref?.();
 					}
 				},
 			};
@@ -853,7 +889,7 @@ export class PrivilegeSessionManager {
 		const cleanupOrphan = (handle: HelperProcessHandle | null) => {
 			if (!handle) return;
 			try {
-				handle.close();
+				handle.close({ terminate: true });
 			} catch {
 				// Ignore close failure on orphaned handle.
 			}
