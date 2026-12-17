@@ -317,42 +317,88 @@ export class FirmwareDriversService {
 			argvPreview: ["fwupdmgr", "update", ...deviceIds, "-y"],
 			run: async (ctx) => {
 				const now = Date.now();
-				await this.privilegeSession.executeForJob("firmware", ctx, {
-					action: "fwupd_update",
-					params: {
-						device_ids: deviceIds,
-						expected_versions: expectedVersions,
-						preview_digest: digest,
-					},
-				});
+				try {
+					const result = await this.privilegeSession.executeForJob(
+						"firmware",
+						ctx,
+						{
+							action: "fwupd_update",
+							params: {
+								device_ids: deviceIds,
+								expected_versions: expectedVersions,
+								preview_digest: digest,
+							},
+						},
+					);
 
-				this.db.recordActionHistory({
-					id: `act_${randomUUID().slice(0, 12)}`,
-					jobId: ctx.jobId,
-					domain: "firmware-drivers",
-					actionType: "fwupd_update",
-					summary: `Applied firmware update(s) for ${deviceIds.length} device(s)`,
-					bytesDelta: 0,
-					rollbackRef: null,
-					inspector: {
-						paths: deviceIds,
-						argv: [
-							"fwupdmgr",
-							"update",
-							...deviceIds,
-							"-y",
-							"--no-reboot-check",
-						],
-						accountingBasis: "repo-reported",
-						timestamp: now,
-						jobId: ctx.jobId,
-					},
-					status: "succeeded",
-					createdAt: now,
-				});
+					const isNoOp =
+						result?.noOp === true ||
+						(result?.noOp !== false && result?.exitCode === 2);
 
-				ctx.setProgress(100);
+					if (isNoOp) {
+						ctx.log(
+							"meta",
+							`No firmware updates applied for ${deviceIds.length} device(s) (no-op)`,
+						);
+					}
+
+					this.recordApplyHistory(ctx.jobId, deviceIds, now, {
+						status: "succeeded",
+						summary: isNoOp
+							? `No firmware updates applied for ${deviceIds.length} device(s) (no-op)`
+							: `Applied firmware update(s) for ${deviceIds.length} device(s)`,
+					});
+
+					ctx.setProgress(100);
+				} catch (err) {
+					const isCancelled =
+						ctx.signal.aborted ||
+						(err instanceof AppError && err.code === "Cancelled") ||
+						(err instanceof Error && err.name === "AbortError");
+					const reason = err instanceof Error ? err.message : String(err);
+
+					try {
+						this.recordApplyHistory(ctx.jobId, deviceIds, now, {
+							status: isCancelled ? "cancelled" : "failed",
+							summary: isCancelled
+								? `Cancelled firmware update(s) for ${deviceIds.length} device(s)`
+								: `Failed firmware update(s) for ${deviceIds.length} device(s): ${reason}`,
+						});
+					} catch {
+						// Best-effort history recording must not mask the original error.
+					}
+					throw err;
+				}
 			},
+		});
+	}
+
+	private recordApplyHistory(
+		jobId: string,
+		deviceIds: string[],
+		timestamp: number,
+		outcome: {
+			status: "succeeded" | "failed" | "cancelled";
+			summary: string;
+		},
+	): void {
+		this.db.recordActionHistory({
+			id: `act_${randomUUID().slice(0, 12)}`,
+			jobId,
+			domain: "firmware-drivers",
+			actionType: "fwupd_update",
+			summary: outcome.summary,
+			bytesDelta: 0,
+			rollbackRef: null,
+			inspector: {
+				paths: deviceIds,
+				argv: ["fwupdmgr", "update", ...deviceIds, "-y", "--no-reboot-check"],
+				accountingBasis: "repo-reported",
+				timestamp,
+				jobId,
+			},
+			status: outcome.status,
+			createdAt: timestamp,
 		});
 	}
 }

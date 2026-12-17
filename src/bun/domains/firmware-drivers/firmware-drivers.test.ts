@@ -202,6 +202,21 @@ describe("FirmwareDriversService & hardware probes", () => {
 		expect(spawnedScope).toBe("firmware");
 		expect(capturedParams?.device_ids).toEqual(["dev_nvme_0"]);
 		expect(db.getJob(job.jobId)?.status).toBe("succeeded");
+		const history = db.getActionHistory();
+		expect(history).toHaveLength(1);
+		expect(history[0]?.jobId).toBe(job.jobId);
+		expect(history[0]?.domain).toBe("firmware-drivers");
+		expect(history[0]?.actionType).toBe("fwupd_update");
+		expect(history[0]?.status).toBe("succeeded");
+		expect(history[0]?.summary).toBe(
+			"No firmware updates applied for 1 device(s) (no-op)",
+		);
+		const logs = db.getJobLogs(job.jobId);
+		expect(
+			logs.some(
+				(l) => l.stream === "meta" && l.line.toLowerCase().includes("no-op"),
+			),
+		).toBe(true);
 	});
 
 	test("throws AcRequired when injected env.sysPowerPath reports battery discharging", () => {
@@ -355,6 +370,15 @@ describe("FirmwareDriversService & hardware probes", () => {
 		await Bun.sleep(60);
 		expect(db.getJob(job.jobId)?.status).toBe("succeeded");
 		expect(capturedDigest).toBe(report1.previewDigest);
+		const history = db.getActionHistory();
+		expect(history).toHaveLength(1);
+		expect(history[0]?.jobId).toBe(job.jobId);
+		expect(history[0]?.domain).toBe("firmware-drivers");
+		expect(history[0]?.actionType).toBe("fwupd_update");
+		expect(history[0]?.status).toBe("succeeded");
+		expect(history[0]?.summary).toBe(
+			"Applied firmware update(s) for 2 device(s)",
+		);
 	});
 
 	test("cancels startCheck and startApply cleanly via supervisor.cancelJob()", async () => {
@@ -445,6 +469,82 @@ describe("FirmwareDriversService & hardware probes", () => {
 		expect(db.getJob(applyJob.jobId)?.status).toBe("cancelled");
 		expect(activeActions).toContain("fwupd_update");
 		expect(cancelledTargets).toHaveLength(2);
-		expect(db.getActionHistory()).toHaveLength(0);
+		const history = db.getActionHistory();
+		expect(history).toHaveLength(1);
+		expect(history[0]?.jobId).toBe(applyJob.jobId);
+		expect(history[0]?.domain).toBe("firmware-drivers");
+		expect(history[0]?.actionType).toBe("fwupd_update");
+		expect(history[0]?.status).toBe("cancelled");
+	});
+
+	test("records failed action_history when fwupd_update returns an error frame", async () => {
+		const transport: HelperTransport = {
+			async spawn(): Promise<HelperProcessHandle> {
+				let frameCb: ((f: Record<string, unknown>) => void) | undefined;
+				setTimeout(() => {
+					frameCb?.({ type: "ready", protocol: 1, mode: "firmware", pid: 903 });
+				}, 5);
+				return {
+					sendLine: (line) => {
+						const req = JSON.parse(line) as {
+							id: string;
+							action: string;
+						};
+						if (req.action === "fwupd_update") {
+							setTimeout(() => {
+								frameCb?.({
+									type: "error",
+									id: req.id,
+									code: "CommandFailed",
+									message: "fwupdmgr failed: checksum mismatch",
+								});
+							}, 5);
+						}
+					},
+					onFrame: (cb) => {
+						frameCb = cb;
+					},
+					onExit: () => {},
+					close: () => {},
+				};
+			},
+		};
+
+		const priv = new PrivilegeSessionManager(bus, transport);
+		priv.configure({
+			helperInstalled: true,
+			helperPath: "/usr/lib/prune/prune-helper-session",
+			polkitAgentDetected: true,
+			leaseTimeout: "10m",
+		});
+
+		const powerDir = join(sandboxDir, "power-ac");
+		writePowerSupply(powerDir, "ac");
+		const svc = new FirmwareDriversService({
+			supervisor,
+			db,
+			runner: createNoopRunner(),
+			privilegeSession: priv,
+			getCapabilities: () => createTestCaps(true),
+			env: {
+				sysPowerPath: powerDir,
+				sysPciPath: join(sandboxDir, "missing-pci"),
+				efiVarsDir: join(sandboxDir, "missing-efivars"),
+			},
+		});
+
+		const job = svc.startApply(["dev_nvme_0"], {
+			expectedVersions: { dev_nvme_0: "2.0" },
+		});
+		await Bun.sleep(60);
+		expect(db.getJob(job.jobId)?.status).toBe("failed");
+		const history = db.getActionHistory();
+		expect(history).toHaveLength(1);
+		expect(history[0]?.jobId).toBe(job.jobId);
+		expect(history[0]?.domain).toBe("firmware-drivers");
+		expect(history[0]?.actionType).toBe("fwupd_update");
+		expect(history[0]?.status).toBe("failed");
+		expect(history[0]?.summary).toContain("Failed");
+		expect(history[0]?.summary).toContain("checksum mismatch");
 	});
 });
