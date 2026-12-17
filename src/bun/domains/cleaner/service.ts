@@ -28,11 +28,18 @@ import {
 	cleanDirectoryContentsUnprivileged,
 	collectCleanerPreview,
 	createDefaultCleanerEnv,
+	measureDirTree,
 } from "./adapters/targets";
 import type { CleanerEnvironment } from "./types";
 
 const CLEANER_PREVIEW_SNAPSHOT_KIND = "cleaner-preview";
 const CLEANER_PREVIEW_SNAPSHOT_ROOT = "system";
+
+function dedupeTargetIds(
+	targetIds: readonly CleanupTargetId[],
+): CleanupTargetId[] {
+	return [...new Set(targetIds)];
+}
 
 /**
  * Selects safe one-tap cleanup targets split into privileged and unprivileged IDs
@@ -85,6 +92,8 @@ export class CleanerService {
 
 	private lastPreview: CleanupPreviewItem[] = [];
 	private lastPreviewHash = "";
+	private previewSeq = 0;
+	private latestCommittedPreviewSeq = 0;
 
 	constructor(deps: {
 		supervisor: JobSupervisor;
@@ -108,6 +117,10 @@ export class CleanerService {
 		signal?: AbortSignal,
 		onProgress?: (message: string) => void,
 	): Promise<CleanupPreviewResult> {
+		if (signal?.aborted) {
+			throw new AppError("Cancelled", "Cleanup preview cancelled");
+		}
+		const seq = ++this.previewSeq;
 		const startedAt = Date.now();
 		const activeTrash = this.db.listTrashItems(false);
 		const activeTrashBytes = activeTrash.reduce((s, i) => s + i.sizeBytes, 0);
@@ -120,6 +133,9 @@ export class CleanerService {
 			signal,
 			onProgress,
 		});
+		if (signal?.aborted) {
+			throw new AppError("Cancelled", "Cleanup preview cancelled");
+		}
 		const previewHash = createHash("sha256")
 			.update(
 				JSON.stringify(
@@ -132,17 +148,20 @@ export class CleanerService {
 			)
 			.digest("hex");
 		const result: CleanupPreviewResult = { items, previewHash };
-		this.lastPreview = items;
-		this.lastPreviewHash = previewHash;
-		const reclaimableBytes = items.reduce((s, i) => s + i.estimatedBytes, 0);
-		this.db.saveScanSnapshot(
-			CLEANER_PREVIEW_SNAPSHOT_KIND,
-			CLEANER_PREVIEW_SNAPSHOT_ROOT,
-			result,
-			0,
-			reclaimableBytes,
-			Date.now() - startedAt,
-		);
+		if (seq > this.latestCommittedPreviewSeq) {
+			this.latestCommittedPreviewSeq = seq;
+			this.lastPreview = items;
+			this.lastPreviewHash = previewHash;
+			const reclaimableBytes = items.reduce((s, i) => s + i.estimatedBytes, 0);
+			this.db.saveScanSnapshot(
+				CLEANER_PREVIEW_SNAPSHOT_KIND,
+				CLEANER_PREVIEW_SNAPSHOT_ROOT,
+				result,
+				0,
+				reclaimableBytes,
+				Date.now() - startedAt,
+			);
+		}
 		return result;
 	}
 
@@ -219,13 +238,14 @@ export class CleanerService {
 		errors: Array<{ targetId: CleanupTargetId; error: unknown }>;
 	}> {
 		const caps = this.getCapabilities();
+		const uniquePrivTargets = dedupeTargetIds(privTargets);
 		const previewItems = opts.previewItems ?? this.getLatestPreview().items;
 		const latestMap = new Map(previewItems.map((p) => [p.id, p]));
 		const applied: CleanupTargetId[] = [];
 		const errors: Array<{ targetId: CleanupTargetId; error: unknown }> = [];
 		let freedBytes = 0;
 
-		for (const pid of privTargets) {
+		for (const pid of uniquePrivTargets) {
 			if (ctx.signal.aborted) {
 				throw new AppError("Cancelled", "Cleanup cancelled");
 			}
@@ -364,16 +384,17 @@ export class CleanerService {
 		freedBytes: number;
 		stagedCount: number;
 	} {
+		const uniqueUnprivTargets = dedupeTargetIds(unprivTargets);
 		const previewItems = opts.previewItems ?? this.getLatestPreview().items;
 		const latestMap = new Map(previewItems.map((p) => [p.id, p]));
 		const applied: CleanupTargetId[] = [];
 		let freedBytes = 0;
 		let stagedCount = 0;
 
-		if (unprivTargets.length > 0) {
+		if (uniqueUnprivTargets.length > 0) {
 			ctx.setPhase("committing", "immediate");
 		}
-		for (const id of unprivTargets) {
+		for (const id of uniqueUnprivTargets) {
 			if (ctx.signal.aborted) {
 				throw new AppError("Cancelled", "Cleanup cancelled");
 			}
@@ -392,6 +413,8 @@ export class CleanerService {
 			} else if (id === "browser_caches") {
 				const defs = getBrowserDefinitions(this.env);
 				const running = detectRunningBrowsers(defs, this.env);
+				let cleanedDirs = 0;
+				let cleanedBytes = 0;
 				for (const def of defs) {
 					if (running.has(def.id)) {
 						ctx.log(
@@ -405,15 +428,19 @@ export class CleanerService {
 							(preview.candidatePaths ?? []).includes(dir) &&
 							existsSync(dir)
 						) {
+							cleanedBytes += measureDirTree(dir).bytes;
 							ctx.log("meta", `Removing ${def.name} cache in ${dir}`);
 							cleanDirectoryContentsUnprivileged(dir, (entryPath) => {
 								ctx.log("meta", `Removing ${entryPath}`);
 							});
+							cleanedDirs += 1;
 						}
 					}
 				}
-				freedBytes += preview.estimatedBytes;
-				applied.push(id);
+				if (cleanedDirs > 0) {
+					freedBytes += cleanedBytes;
+					applied.push(id);
+				}
 			} else if (id === "dev_caches") {
 				for (const dir of preview.candidatePaths ?? []) {
 					cleanDirectoryContentsUnprivileged(dir);
@@ -537,12 +564,13 @@ export class CleanerService {
 		stagedCount: number;
 	}> {
 		ctx.setPhase("preparing", "immediate");
+		const uniqueTargetIds = dedupeTargetIds(targetIds);
 		const previewItems = opts.previewItems ?? this.getLatestPreview().items;
 		const latestMap = new Map(previewItems.map((p) => [p.id, p]));
 		const privTargets: CleanupTargetId[] = [];
 		const unprivTargets: CleanupTargetId[] = [];
 
-		for (const id of targetIds) {
+		for (const id of uniqueTargetIds) {
 			const preview = latestMap.get(id);
 			if (!preview) continue;
 			if (preview.requiresPrivilege) {
@@ -630,7 +658,8 @@ export class CleanerService {
 			confirmLargeCrossFs?: boolean;
 		} = {},
 	): JobSubmitResult {
-		if (targetIds.length === 0) {
+		const uniqueTargetIds = dedupeTargetIds(targetIds);
+		if (uniqueTargetIds.length === 0) {
 			throw new AppError(
 				"ValidationError",
 				"Select at least one cleanup target",
@@ -648,7 +677,7 @@ export class CleanerService {
 			);
 		}
 		const previewMap = new Map(latestPreview.items.map((p) => [p.id, p]));
-		const highFrictionSelected = targetIds.some(
+		const highFrictionSelected = uniqueTargetIds.some(
 			(id) =>
 				id === "xdg_trash" ||
 				id === "prune_staging_trash" ||
@@ -663,23 +692,23 @@ export class CleanerService {
 
 		// Upfront Pre-Flight validation before queuing or mutating any target (EXDEV headroom / >1 GB confirm).
 		this.preflightDownloadsIfSelected(
-			targetIds,
+			uniqueTargetIds,
 			previewMap,
 			opts.confirmLargeCrossFs,
 		);
 
-		const sortedKey = [...targetIds].sort().join(",");
+		const sortedKey = [...uniqueTargetIds].sort().join(",");
 		return this.supervisor.submit({
 			domain: "cleaner",
 			kind: "cleanup_apply",
 			lane: "mutation",
 			lockScope: "pkg-db",
 			dedupeKey: `cleaner:apply:${sortedKey}`,
-			argvPreview: ["prune-clean-apply", ...targetIds],
+			argvPreview: ["prune-clean-apply", ...uniqueTargetIds],
 			run: async (ctx) => {
 				const { applied, stagedCount } = await this.applyTargets(
 					ctx,
-					targetIds,
+					uniqueTargetIds,
 					{
 						confirmLargeCrossFs: opts.confirmLargeCrossFs,
 						previewItems: latestPreview.items,
