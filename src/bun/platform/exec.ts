@@ -1,9 +1,24 @@
+import { AppError } from "#shared/errors.ts";
+
 export interface CommandResult {
 	exitCode: number;
 	stdout: string;
 	stderr: string;
 	cancelled?: boolean;
 	timedOut?: boolean;
+}
+
+/**
+ * Throws `AppError("Cancelled", message)` when `signal?.aborted` or `cancelled` is truthy.
+ */
+export function throwIfAborted(
+	signal?: AbortSignal,
+	cancelled?: boolean,
+	message = "Operation cancelled",
+): void {
+	if (signal?.aborted || cancelled) {
+		throw new AppError("Cancelled", message);
+	}
 }
 
 export interface CommandOptions {

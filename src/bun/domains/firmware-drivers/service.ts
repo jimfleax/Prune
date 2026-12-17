@@ -7,7 +7,7 @@ import type {
 	PrivilegeSessionManager,
 	PruneDatabase,
 } from "#bun/engine/index.ts";
-import type { CommandRunner } from "#bun/platform/exec.ts";
+import { type CommandRunner, throwIfAborted } from "#bun/platform/exec.ts";
 import { probePowerSupply } from "#bun/platform/probes.ts";
 import { AppError } from "#shared/errors.ts";
 import type {
@@ -188,6 +188,7 @@ export class FirmwareDriversService {
 	}
 
 	async probeReportNow(signal?: AbortSignal): Promise<FirmwareAndDriverReport> {
+		throwIfAborted(signal, false, "Firmware/drivers probe cancelled");
 		const caps = this.getCapabilities();
 		const now = Date.now();
 		let firmwareUpdates: FirmwareUpdateItem[] = [];
@@ -197,6 +198,7 @@ export class FirmwareDriversService {
 				timeoutMs: 10_000,
 				signal,
 			});
+			throwIfAborted(signal, res.cancelled, "Firmware/drivers probe cancelled");
 			if (res.exitCode === 0) {
 				firmwareUpdates = parseFwupdUpdatesJson(res.stdout);
 			}
@@ -228,6 +230,7 @@ export class FirmwareDriversService {
 			},
 		};
 
+		throwIfAborted(signal, false, "Firmware/drivers probe cancelled");
 		this.db.saveScanSnapshot(
 			"firmware-report",
 			"system",
@@ -281,6 +284,46 @@ export class FirmwareDriversService {
 				"Select at least one firmware device",
 			);
 		}
+
+		const normalizedIds: string[] = [];
+		for (const rawId of deviceIds) {
+			const id = typeof rawId === "string" ? rawId.trim() : "";
+			if (!id) {
+				throw new AppError(
+					"ValidationError",
+					"Firmware device ID must be a non-empty string",
+				);
+			}
+			normalizedIds.push(id);
+		}
+		const uniqueDeviceIds = [...new Set(normalizedIds)];
+
+		const cached = this.getCachedReport();
+		const resolvedExpectedVersions: Record<string, string> = {};
+		const digestEntries: Array<{ deviceId: string; version: string }> = [];
+		for (const id of uniqueDeviceIds) {
+			const rawProvided =
+				opts.expectedVersions && Object.hasOwn(opts.expectedVersions, id)
+					? opts.expectedVersions[id]
+					: undefined;
+			const provided =
+				typeof rawProvided === "string" ? rawProvided.trim() : "";
+			const version =
+				provided ||
+				cached?.firmwareUpdates
+					.find((u) => u.deviceId === id)
+					?.newVersion.trim() ||
+				"";
+			if (!version) {
+				throw new AppError(
+					"ValidationError",
+					`Missing expected firmware version for device '${id}'`,
+				);
+			}
+			resolvedExpectedVersions[id] = version;
+			digestEntries.push({ deviceId: id, version });
+		}
+
 		if (!probeAcPowerOnline(this.env.sysPowerPath)) {
 			throw new AppError(
 				"AcRequired",
@@ -288,33 +331,16 @@ export class FirmwareDriversService {
 			);
 		}
 
-		const cached = this.getCachedReport();
-		const expectedVersions: Record<string, string> = {
-			...(opts.expectedVersions ?? {}),
-		};
-		for (const id of deviceIds) {
-			if (!expectedVersions[id]) {
-				const found = cached?.firmwareUpdates.find((u) => u.deviceId === id);
-				if (found) expectedVersions[id] = found.newVersion;
-			}
-		}
-
 		const digest =
-			opts.previewDigest ??
-			computeFirmwarePreviewDigest(
-				deviceIds.map((id) => ({
-					deviceId: id,
-					version: expectedVersions[id] ?? "",
-				})),
-			);
+			opts.previewDigest ?? computeFirmwarePreviewDigest(digestEntries);
 
 		return this.supervisor.submit({
 			domain: "firmware-drivers",
 			kind: "firmware_apply",
 			lane: "mutation",
 			lockScope: "fwupd",
-			dedupeKey: `fw:apply:${[...deviceIds].sort().join(",")}`,
-			argvPreview: ["fwupdmgr", "update", ...deviceIds, "-y"],
+			dedupeKey: `fw:apply:${[...uniqueDeviceIds].sort().join(",")}`,
+			argvPreview: ["fwupdmgr", "update", ...uniqueDeviceIds, "-y"],
 			run: async (ctx) => {
 				const now = Date.now();
 				try {
@@ -324,8 +350,8 @@ export class FirmwareDriversService {
 						{
 							action: "fwupd_update",
 							params: {
-								device_ids: deviceIds,
-								expected_versions: expectedVersions,
+								device_ids: uniqueDeviceIds,
+								expected_versions: resolvedExpectedVersions,
 								preview_digest: digest,
 							},
 						},
@@ -338,15 +364,15 @@ export class FirmwareDriversService {
 					if (isNoOp) {
 						ctx.log(
 							"meta",
-							`No firmware updates applied for ${deviceIds.length} device(s) (no-op)`,
+							`No firmware updates applied for ${uniqueDeviceIds.length} device(s) (no-op)`,
 						);
 					}
 
-					this.recordApplyHistory(ctx.jobId, deviceIds, now, {
+					this.recordApplyHistory(ctx.jobId, uniqueDeviceIds, now, {
 						status: "succeeded",
 						summary: isNoOp
-							? `No firmware updates applied for ${deviceIds.length} device(s) (no-op)`
-							: `Applied firmware update(s) for ${deviceIds.length} device(s)`,
+							? `No firmware updates applied for ${uniqueDeviceIds.length} device(s) (no-op)`
+							: `Applied firmware update(s) for ${uniqueDeviceIds.length} device(s)`,
 					});
 
 					ctx.setProgress(100);
@@ -358,11 +384,11 @@ export class FirmwareDriversService {
 					const reason = err instanceof Error ? err.message : String(err);
 
 					try {
-						this.recordApplyHistory(ctx.jobId, deviceIds, now, {
+						this.recordApplyHistory(ctx.jobId, uniqueDeviceIds, now, {
 							status: isCancelled ? "cancelled" : "failed",
 							summary: isCancelled
-								? `Cancelled firmware update(s) for ${deviceIds.length} device(s)`
-								: `Failed firmware update(s) for ${deviceIds.length} device(s): ${reason}`,
+								? `Cancelled firmware update(s) for ${uniqueDeviceIds.length} device(s)`
+								: `Failed firmware update(s) for ${uniqueDeviceIds.length} device(s): ${reason}`,
 						});
 					} catch {
 						// Best-effort history recording must not mask the original error.

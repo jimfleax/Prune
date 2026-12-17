@@ -8,7 +8,11 @@ import type {
 	PrivilegeSessionManager,
 	PruneDatabase,
 } from "#bun/engine/index.ts";
-import type { CommandRunner } from "#bun/platform/exec.ts";
+import {
+	type CommandResult,
+	type CommandRunner,
+	throwIfAborted,
+} from "#bun/platform/exec.ts";
 import { probeOrphanPackages, probePowerSupply } from "#bun/platform/probes.ts";
 import { AppError } from "#shared/errors.ts";
 import type {
@@ -111,11 +115,22 @@ export class UpdatesService {
 		);
 	}
 
+	private async runProbe(
+		argv: string[],
+		timeoutMs: number,
+		signal?: AbortSignal,
+	): Promise<CommandResult> {
+		const res = await this.runner.run(argv, { timeoutMs, signal });
+		throwIfAborted(signal, res.cancelled, "Update check cancelled");
+		return res;
+	}
+
 	async probeSummary(
 		refresh = false,
 		signal?: AbortSignal,
 		onProgress?: (message: string) => void,
 	): Promise<UpdateSummary> {
+		throwIfAborted(signal, false, "Update check cancelled");
 		const caps = this.getCapabilities();
 		const now = Date.now();
 		const items: UpdatePackageItem[] = [];
@@ -133,7 +148,7 @@ export class UpdatesService {
 				? [dnfBin, "check-upgrade", "--refresh", "-q"]
 				: [dnfBin, "check-upgrade", "-q"];
 			argvNotes.push(args.join(" "));
-			const res = await this.runner.run(args, { timeoutMs: 25_000, signal });
+			const res = await this.runProbe(args, 25_000, signal);
 			if (res.exitCode === 100) {
 				items.push(...parseDnfCheckUpgrade(res.stdout));
 			} else if (res.exitCode !== 0) {
@@ -144,9 +159,10 @@ export class UpdatesService {
 		if (caps.packageManagers.includes("apt")) {
 			onProgress?.("Checking apt-get pending upgrades");
 			argvNotes.push("apt-get -s upgrade --with-new-pkgs");
-			const res = await this.runner.run(
+			const res = await this.runProbe(
 				["apt-get", "-s", "upgrade", "--with-new-pkgs"],
-				{ timeoutMs: 15_000, signal },
+				15_000,
+				signal,
 			);
 			if (res.exitCode === 0) {
 				items.push(...parseAptSimulatedUpgrade(res.stdout));
@@ -162,10 +178,7 @@ export class UpdatesService {
 			onProgress?.("Checking pacman updates via checkupdates");
 			// Safe Arch check: NEVER execute pacman -Sy!
 			argvNotes.push("checkupdates");
-			const res = await this.runner.run(["checkupdates"], {
-				timeoutMs: 25_000,
-				signal,
-			});
+			const res = await this.runProbe(["checkupdates"], 25_000, signal);
 			if (res.exitCode === 0) {
 				items.push(...parsePacmanCheckUpdates(res.stdout));
 			} else if (res.exitCode !== 2) {
@@ -176,7 +189,7 @@ export class UpdatesService {
 		if (caps.packageManagers.includes("flatpak")) {
 			onProgress?.("Checking Flatpak system updates");
 			argvNotes.push("flatpak remote-ls --updates --columns=ref,version");
-			const fpRes = await this.runner.run(
+			const fpRes = await this.runProbe(
 				[
 					"flatpak",
 					"remote-ls",
@@ -184,7 +197,8 @@ export class UpdatesService {
 					"--system",
 					"--columns=ref,version",
 				],
-				{ timeoutMs: 20_000, signal },
+				20_000,
+				signal,
 			);
 			if (fpRes.exitCode === 0) {
 				items.push(...parseFlatpakUpdates(fpRes.stdout));
@@ -192,21 +206,20 @@ export class UpdatesService {
 		}
 
 		if (caps.packageManagers.includes("zypper")) {
-			const zRes = await this.runner.run(
+			const zRes = await this.runProbe(
 				["zypper", "--non-interactive", "lu"],
-				{
-					timeoutMs: 20_000,
-					signal,
-				},
+				20_000,
+				signal,
 			);
 			if (zRes.exitCode === 0) items.push(...parseZypperUpdates(zRes.stdout));
 		}
 
 		if (caps.packageManagers.includes("snap")) {
-			const sRes = await this.runner.run(["snap", "refresh", "--list"], {
-				timeoutMs: 15_000,
+			const sRes = await this.runProbe(
+				["snap", "refresh", "--list"],
+				15_000,
 				signal,
-			});
+			);
 			if (sRes.exitCode === 0) items.push(...parseSnapRefreshList(sRes.stdout));
 		}
 
@@ -220,10 +233,11 @@ export class UpdatesService {
 		);
 		if (!rebootRequired && caps.packageManagers.includes("dnf")) {
 			const dnfBin = this.runner.hasBinary("dnf5") ? "dnf5" : "dnf";
-			const nr = await this.runner.run([dnfBin, "needs-restarting", "-r"], {
-				timeoutMs: 5000,
+			const nr = await this.runProbe(
+				[dnfBin, "needs-restarting", "-r"],
+				5000,
 				signal,
-			});
+			);
 			if (nr.exitCode === 1) rebootRequired = true;
 		}
 
@@ -262,6 +276,7 @@ export class UpdatesService {
 			},
 		};
 
+		throwIfAborted(signal, false, "Update check cancelled");
 		this.db.saveScanSnapshot(
 			"updates-summary",
 			"system",
