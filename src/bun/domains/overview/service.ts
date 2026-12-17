@@ -76,7 +76,9 @@ export interface OverviewCleanerPort {
 
 /** Narrow telemetry slice port required by `OverviewService`. */
 export interface OverviewTelemetryPort {
-	getLatestSnapshot(): Promise<Pick<TelemetrySnapshot, "failedUnits">>;
+	getLatestSnapshot(
+		refresh?: boolean,
+	): Promise<Pick<TelemetrySnapshot, "failedUnits">>;
 }
 
 /** Narrow updates slice port required by `OverviewService`. */
@@ -292,9 +294,11 @@ export class OverviewService {
 			refreshUpdates: boolean;
 			signal?: AbortSignal;
 			ctx?: JobExecutionContext;
+			onProbeProgressPct?: (pct: number) => void;
 		},
 	) {
 		const start = Date.now();
+		opts.onProbeProgressPct?.(10);
 		const homePath = this.env.homeDir ?? homedir();
 		const diskProbe = this.env.measureDiskSpace ?? measureDiskSpace;
 		const homeSpace = diskProbe(homePath);
@@ -308,19 +312,34 @@ export class OverviewService {
 		onProbeProgress("Measuring disk usage (/ and ~)");
 
 		const cachedFirmware = this.firmware.getCachedReport();
+		let completedProbes = 0;
+		const trackProbe = async <T>(promise: Promise<T>): Promise<T> => {
+			try {
+				return await promise;
+			} finally {
+				completedProbes += 1;
+				opts.onProbeProgressPct?.(10 + completedProbes * 20);
+			}
+		};
+
 		const [cleanPreview, telemetrySnap, updateSummary, fwReport] =
 			await Promise.all([
-				this.cleaner.runPreviewNow(opts.signal, onProbeProgress),
-				this.telemetry.getLatestSnapshot(),
-				this.updates.probeSummary(
-					opts.refreshUpdates,
-					opts.signal,
-					onProbeProgress,
+				trackProbe(this.cleaner.runPreviewNow(opts.signal, onProbeProgress)),
+				trackProbe(this.telemetry.getLatestSnapshot(true)),
+				trackProbe(
+					this.updates.probeSummary(
+						opts.refreshUpdates,
+						opts.signal,
+						onProbeProgress,
+					),
 				),
-				cachedFirmware
-					? Promise.resolve(cachedFirmware)
-					: this.firmware.probeReportNow(opts.signal),
+				trackProbe(
+					cachedFirmware
+						? Promise.resolve(cachedFirmware)
+						: this.firmware.probeReportNow(opts.signal),
+				),
 			]);
+		opts.onProbeProgressPct?.(95);
 
 		const safeReclaimableBytes = cleanPreview.items
 			.filter((i) => i.tier === "safe" && i.defaultChecked)
@@ -400,7 +419,6 @@ export class OverviewService {
 			run: async (ctx) => {
 				ctx.setPhase("preparing", "immediate");
 				ctx.log("meta", `Starting Smart Scan on ${capabilities.distroName}`);
-				ctx.setProgress(25);
 
 				const { summary } = await this.collectAndSaveOverviewSummary(
 					capabilities,
@@ -409,6 +427,7 @@ export class OverviewService {
 						refreshUpdates: false,
 						signal: ctx.signal,
 						ctx,
+						onProbeProgressPct: (pct) => ctx.setProgress(pct),
 					},
 				);
 

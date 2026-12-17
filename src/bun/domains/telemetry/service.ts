@@ -31,6 +31,8 @@ export class TelemetryService {
 	private readonly runner: CommandRunner;
 	private readonly getCapabilities: () => SystemCapabilities;
 	private readonly fs: TelemetryFs;
+	private readonly now: () => number;
+	private readonly systemdRefreshMs: number;
 
 	private cadence: TelemetryCadence = "background";
 	private timer: ReturnType<typeof setTimeout> | undefined;
@@ -51,6 +53,7 @@ export class TelemetryService {
 	private lastProcs: TelemetrySnapshot["topProcesses"] = [];
 	private lastProcsAt = 0;
 	private lastSystemd: SystemdHealthSummary | null = null;
+	private lastSystemdAt = 0;
 	private lastSnapshot: TelemetrySnapshot | null = null;
 
 	constructor(deps: {
@@ -59,12 +62,16 @@ export class TelemetryService {
 		runner: CommandRunner;
 		getCapabilities: () => SystemCapabilities;
 		fs?: TelemetryFs;
+		now?: () => number;
+		systemdRefreshMs?: number;
 	}) {
 		this.db = deps.db;
 		this.bus = deps.bus;
 		this.runner = deps.runner;
 		this.getCapabilities = deps.getCapabilities;
 		this.fs = deps.fs ?? createNodeTelemetryFs();
+		this.now = deps.now ?? Date.now;
+		this.systemdRefreshMs = deps.systemdRefreshMs ?? 60_000;
 	}
 
 	start(): void {
@@ -95,7 +102,7 @@ export class TelemetryService {
 	}
 
 	async sampleNow(includeSlowProbes = false): Promise<TelemetrySnapshot> {
-		const now = Date.now();
+		const now = this.now();
 		const [
 			statRaw,
 			loadRaw,
@@ -187,13 +194,19 @@ export class TelemetryService {
 			this.lastProcsAt = now;
 		}
 
-		if (includeSlowProbes || !this.lastSystemd) {
+		if (
+			includeSlowProbes ||
+			!this.lastSystemd ||
+			now < this.lastSystemdAt ||
+			now - this.lastSystemdAt >= this.systemdRefreshMs
+		) {
 			const caps = this.getCapabilities();
 			this.lastSystemd = await collectSystemdHealth(
 				this.runner,
 				caps.hasSystemd,
 				caps.hasJournalctl,
 			);
+			this.lastSystemdAt = now;
 		}
 
 		const snapshot: TelemetrySnapshot = {
@@ -241,13 +254,13 @@ export class TelemetryService {
 		return snapshot;
 	}
 
-	async getLatestSnapshot(): Promise<TelemetrySnapshot> {
-		if (this.lastSnapshot) return this.lastSnapshot;
+	async getLatestSnapshot(refresh = false): Promise<TelemetrySnapshot> {
+		if (!refresh && this.lastSnapshot) return this.lastSnapshot;
 		return this.sampleNow(true);
 	}
 
 	getHistory(window: "5m" | "1h" | "24h" | "7d" | "30d"): TelemetrySnapshot[] {
-		const now = Date.now();
+		const now = this.now();
 		const msMap = {
 			"5m": 5 * 60 * 1000,
 			"1h": 60 * 60 * 1000,

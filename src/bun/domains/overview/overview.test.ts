@@ -317,6 +317,36 @@ describe("OverviewService", () => {
 			expect(cached?.diskTotalBytes).toBe(100 * GB);
 		});
 
+		test("startSmartScan emits progressive jobUpdated milestones as probes complete", async () => {
+			const caps = createCaps();
+			const { overview } = buildUnitOverview({ caps });
+			const pcts: number[] = [];
+			bus.attachSink({
+				jobUpdated: (job) => {
+					if (job.kind === "smart_scan") {
+						pcts.push(job.progressPct);
+					}
+				},
+				jobLogBatch: () => {},
+				storageTreeDelta: () => {},
+				telemetryTick: () => {},
+				privilegeStateChanged: () => {},
+				trashUpdated: () => {},
+				oneTapProgress: () => {},
+			});
+
+			const job = overview.startSmartScan(caps);
+			const rec = await waitForJobTerminal(db, job.jobId);
+			expect(rec.status).toBe("succeeded");
+			expect(pcts).toContain(10);
+			expect(pcts).toContain(30);
+			expect(pcts).toContain(50);
+			expect(pcts).toContain(70);
+			expect(pcts).toContain(90);
+			expect(pcts).toContain(95);
+			expect(pcts.at(-1)).toBe(100);
+		});
+
 		test("classifies Action Needed for critical disk space or security updates", async () => {
 			const caps = createCaps();
 			const { overview: diskCrit } = buildUnitOverview({
@@ -418,6 +448,34 @@ describe("OverviewService", () => {
 			expect(summary?.statusReason).toContain("1 pending update(s)");
 			expect(summary?.statusReason).toContain("1 firmware update(s)");
 			expect(summary?.statusReason).toContain("Safe cleanup caches > 1 GB");
+		});
+
+		test("startSmartScan passes refresh=true to telemetry.getLatestSnapshot and reflects updated failedUnitsCount", async () => {
+			const caps = createCaps();
+			const refreshArgs: Array<boolean | undefined> = [];
+			let dynamicFailedUnits = ["cups.service", "nginx.service"];
+			const { overview } = buildUnitOverview({
+				caps,
+				ports: {
+					telemetry: {
+						getLatestSnapshot: async (refresh?: boolean) => {
+							refreshArgs.push(refresh);
+							return { failedUnits: dynamicFailedUnits };
+						},
+					},
+				},
+			});
+
+			const job1 = overview.startSmartScan(caps);
+			await waitForJobTerminal(db, job1.jobId);
+			expect(refreshArgs).toEqual([true]);
+			expect(overview.getCachedOverview()?.failedUnitsCount).toBe(2);
+
+			dynamicFailedUnits = [];
+			const job2 = overview.startSmartScan(caps);
+			await waitForJobTerminal(db, job2.jobId);
+			expect(refreshArgs).toEqual([true, true]);
+			expect(overview.getCachedOverview()?.failedUnitsCount).toBe(0);
 		});
 	});
 

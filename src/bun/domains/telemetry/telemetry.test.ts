@@ -247,4 +247,120 @@ describe("Telemetry probes & TelemetryService", () => {
 		expect(hist.at(-1)?.swapTotalBytes).toBe(2000000 * 1024);
 		expect(hist.at(-1)?.fanMaxRpm).toBe(2450);
 	});
+
+	test("caches systemd health within TTL, refreshes on expiry/clock regression, and bypasses snapshot cache on getLatestSnapshot(true)", async () => {
+		let nowMs = 0;
+		let failedUnits = ["a.service"];
+		let systemctlCalls = 0;
+		let shouldThrow = false;
+
+		const mockFs: TelemetryFs = {
+			listDir: async () => [],
+			readText: async (p) => {
+				if (p === "/proc/stat") return "cpu 100 0 100 800 0 0 0 0\n";
+				if (p === "/proc/loadavg") return "0.10 0.10 0.10 1/100 100\n";
+				if (p === "/proc/meminfo") {
+					return "MemTotal: 16000000 kB\nMemAvailable: 8000000 kB\n";
+				}
+				return null;
+			},
+		};
+
+		const caps: SystemCapabilities = {
+			distroId: "fedora",
+			distroName: "Fedora",
+			distroFamily: "fedora",
+			packageManagers: [],
+			snapshotTools: [],
+			isImmutableOs: false,
+			hasSystemd: true,
+			hasPolkitAgent: false,
+			hasHelperInstalled: false,
+			hasFwupd: false,
+			hasPkexec: false,
+			hasJournalctl: false,
+			hasSensors: false,
+			mounts: [],
+			excludedMounts: [],
+		};
+
+		const runner: CommandRunner = {
+			hasBinary: () => true,
+			async run(argv) {
+				if (argv[0] === "systemctl") {
+					systemctlCalls += 1;
+					if (shouldThrow) {
+						throw new Error("systemctl transient failure");
+					}
+					return {
+						exitCode: 0,
+						stdout: JSON.stringify(failedUnits.map((unit) => ({ unit }))),
+						stderr: "",
+					};
+				}
+				return { exitCode: 1, stdout: "", stderr: "" };
+			},
+			async stream() {
+				return { exitCode: 1, stdout: "", stderr: "" };
+			},
+		};
+
+		const svc = new TelemetryService({
+			db,
+			bus,
+			runner,
+			getCapabilities: () => caps,
+			fs: mockFs,
+			now: () => nowMs,
+			systemdRefreshMs: 60_000,
+		});
+
+		const s0 = await svc.sampleNow(false);
+		expect(s0.failedUnits).toEqual(["a.service"]);
+		expect(systemctlCalls).toBe(1);
+
+		failedUnits = ["b.service"];
+		nowMs = 30_000;
+		const s30 = await svc.sampleNow(false);
+		expect(s30.failedUnits).toEqual(["a.service"]);
+		expect(systemctlCalls).toBe(1);
+
+		nowMs = 60_000;
+		const s60 = await svc.sampleNow(false);
+		expect(s60.failedUnits).toEqual(["b.service"]);
+		expect(systemctlCalls).toBe(2);
+
+		// Clock regression (now < lastSystemdAt) triggers refresh.
+		failedUnits = ["c.service"];
+		nowMs = 50_000;
+		const sRegress = await svc.sampleNow(false);
+		expect(sRegress.failedUnits).toEqual(["c.service"]);
+		expect(systemctlCalls).toBe(3);
+
+		// getLatestSnapshot() returns cached snapshot without invoking runner.
+		failedUnits = [];
+		const cached = await svc.getLatestSnapshot();
+		expect(cached.failedUnits).toEqual(["c.service"]);
+		expect(systemctlCalls).toBe(3);
+
+		// getLatestSnapshot(true) bypasses cache and refreshes systemd health.
+		const refreshed = await svc.getLatestSnapshot(true);
+		expect(refreshed.failedUnits).toEqual([]);
+		expect(systemctlCalls).toBe(4);
+
+		// Transient collectSystemdHealth error must not advance lastSystemdAt.
+		nowMs = 120_000;
+		shouldThrow = true;
+		await expect(svc.getLatestSnapshot(true)).rejects.toThrow(
+			"systemctl transient failure",
+		);
+		shouldThrow = false;
+		failedUnits = ["recovered.service"];
+		const afterError = await svc.sampleNow(false);
+		expect(afterError.failedUnits).toEqual(["recovered.service"]);
+		expect(systemctlCalls).toBe(6);
+
+		// getHistory uses injected clock rather than Date.now().
+		expect(svc.getHistory("5m").length).toBeGreaterThanOrEqual(1);
+	});
 });
