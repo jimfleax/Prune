@@ -543,7 +543,6 @@ def _get_btrfs_space_bytes(
         return None
     free_est: int | None = None
     unallocated: int | None = None
-    in_meta = False
     meta_avail: int | None = None
     for raw in res.stdout.splitlines():
         line = raw.strip()
@@ -556,16 +555,10 @@ def _get_btrfs_space_bytes(
             if m:
                 unallocated = int(m.group(1))
         elif line.startswith("Metadata,"):
-            in_meta = True
             m_size = re.search(r"Size:([0-9]+)", line)
             m_used = re.search(r"Used:([0-9]+)", line)
             if m_size and m_used:
                 meta_avail = max(0, int(m_size.group(1)) - int(m_used.group(1)))
-        elif not line:
-            in_meta = False
-        elif in_meta and unallocated is not None and meta_avail is not None:
-            meta_avail += unallocated
-            in_meta = False
     if free_est is not None and meta_avail is not None:
         return free_est, meta_avail + (unallocated or 0)
     return None

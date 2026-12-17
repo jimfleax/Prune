@@ -711,6 +711,196 @@ class TestPruneHelperCore(unittest.TestCase):
         finally:
             self._cleanup_sandbox(sandbox)
 
+    def test_btrfs_space_guard_rejects_low_metadata_with_device_line(self):
+        ten_gb = 10 * 1024**3
+        stdout = "\n".join([
+            "Overall:",
+            f"    Free (estimated):\t\t{ten_gb}",
+            "    Device unallocated:\t\t157286400",
+            "Metadata,DUP: Size:1073741824, Used:1073741824",
+            "   /dev/sda1\t2147483648",
+            "",
+        ])
+        probe_res = subprocess.CompletedProcess(
+            args=["btrfs"], returncode=0, stdout=stdout, stderr=""
+        )
+        with (
+            mock.patch.object(core, "_check_package_lock"),
+            mock.patch.object(core, "_check_power_gates"),
+            mock.patch.object(core, "_resolve_snapper_subvolume", return_value="/"),
+            mock.patch.object(core, "_get_available_bytes", return_value=ten_gb),
+            mock.patch.object(core, "_which", return_value="/usr/bin/btrfs"),
+            mock.patch.object(core, "_run_interruptible_probe", return_value=probe_res),
+            self.assertRaises(core.HelperValidationError) as ctx,
+        ):
+            core.verify_preparing_gates(
+                "snapshot_create_pre", {"tool": "snapper", "config": "root"}
+            )
+        self.assertEqual(ctx.exception.code, "LowSpace")
+
+    def test_btrfs_space_guard_metadata_boundary_exact_vs_minus_one(self):
+        ten_gb = 10 * 1024**3
+
+        def run_gate(used_bytes: int) -> None:
+            stdout = "\n".join([
+                "Overall:",
+                f"    Free (estimated):\t\t{ten_gb}",
+                "    Device unallocated:\t\t157286400",
+                f"Metadata,DUP: Size:1073741824, Used:{used_bytes}",
+                "   /dev/sda1\t2147483648",
+                "",
+            ])
+            probe_res = subprocess.CompletedProcess(
+                args=["btrfs"], returncode=0, stdout=stdout, stderr=""
+            )
+            with (
+                mock.patch.object(core, "_check_package_lock"),
+                mock.patch.object(core, "_check_power_gates"),
+                mock.patch.object(core, "_resolve_snapper_subvolume", return_value="/"),
+                mock.patch.object(core, "_get_available_bytes", return_value=ten_gb),
+                mock.patch.object(core, "_which", return_value="/usr/bin/btrfs"),
+                mock.patch.object(core, "_run_interruptible_probe", return_value=probe_res),
+            ):
+                core.verify_preparing_gates(
+                    "snapshot_create_pre", {"tool": "snapper", "config": "root"}
+                )
+
+        # 150 MB unallocated + 106 MB free (1073741824 - 962592768) == 256 MB exact -> pass
+        run_gate(962592768)
+
+        # 150 MB unallocated + (106 MB - 1 B) free == 256 MB - 1 B -> LowSpace
+        with self.assertRaises(core.HelperValidationError) as ctx:
+            run_gate(962592769)
+        self.assertEqual(ctx.exception.code, "LowSpace")
+
+    def test_get_btrfs_space_bytes_variants_and_errors(self):
+        free_est = 12 * 1024**3
+        unalloc = 157286400
+        meta_size = 1073741824
+        meta_used = 1000000000
+        expected_meta = (meta_size - meta_used) + unalloc
+
+        variants = [
+            # (1) Multi-line with device line under Metadata,DUP:
+            "\n".join([
+                f"    Free (estimated):\t\t{free_est}",
+                f"    Device unallocated:\t\t{unalloc}",
+                f"Metadata,DUP: Size:{meta_size}, Used:{meta_used}",
+                "   /dev/sda1\t2147483648",
+                "   /dev/sdb1\t2147483648",
+            ]),
+            # (2) Metadata,single: at EOF with no device line
+            "\n".join([
+                f"    Free (estimated):\t\t{free_est}",
+                f"    Device unallocated:\t\t{unalloc}",
+                f"Metadata,single: Size:{meta_size}, Used:{meta_used}",
+            ]),
+            # (3) Metadata, before Device unallocated:
+            "\n".join([
+                f"Metadata,DUP: Size:{meta_size}, Used:{meta_used}",
+                "   /dev/sda1\t2147483648",
+                f"    Free (estimated):\t\t{free_est}",
+                f"    Device unallocated:\t\t{unalloc}",
+            ]),
+        ]
+        for stdout in variants:
+            probe_res = subprocess.CompletedProcess(
+                args=["btrfs"], returncode=0, stdout=stdout, stderr=""
+            )
+            with (
+                mock.patch.object(core, "_which", return_value="/usr/bin/btrfs"),
+                mock.patch.object(core, "_run_interruptible_probe", return_value=probe_res),
+            ):
+                self.assertEqual(
+                    core._get_btrfs_space_bytes("/mnt"),
+                    (free_est, expected_meta),
+                )
+
+        # (4) No Device unallocated: line -> unallocated defaults to 0
+        no_unalloc_out = "\n".join([
+            f"    Free (estimated):\t\t{free_est}",
+            f"Metadata,DUP: Size:{meta_size}, Used:{meta_used}",
+            "   /dev/sda1\t2147483648",
+        ])
+        with (
+            mock.patch.object(core, "_which", return_value="/usr/bin/btrfs"),
+            mock.patch.object(
+                core,
+                "_run_interruptible_probe",
+                return_value=subprocess.CompletedProcess(
+                    args=["btrfs"], returncode=0, stdout=no_unalloc_out, stderr=""
+                ),
+            ),
+        ):
+            self.assertEqual(
+                core._get_btrfs_space_bytes("/mnt"),
+                (free_est, meta_size - meta_used),
+            )
+
+        # Clamps negative (Used > Size) allocated metadata free to 0
+        overused_out = "\n".join([
+            f"    Free (estimated):\t\t{free_est}",
+            f"    Device unallocated:\t\t{unalloc}",
+            "Metadata,DUP: Size:1000, Used:2000",
+            "   /dev/sda1\t2147483648",
+        ])
+        with (
+            mock.patch.object(core, "_which", return_value="/usr/bin/btrfs"),
+            mock.patch.object(
+                core,
+                "_run_interruptible_probe",
+                return_value=subprocess.CompletedProcess(
+                    args=["btrfs"], returncode=0, stdout=overused_out, stderr=""
+                ),
+            ),
+        ):
+            self.assertEqual(core._get_btrfs_space_bytes("/mnt"), (free_est, unalloc))
+
+        # Missing btrfs binary, non-zero exit, missing fields -> None
+        with mock.patch.object(core, "_which", return_value=None):
+            self.assertIsNone(core._get_btrfs_space_bytes("/mnt"))
+
+        with (
+            mock.patch.object(core, "_which", return_value="/usr/bin/btrfs"),
+            mock.patch.object(
+                core,
+                "_run_interruptible_probe",
+                return_value=subprocess.CompletedProcess(
+                    args=["btrfs"], returncode=1, stdout="", stderr="err"
+                ),
+            ),
+        ):
+            self.assertIsNone(core._get_btrfs_space_bytes("/mnt"))
+
+        for bad_out in (
+            f"    Free (estimated):\t\t{free_est}\n",
+            f"Metadata,DUP: Size:{meta_size}, Used:{meta_used}\n",
+        ):
+            with (
+                mock.patch.object(core, "_which", return_value="/usr/bin/btrfs"),
+                mock.patch.object(
+                    core,
+                    "_run_interruptible_probe",
+                    return_value=subprocess.CompletedProcess(
+                        args=["btrfs"], returncode=0, stdout=bad_out, stderr=""
+                    ),
+                ),
+            ):
+                self.assertIsNone(core._get_btrfs_space_bytes("/mnt"))
+
+        # Propagates Cancelled from _run_interruptible_probe
+        with (
+            mock.patch.object(core, "_which", return_value="/usr/bin/btrfs"),
+            mock.patch.object(
+                core,
+                "_run_interruptible_probe",
+                side_effect=core.HelperValidationError("Cancelled", "cancelled"),
+            ),
+            self.assertRaises(core.HelperValidationError) as cancel_ctx,
+        ):
+            core._get_btrfs_space_bytes("/mnt")
+        self.assertEqual(cancel_ctx.exception.code, "Cancelled")
+
 
 if __name__ == "__main__":
     unittest.main()
