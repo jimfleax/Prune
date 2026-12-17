@@ -54,6 +54,23 @@ const MIGRATIONS: Array<{ version: string; sql: string }> = [
 	},
 ];
 
+const DAY_MS = 86_400_000;
+
+export function resolveTrashRetentionMs(
+	setting: SettingsDto["trashAutoPurge"],
+): number | null {
+	switch (setting) {
+		case "off":
+			return null;
+		case "14d":
+			return 14 * DAY_MS;
+		case "30d":
+			return 30 * DAY_MS;
+		case "90d":
+			return 90 * DAY_MS;
+	}
+}
+
 export function resolvePruneDataDir(): string {
 	const xdgData = process.env.XDG_DATA_HOME?.trim();
 	const base =
@@ -189,6 +206,16 @@ export class PruneDatabase {
 		const tx = this.db.transaction(() => {
 			for (const [key, value] of Object.entries(next)) {
 				stmt.run(key, JSON.stringify(value), now);
+			}
+			if (patch.trashAutoPurge !== undefined) {
+				const retentionMs = resolveTrashRetentionMs(next.trashAutoPurge);
+				this.db
+					.query(
+						`UPDATE trash_items
+						 SET expires_at = CASE WHEN ? IS NULL THEN 0 ELSE created_at + ? END
+						 WHERE status IN ('staging', 'copied', 'staged')`,
+					)
+					.run(retentionMs, retentionMs);
 			}
 		});
 		tx();
@@ -880,8 +907,8 @@ export class PruneDatabase {
 		};
 	}
 
-	compactDatabase(): DatabaseMaintenanceStats {
-		this.pruneRetention();
+	compactDatabase(now: number = Date.now()): DatabaseMaintenanceStats {
+		this.pruneRetention(now);
 		this.db.exec("PRAGMA wal_checkpoint(TRUNCATE);");
 		this.db.exec("PRAGMA incremental_vacuum(200);");
 		safeChmod(this.dbPath, 0o600);

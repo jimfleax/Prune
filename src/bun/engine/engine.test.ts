@@ -1,8 +1,10 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import {
+	cpSync,
 	existsSync,
 	mkdirSync,
 	mkdtempSync,
+	renameSync,
 	rmSync,
 	statSync,
 	writeFileSync,
@@ -10,7 +12,7 @@ import {
 import { join } from "node:path";
 import { AppError } from "#shared/errors.ts";
 import type { JobLogBatchEvent } from "#shared/schemas/system.ts";
-import { PruneDatabase } from "./db";
+import { PruneDatabase, resolveTrashRetentionMs } from "./db";
 import { EngineEventBus } from "./event-bus";
 import { acquireInstanceLock } from "./instance-lock";
 import { JobSupervisor } from "./jobs";
@@ -938,6 +940,667 @@ describe("PruneDatabase & JobSupervisor", () => {
 			);
 			expect(byId.get(itemA.id)).toBe("restored");
 			expect(byId.get(itemB.id)).toBe("purged");
+		} finally {
+			if (origXdgDataHome === undefined) {
+				delete process.env.XDG_DATA_HOME;
+			} else {
+				process.env.XDG_DATA_HOME = origXdgDataHome;
+			}
+		}
+	});
+
+	test("resolveTrashRetentionMs, stagePaths expiresAt, and updateSettings recomputes active expires_at without purging", () => {
+		expect(resolveTrashRetentionMs("off")).toBeNull();
+		expect(resolveTrashRetentionMs("14d")).toBe(14 * 86_400_000);
+		expect(resolveTrashRetentionMs("30d")).toBe(30 * 86_400_000);
+		expect(resolveTrashRetentionMs("90d")).toBe(90 * 86_400_000);
+
+		const origXdgDataHome = process.env.XDG_DATA_HOME;
+		process.env.XDG_DATA_HOME = join(sandboxDir, "xdg-data");
+
+		try {
+			const fixedNow = 1_700_000_000_000;
+			const bus = new EngineEventBus();
+			const trashService = new TrashService(db, bus, { now: () => fixedNow });
+
+			db.insertJob({
+				id: "job_ret_1",
+				domain: "storage",
+				kind: "trash_stage",
+				lane: "mutation",
+				status: "succeeded",
+				cancelMode: "immediate",
+				progressPct: 100,
+				argvPreview: [],
+				createdAt: fixedNow,
+			});
+
+			// Default setting is 'off' -> expiresAt = 0
+			const fileOff = join(sandboxDir, "off.txt");
+			writeFileSync(fileOff, "off");
+			const resOff = trashService.stagePaths("job_ret_1", "storage", [fileOff]);
+			expect(resOff.stagedItems[0]?.expiresAt).toBe(0);
+
+			// Seed an already-resolved item to verify updateSettings only updates active rows
+			const resolvedStagedPath = join(sandboxDir, "resolved-staged");
+			writeFileSync(resolvedStagedPath, "done");
+			db.insertTrashItem({
+				id: "tr_resolved",
+				jobId: "job_ret_1",
+				originalPath: join(sandboxDir, "resolved-orig"),
+				stagedPath: resolvedStagedPath,
+				sizeBytes: 4,
+				isDir: false,
+				status: "restored",
+				createdAt: fixedNow - 20 * 86_400_000,
+				expiresAt: 12345,
+			});
+
+			// Switch to '90d' -> new staged item gets now + 90d, and existing active items recompute from created_at
+			db.updateSettings({ trashAutoPurge: "90d" });
+			const file90 = join(sandboxDir, "90d.txt");
+			writeFileSync(file90, "ninety");
+			const res90 = trashService.stagePaths("job_ret_1", "storage", [file90]);
+			expect(res90.stagedItems[0]?.expiresAt).toBe(fixedNow + 90 * 86_400_000);
+
+			const activeOffAfter90 = db
+				.listTrashItems(true)
+				.find((i) => i.id === resOff.stagedItems[0]?.id);
+			expect(activeOffAfter90?.expiresAt).toBe(fixedNow + 90 * 86_400_000);
+
+			// Switch to '14d' -> recomputes active staged items to createdAt + 14d without purging immediately
+			db.updateSettings({ trashAutoPurge: "14d" });
+			const file14 = join(sandboxDir, "14d.txt");
+			writeFileSync(file14, "fourteen");
+			const res14 = trashService.stagePaths("job_ret_1", "storage", [file14]);
+			expect(res14.stagedItems[0]?.expiresAt).toBe(fixedNow + 14 * 86_400_000);
+
+			const after14 = new Map(db.listTrashItems(true).map((i) => [i.id, i]));
+			expect(after14.get(resOff.stagedItems[0]?.id ?? "")?.status).toBe(
+				"staged",
+			);
+			expect(after14.get(resOff.stagedItems[0]?.id ?? "")?.expiresAt).toBe(
+				fixedNow + 14 * 86_400_000,
+			);
+			expect(after14.get(res90.stagedItems[0]?.id ?? "")?.expiresAt).toBe(
+				fixedNow + 14 * 86_400_000,
+			);
+			expect(after14.get("tr_resolved")?.expiresAt).toBe(12345);
+
+			// Switch back to 'off' -> active expires_at reset to 0
+			db.updateSettings({ trashAutoPurge: "off" });
+			const afterOff = db
+				.listTrashItems(true)
+				.find((i) => i.id === res14.stagedItems[0]?.id);
+			expect(afterOff?.expiresAt).toBe(0);
+		} finally {
+			if (origXdgDataHome === undefined) {
+				delete process.env.XDG_DATA_HOME;
+			} else {
+				process.env.XDG_DATA_HOME = origXdgDataHome;
+			}
+		}
+	});
+
+	test("TrashService.purgeExpired respects 'off', purges only expired 'staged' items, records null-jobId history, and emits trashUpdated", () => {
+		const bus = new EngineEventBus();
+		const trashUpdates: Array<{ pendingCount: number; totalBytes: number }> =
+			[];
+		bus.attachSink({
+			jobUpdated: () => {},
+			jobLogBatch: () => {},
+			storageTreeDelta: () => {},
+			telemetryTick: () => {},
+			privilegeStateChanged: () => {},
+			trashUpdated: (payload) => trashUpdates.push(payload),
+			oneTapProgress: () => {},
+		});
+
+		const baseNow = 1_700_000_000_000;
+		const trashService = new TrashService(db, bus, { now: () => baseNow });
+
+		db.insertJob({
+			id: "job_purge_exp",
+			domain: "cleaner",
+			kind: "trash_stage",
+			lane: "mutation",
+			status: "succeeded",
+			cancelMode: "immediate",
+			progressPct: 100,
+			argvPreview: [],
+			createdAt: baseNow - 20 * 86_400_000,
+		});
+
+		const stagedExpiredByExp = join(sandboxDir, "exp-by-expiresAt");
+		const stagedExpiredByCreated = join(sandboxDir, "exp-by-createdAt");
+		const stagedFresh = join(sandboxDir, "fresh-staged");
+		const stagingOld = join(sandboxDir, "staging-old");
+		writeFileSync(stagedExpiredByExp, "old-1");
+		writeFileSync(stagedExpiredByCreated, "old-2");
+		writeFileSync(stagedFresh, "fresh");
+		writeFileSync(stagingOld, "staging");
+
+		db.insertTrashItem({
+			id: "tr_exp_1",
+			jobId: "job_purge_exp",
+			originalPath: join(sandboxDir, "orig-exp-1"),
+			stagedPath: stagedExpiredByExp,
+			sizeBytes: 100,
+			isDir: false,
+			status: "staged",
+			createdAt: baseNow - 5 * 86_400_000,
+			expiresAt: baseNow - 1,
+		});
+		db.insertTrashItem({
+			id: "tr_exp_2",
+			jobId: "job_purge_exp",
+			originalPath: join(sandboxDir, "orig-exp-2"),
+			stagedPath: stagedExpiredByCreated,
+			sizeBytes: 250,
+			isDir: false,
+			status: "staged",
+			createdAt: baseNow - 15 * 86_400_000,
+			expiresAt: 0,
+		});
+		db.insertTrashItem({
+			id: "tr_fresh",
+			jobId: "job_purge_exp",
+			originalPath: join(sandboxDir, "orig-fresh"),
+			stagedPath: stagedFresh,
+			sizeBytes: 400,
+			isDir: false,
+			status: "staged",
+			createdAt: baseNow - 2 * 86_400_000,
+			expiresAt: baseNow + 12 * 86_400_000,
+		});
+		db.insertTrashItem({
+			id: "tr_staging",
+			jobId: "job_purge_exp",
+			originalPath: join(sandboxDir, "orig-staging"),
+			stagedPath: stagingOld,
+			sizeBytes: 50,
+			isDir: false,
+			status: "staging",
+			createdAt: baseNow - 20 * 86_400_000,
+			expiresAt: baseNow - 10,
+		});
+
+		// Under 'off', purgeExpired is a strict no-op even with past expiresAt
+		expect(trashService.purgeExpired(baseNow)).toEqual({
+			purgedCount: 0,
+			purgedBytes: 0,
+		});
+		expect(existsSync(stagedExpiredByExp)).toBe(true);
+		expect(db.getActionHistory(10)).toHaveLength(0);
+		expect(trashUpdates).toHaveLength(0);
+
+		// Under '14d', only expired 'staged' items are purged:
+		// updateSettings recomputed tr_exp_1 (5d old) to baseNow+9d, so seed tr_exp_override after updateSettings
+		// to test both (expiresAt > 0 && expiresAt <= now) and (createdAt + retentionMs <= now).
+		db.updateSettings({ trashAutoPurge: "14d" });
+		const stagedOverride = join(sandboxDir, "exp-by-override");
+		writeFileSync(stagedOverride, "override");
+		db.insertTrashItem({
+			id: "tr_exp_override",
+			jobId: "job_purge_exp",
+			originalPath: join(sandboxDir, "orig-exp-override"),
+			stagedPath: stagedOverride,
+			sizeBytes: 100,
+			isDir: false,
+			status: "staged",
+			createdAt: baseNow - 5 * 86_400_000,
+			expiresAt: baseNow - 1,
+		});
+
+		const res = trashService.purgeExpired(baseNow);
+		expect(res).toEqual({ purgedCount: 2, purgedBytes: 350 });
+
+		expect(existsSync(stagedExpiredByExp)).toBe(true);
+		expect(existsSync(stagedOverride)).toBe(false);
+		expect(existsSync(stagedExpiredByCreated)).toBe(false);
+		expect(existsSync(stagedFresh)).toBe(true);
+		expect(existsSync(stagingOld)).toBe(true);
+
+		const statuses = new Map(
+			db.listTrashItems(true).map((i) => [i.id, i.status]),
+		);
+		expect(statuses.get("tr_exp_1")).toBe("staged");
+		expect(statuses.get("tr_exp_override")).toBe("purged");
+		expect(statuses.get("tr_exp_2")).toBe("purged");
+		expect(statuses.get("tr_fresh")).toBe("staged");
+		expect(statuses.get("tr_staging")).toBe("staging");
+
+		const history = db.getActionHistory(10);
+		expect(history).toHaveLength(1);
+		expect(history[0]?.jobId).toBeNull();
+		expect(history[0]?.actionType).toBe("trash_purge");
+		expect(history[0]?.bytesDelta).toBe(-350);
+		expect(history[0]?.status).toBe("succeeded");
+
+		expect(trashUpdates).toHaveLength(1);
+		expect(trashUpdates[0]).toEqual({ pendingCount: 3, totalBytes: 550 });
+
+		// Subsequent run with 0 expired items does NOT record empty history
+		expect(trashService.purgeExpired(baseNow)).toEqual({
+			purgedCount: 0,
+			purgedBytes: 0,
+		});
+		expect(db.getActionHistory(10)).toHaveLength(1);
+	});
+
+	test("TrashService.stagePaths cleans partial EXDEV cpSync failure on item 2 and still records/publishes item 1", () => {
+		const origXdgDataHome = process.env.XDG_DATA_HOME;
+		process.env.XDG_DATA_HOME = join(sandboxDir, "xdg-data");
+
+		try {
+			const bus = new EngineEventBus();
+			const trashUpdates: Array<{ pendingCount: number; totalBytes: number }> =
+				[];
+			bus.attachSink({
+				jobUpdated: () => {},
+				jobLogBatch: () => {},
+				storageTreeDelta: () => {},
+				telemetryTick: () => {},
+				privilegeStateChanged: () => {},
+				trashUpdated: (payload) => trashUpdates.push(payload),
+				oneTapProgress: () => {},
+			});
+
+			const file1 = join(sandboxDir, "item1.txt");
+			const file2 = join(sandboxDir, "item2.txt");
+			writeFileSync(file1, "first");
+			writeFileSync(file2, "second");
+
+			let renameCalls = 0;
+			let failedStagedPath = "";
+			const trashService = new TrashService(db, bus, {
+				availableBytes: () => 10_000_000_000,
+				rename: (oldPath, newPath) => {
+					renameCalls += 1;
+					if (renameCalls === 2) {
+						const err = new Error("EXDEV") as NodeJS.ErrnoException;
+						err.code = "EXDEV";
+						throw err;
+					}
+					renameSync(oldPath, newPath);
+				},
+				cp: (_src, dst) => {
+					failedStagedPath = dst;
+					writeFileSync(dst, "partial");
+					throw new Error("ENOSPC during cpSync");
+				},
+			});
+
+			db.insertJob({
+				id: "job_exdev_cp",
+				domain: "storage",
+				kind: "trash_stage",
+				lane: "mutation",
+				status: "running",
+				cancelMode: "immediate",
+				progressPct: 0,
+				argvPreview: [],
+				createdAt: Date.now(),
+			});
+
+			expect(() =>
+				trashService.stagePaths("job_exdev_cp", "storage", [file1, file2]),
+			).toThrow("ENOSPC during cpSync");
+
+			expect(failedStagedPath).not.toBe("");
+			expect(existsSync(failedStagedPath)).toBe(false);
+			expect(existsSync(file2)).toBe(true);
+
+			const allRows = db.listTrashItems(true);
+			expect(allRows).toHaveLength(2);
+			expect(allRows.some((r) => r.status === "staging")).toBe(false);
+			expect(allRows.some((r) => r.status === "copied")).toBe(false);
+			expect(allRows.find((r) => r.originalPath === file1)?.status).toBe(
+				"staged",
+			);
+			expect(allRows.find((r) => r.originalPath === file2)?.status).toBe(
+				"failed",
+			);
+
+			const history = db.getActionHistory(10);
+			expect(history).toHaveLength(1);
+			expect(history[0]?.status).toBe("failed");
+			expect(history[0]?.actionType).toBe("trash_stage");
+			expect(trashUpdates).toHaveLength(1);
+			expect(trashUpdates[0]?.pendingCount).toBe(1);
+		} finally {
+			if (origXdgDataHome === undefined) {
+				delete process.env.XDG_DATA_HOME;
+			} else {
+				process.env.XDG_DATA_HOME = origXdgDataHome;
+			}
+		}
+	});
+
+	test("TrashService.stagePaths EXDEV rmSync failure marks intact file failed and promotes dir without leaving copied rows", () => {
+		const origXdgDataHome = process.env.XDG_DATA_HOME;
+		process.env.XDG_DATA_HOME = join(sandboxDir, "xdg-data");
+
+		try {
+			const bus = new EngineEventBus();
+			const trashUpdates: Array<{ pendingCount: number; totalBytes: number }> =
+				[];
+			bus.attachSink({
+				jobUpdated: () => {},
+				jobLogBatch: () => {},
+				storageTreeDelta: () => {},
+				telemetryTick: () => {},
+				privilegeStateChanged: () => {},
+				trashUpdated: (payload) => trashUpdates.push(payload),
+				oneTapProgress: () => {},
+			});
+
+			const file1 = join(sandboxDir, "ok-file.txt");
+			const file2 = join(sandboxDir, "intact-file.txt");
+			writeFileSync(file1, "one");
+			writeFileSync(file2, "two");
+
+			let renameCalls = 0;
+			let copiedStagedFilePath = "";
+			const trashFileFail = new TrashService(db, bus, {
+				availableBytes: () => 10_000_000_000,
+				rename: (oldPath, newPath) => {
+					renameCalls += 1;
+					if (renameCalls === 2) {
+						const err = new Error("EXDEV") as NodeJS.ErrnoException;
+						err.code = "EXDEV";
+						throw err;
+					}
+					renameSync(oldPath, newPath);
+				},
+				cp: (src, dst, opts) => {
+					copiedStagedFilePath = dst;
+					cpSync(src, dst, opts);
+				},
+				rm: (targetPath, opts) => {
+					if (targetPath === file2) {
+						throw new Error("EPERM unlink file2");
+					}
+					rmSync(targetPath, opts);
+				},
+			});
+
+			db.insertJob({
+				id: "job_exdev_rm_file",
+				domain: "storage",
+				kind: "trash_stage",
+				lane: "mutation",
+				status: "running",
+				cancelMode: "immediate",
+				progressPct: 0,
+				argvPreview: [],
+				createdAt: Date.now(),
+			});
+
+			expect(() =>
+				trashFileFail.stagePaths("job_exdev_rm_file", "storage", [
+					file1,
+					file2,
+				]),
+			).toThrow("EPERM unlink file2");
+
+			expect(existsSync(file2)).toBe(true);
+			expect(existsSync(copiedStagedFilePath)).toBe(false);
+			const rowsAfterFile = db.listTrashItems(true);
+			expect(rowsAfterFile.some((r) => r.status === "copied")).toBe(false);
+			expect(rowsAfterFile.find((r) => r.originalPath === file1)?.status).toBe(
+				"staged",
+			);
+			expect(rowsAfterFile.find((r) => r.originalPath === file2)?.status).toBe(
+				"failed",
+			);
+			expect(db.getActionHistory(10)[0]?.status).toBe("failed");
+			expect(trashUpdates).toHaveLength(1);
+
+			// Directory case: partial unlink error -> preserve stagedPath and promote to 'staged'
+			const dirTarget = join(sandboxDir, "partial-dir");
+			mkdirSync(dirTarget);
+			writeFileSync(join(dirTarget, "keep.txt"), "important");
+
+			let dirStagedPath = "";
+			const trashDirFail = new TrashService(db, bus, {
+				availableBytes: () => 10_000_000_000,
+				rename: () => {
+					const err = new Error("EXDEV") as NodeJS.ErrnoException;
+					err.code = "EXDEV";
+					throw err;
+				},
+				cp: (src, dst, opts) => {
+					dirStagedPath = dst;
+					cpSync(src, dst, opts);
+				},
+				rm: (targetPath) => {
+					if (targetPath === dirTarget) {
+						throw new Error("EBUSY dir unlink");
+					}
+					rmSync(targetPath, { recursive: true, force: true });
+				},
+			});
+
+			expect(() =>
+				trashDirFail.stagePaths("job_exdev_rm_file", "storage", [dirTarget]),
+			).toThrow("EBUSY dir unlink");
+
+			expect(existsSync(join(dirStagedPath, "keep.txt"))).toBe(true);
+			const rowsAfterDir = db.listTrashItems(true);
+			expect(rowsAfterDir.some((r) => r.status === "copied")).toBe(false);
+			expect(
+				rowsAfterDir.find((r) => r.originalPath === dirTarget)?.status,
+			).toBe("staged");
+			expect(trashUpdates).toHaveLength(2);
+			expect(db.getActionHistory(10)).toHaveLength(2);
+		} finally {
+			if (origXdgDataHome === undefined) {
+				delete process.env.XDG_DATA_HOME;
+			} else {
+				process.env.XDG_DATA_HOME = origXdgDataHome;
+			}
+		}
+	});
+
+	test("TrashService.stagePaths & restoreItems honor AbortSignal and record cancelled partial history", () => {
+		const origXdgDataHome = process.env.XDG_DATA_HOME;
+		process.env.XDG_DATA_HOME = join(sandboxDir, "xdg-data");
+
+		try {
+			const bus = new EngineEventBus();
+			const trashUpdates: Array<{ pendingCount: number; totalBytes: number }> =
+				[];
+			bus.attachSink({
+				jobUpdated: () => {},
+				jobLogBatch: () => {},
+				storageTreeDelta: () => {},
+				telemetryTick: () => {},
+				privilegeStateChanged: () => {},
+				trashUpdated: (payload) => trashUpdates.push(payload),
+				oneTapProgress: () => {},
+			});
+
+			const f1 = join(sandboxDir, "abort-s1.txt");
+			const f2 = join(sandboxDir, "abort-s2.txt");
+			writeFileSync(f1, "one");
+			writeFileSync(f2, "two");
+
+			let clock = 1_700_000_000_000;
+			const stageController = new AbortController();
+			const trashService = new TrashService(db, bus, {
+				now: () => clock,
+				rename: (oldPath, newPath) => {
+					renameSync(oldPath, newPath);
+					if (oldPath === f1) {
+						stageController.abort();
+					}
+				},
+			});
+
+			db.insertJob({
+				id: "job_abort_test",
+				domain: "storage",
+				kind: "trash_stage",
+				lane: "mutation",
+				status: "running",
+				cancelMode: "immediate",
+				progressPct: 0,
+				argvPreview: [],
+				createdAt: clock,
+			});
+
+			let stageErr: unknown;
+			try {
+				trashService.stagePaths("job_abort_test", "storage", [f1, f2], {
+					signal: stageController.signal,
+				});
+			} catch (err) {
+				stageErr = err;
+			}
+			expect(stageErr).toBeInstanceOf(AppError);
+			expect((stageErr as AppError).code).toBe("Cancelled");
+			expect(existsSync(f1)).toBe(false);
+			expect(existsSync(f2)).toBe(true);
+			expect(db.listTrashItems(true)).toHaveLength(1);
+			expect(db.getActionHistory(10)[0]?.status).toBe("cancelled");
+			expect(trashUpdates).toHaveLength(1);
+
+			// Now stage f2 normally and test restoreItems AbortSignal after item 1
+			clock += 100;
+			trashService.stagePaths("job_abort_test", "storage", [f2]);
+			const stagedItems = db.listTrashItems(false);
+			expect(stagedItems).toHaveLength(2);
+			const id1 = stagedItems.find((i) => i.originalPath === f1)?.id ?? "";
+			const id2 = stagedItems.find((i) => i.originalPath === f2)?.id ?? "";
+
+			clock += 100;
+			const restoreController = new AbortController();
+			const restoreService = new TrashService(db, bus, {
+				now: () => clock,
+				rename: (oldPath, newPath) => {
+					renameSync(oldPath, newPath);
+					restoreController.abort();
+				},
+			});
+
+			let restoreErr: unknown;
+			try {
+				restoreService.restoreItems("job_abort_test", [id1, id2], {
+					signal: restoreController.signal,
+				});
+			} catch (err) {
+				restoreErr = err;
+			}
+			expect(restoreErr).toBeInstanceOf(AppError);
+			expect((restoreErr as AppError).code).toBe("Cancelled");
+			expect(db.listTrashItems(false)).toHaveLength(1);
+			expect(db.getActionHistory(10)[0]?.actionType).toBe("trash_restore");
+			expect(db.getActionHistory(10)[0]?.status).toBe("cancelled");
+			expect(trashUpdates).toHaveLength(3);
+		} finally {
+			if (origXdgDataHome === undefined) {
+				delete process.env.XDG_DATA_HOME;
+			} else {
+				process.env.XDG_DATA_HOME = origXdgDataHome;
+			}
+		}
+	});
+
+	test("TrashService.restoreItems cleans partial EXDEV dest, keeps item 2 staged, and emits partial history/trashUpdated", () => {
+		const origXdgDataHome = process.env.XDG_DATA_HOME;
+		process.env.XDG_DATA_HOME = join(sandboxDir, "xdg-data");
+
+		try {
+			const bus = new EngineEventBus();
+			const trashUpdates: Array<{ pendingCount: number; totalBytes: number }> =
+				[];
+			bus.attachSink({
+				jobUpdated: () => {},
+				jobLogBatch: () => {},
+				storageTreeDelta: () => {},
+				telemetryTick: () => {},
+				privilegeStateChanged: () => {},
+				trashUpdated: (payload) => trashUpdates.push(payload),
+				oneTapProgress: () => {},
+			});
+
+			const f1 = join(sandboxDir, "res-1.txt");
+			const f2 = join(sandboxDir, "res-2.txt");
+			writeFileSync(f1, "one");
+			writeFileSync(f2, "two");
+
+			let clock = 1_700_000_000_000;
+			const seeder = new TrashService(db, bus, { now: () => clock });
+			db.insertJob({
+				id: "job_res_exdev",
+				domain: "cleaner",
+				kind: "trash_restore",
+				lane: "mutation",
+				status: "running",
+				cancelMode: "immediate",
+				progressPct: 0,
+				argvPreview: [],
+				createdAt: clock,
+			});
+			const staged = seeder.stagePaths("job_res_exdev", "storage", [f1, f2]);
+			const item1 = staged.stagedItems.find((i) => i.originalPath === f1);
+			const item2 = staged.stagedItems.find((i) => i.originalPath === f2);
+			if (!item1 || !item2) throw new Error("Expected 2 items");
+
+			trashUpdates.length = 0;
+			clock += 100;
+
+			let renameCalls = 0;
+			const restoreService = new TrashService(db, bus, {
+				now: () => clock,
+				rename: (oldPath, newPath) => {
+					renameCalls += 1;
+					if (renameCalls === 2) {
+						const err = new Error("EXDEV") as NodeJS.ErrnoException;
+						err.code = "EXDEV";
+						throw err;
+					}
+					renameSync(oldPath, newPath);
+				},
+				cp: (_src, dst) => {
+					writeFileSync(dst, "partial-restore");
+					throw new Error("EIO during restore cpSync");
+				},
+			});
+
+			expect(() =>
+				restoreService.restoreItems("job_res_exdev", [item1.id, item2.id]),
+			).toThrow("EIO during restore cpSync");
+
+			expect(existsSync(f1)).toBe(true);
+			expect(existsSync(f2)).toBe(false);
+			expect(existsSync(item2.stagedPath)).toBe(true);
+
+			const byId = new Map(
+				db.listTrashItems(true).map((i) => [i.id, i.status]),
+			);
+			expect(byId.get(item1.id)).toBe("restored");
+			expect(byId.get(item2.id)).toBe("staged");
+
+			const latestHistory = db.getActionHistory(10)[0];
+			expect(latestHistory?.actionType).toBe("trash_restore");
+			expect(latestHistory?.status).toBe("failed");
+			expect(latestHistory?.inspector.paths).toEqual([f1]);
+
+			expect(trashUpdates).toHaveLength(1);
+			expect(trashUpdates[0]?.pendingCount).toBe(1);
+
+			// If an item transitions to 'missing' in restoreItems, publishUpdated() still fires
+			rmSync(item2.stagedPath, { force: true });
+			trashUpdates.length = 0;
+			const missingRes = seeder.restoreItems("job_res_exdev", [item2.id]);
+			expect(missingRes.restoredCount).toBe(0);
+			expect(
+				db.listTrashItems(true).find((i) => i.id === item2.id)?.status,
+			).toBe("missing");
+			expect(trashUpdates).toHaveLength(1);
+			expect(trashUpdates[0]).toEqual({ pendingCount: 0, totalBytes: 0 });
 		} finally {
 			if (origXdgDataHome === undefined) {
 				delete process.env.XDG_DATA_HOME;

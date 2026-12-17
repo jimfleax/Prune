@@ -4,6 +4,7 @@ import {
 	mkdirSync,
 	mkdtempSync,
 	readFileSync,
+	renameSync,
 	rmSync,
 	statSync,
 	writeFileSync,
@@ -15,16 +16,15 @@ import {
 	type HelperInstallerExecutor,
 	type HelperProcessHandle,
 	type HelperTransport,
+	JobSupervisor,
 	PrivilegeSessionManager,
 	PruneDatabase,
+	TrashService,
 } from "#bun/engine/index.ts";
 import type { CommandRunner } from "#bun/platform/exec.ts";
-<<<<<<< HEAD
 import * as helperAssets from "#bun/platform/helper-assets.ts";
 import { AppError } from "#shared/errors.ts";
-=======
 import type { CleanupPreviewItem } from "#shared/schemas/cleaner.ts";
->>>>>>> local/fix/job-cancel-shutdown
 import type { SystemCapabilities } from "#shared/schemas/system.ts";
 import { BackendRuntime } from "./runtime";
 
@@ -563,7 +563,6 @@ describe("BackendRuntime (sandboxed)", () => {
 			startTelemetry: false,
 		});
 
-<<<<<<< HEAD
 		const currentRuntime = runtime;
 		const db = currentRuntime.db;
 
@@ -1136,5 +1135,170 @@ describe("BackendRuntime (sandboxed)", () => {
 			.getActionHistory(10)
 			.find((h) => h.jobId === privOnlyJob.jobId);
 		expect(privHistory?.status).toBe("succeeded");
+	});
+
+	test("BackendRuntime.create and compactDatabase RPC auto-purge expired staged trash items using deps.now", async () => {
+		const DAY_MS = 86_400_000;
+		let clock = 1_700_000_000_000;
+		const dbPath = join(sandboxDir, "xdg-data", "prune", "prune.db");
+		const trashDir = join(sandboxDir, "xdg-data", "prune", "trash");
+		mkdirSync(trashDir, { recursive: true });
+
+		const oldStaged = join(trashDir, "tr_old__old.txt");
+		const midStaged = join(trashDir, "tr_mid__mid.txt");
+		writeFileSync(oldStaged, "expired-at-boot");
+		writeFileSync(midStaged, "expires-later");
+
+		const seedDb = new PruneDatabase(dbPath);
+		seedDb.updateSettings({ trashAutoPurge: "14d" });
+		seedDb.insertJob({
+			id: "job_seed_purge",
+			domain: "storage",
+			kind: "trash_stage",
+			lane: "mutation",
+			status: "succeeded",
+			cancelMode: "immediate",
+			progressPct: 100,
+			argvPreview: [],
+			createdAt: clock - 15 * DAY_MS,
+		});
+		seedDb.insertTrashItem({
+			id: "tr_old",
+			jobId: "job_seed_purge",
+			originalPath: join(sandboxDir, "old.txt"),
+			stagedPath: oldStaged,
+			sizeBytes: 15,
+			isDir: false,
+			status: "staged",
+			createdAt: clock - 15 * DAY_MS,
+			expiresAt: clock - 1 * DAY_MS,
+		});
+		seedDb.insertTrashItem({
+			id: "tr_mid",
+			jobId: "job_seed_purge",
+			originalPath: join(sandboxDir, "mid.txt"),
+			stagedPath: midStaged,
+			sizeBytes: 13,
+			isDir: false,
+			status: "staged",
+			createdAt: clock - 5 * DAY_MS,
+			expiresAt: clock + 9 * DAY_MS,
+		});
+		seedDb.close();
+
+		const { runner } = createMockRunner();
+		runtime = await BackendRuntime.create({
+			dbPath,
+			dataDir: join(sandboxDir, "xdg-data", "prune"),
+			runner,
+			probeCapabilities: async () => createBaseCapabilities(),
+			startTelemetry: false,
+			now: () => clock,
+		});
+
+		// Boot should auto-purge tr_old (15d old) and keep tr_mid (5d old)
+		expect(existsSync(oldStaged)).toBe(false);
+		expect(existsSync(midStaged)).toBe(true);
+		const afterBoot = new Map(
+			runtime.db.listTrashItems(true).map((i) => [i.id, i.status]),
+		);
+		expect(afterBoot.get("tr_old")).toBe("purged");
+		expect(afterBoot.get("tr_mid")).toBe("staged");
+
+		// Advance clock past tr_mid's 14d expiry and invoke compactDatabase RPC
+		clock += 10 * DAY_MS;
+		const compactRes = await runtime.rpcHandlers.compactDatabase();
+		expect(compactRes.ok).toBe(true);
+		expect(existsSync(midStaged)).toBe(false);
+		const afterCompact = runtime.db
+			.listTrashItems(true)
+			.find((i) => i.id === "tr_mid");
+		expect(afterCompact?.status).toBe("purged");
+	});
+
+	test("StorageService.stagePaths and CleanerService.applyUnprivilegedTargets abort staging loop via ctx.signal on cancelJob", async () => {
+		const { runner } = createMockRunner();
+		const db = new PruneDatabase(join(sandboxDir, "signal.db"));
+		const bus = new EngineEventBus();
+		const supervisor = new JobSupervisor(db, bus);
+
+		const s1 = join(sandboxDir, "storage-1.txt");
+		const s2 = join(sandboxDir, "storage-2.txt");
+		writeFileSync(s1, "s1");
+		writeFileSync(s2, "s2");
+
+		const c1 = join(sandboxDir, "cleaner-1.txt");
+		const c2 = join(sandboxDir, "cleaner-2.txt");
+		writeFileSync(c1, "c1");
+		writeFileSync(c2, "c2");
+
+		let sawSignalAbort = false;
+		const trashService = new TrashService(db, bus, {
+			rename: (oldPath, newPath) => {
+				renameSync(oldPath, newPath);
+				if (oldPath === s1 || oldPath === c1) {
+					const runningId = db
+						.listJobs(5)
+						.find((j) => j.status === "running")?.id;
+					if (runningId) {
+						void supervisor.cancelJob(runningId);
+						sawSignalAbort = true;
+					}
+				}
+			},
+		});
+
+		runtime = await BackendRuntime.create({
+			dbPath: db.dbPath,
+			dataDir: join(sandboxDir, "data"),
+			db,
+			bus,
+			supervisor,
+			trashService,
+			runner,
+			probeCapabilities: async () => createBaseCapabilities(),
+			startTelemetry: false,
+		});
+
+		const storageSub = runtime.storage.stagePaths([s1, s2]);
+		await Bun.sleep(80);
+		expect(sawSignalAbort).toBe(true);
+		expect(db.getJob(storageSub.jobId)?.status).toBe("cancelled");
+		expect(existsSync(s1)).toBe(false);
+		expect(existsSync(s2)).toBe(true);
+
+		sawSignalAbort = false;
+		const cleanerSub = supervisor.submit({
+			domain: "cleaner",
+			kind: "cleanup_apply",
+			lane: "mutation",
+			run: async (ctx) => {
+				runtime?.cleaner.applyUnprivilegedTargets(ctx, ["downloads_old"], {
+					recordHistory: true,
+					previewItems: [
+						{
+							id: "downloads_old",
+							title: "Old Downloads",
+							description: "test",
+							tier: "safe",
+							requiresPrivilege: false,
+							defaultChecked: true,
+							estimatedBytes: 4,
+							itemCount: 2,
+							candidatePaths: [c1, c2],
+							inspector: {
+								accountingBasis: "allocated",
+								timestamp: Date.now(),
+							},
+						},
+					],
+				});
+			},
+		});
+		await Bun.sleep(80);
+		expect(sawSignalAbort).toBe(true);
+		expect(db.getJob(cleanerSub.jobId)?.status).toBe("cancelled");
+		expect(existsSync(c1)).toBe(false);
+		expect(existsSync(c2)).toBe(true);
 	});
 });
