@@ -13,11 +13,13 @@ import {
 	EngineEventBus,
 	type EventBusSink,
 	type HelperInstallerExecutor,
+	type HelperProcessHandle,
 	type HelperTransport,
 	PrivilegeSessionManager,
 	PruneDatabase,
 } from "#bun/engine/index.ts";
 import type { CommandRunner } from "#bun/platform/exec.ts";
+import type { CleanupPreviewItem } from "#shared/schemas/cleaner.ts";
 import type { SystemCapabilities } from "#shared/schemas/system.ts";
 import { BackendRuntime } from "./runtime";
 
@@ -544,5 +546,299 @@ describe("BackendRuntime (sandboxed)", () => {
 		const finalCompleted = await runtime.shutdown();
 		expect(finalCompleted).toBe(true);
 		runtime = null;
+	});
+
+	test("shutdown awaits immediate job settlement before closing DB and re-drains after commit-guarded phase", async () => {
+		const dbPath = join(sandboxDir, "shutdown-drain.db");
+		const { runner } = createMockRunner();
+		runtime = await BackendRuntime.create({
+			dbPath,
+			dataDir: join(sandboxDir, "data"),
+			runner,
+			probeCapabilities: async () => createBaseCapabilities(),
+			startTelemetry: false,
+		});
+
+		const immediateJob = runtime.supervisor.submit({
+			domain: "storage",
+			kind: "storage_scan",
+			lane: "scan",
+			run: async (ctx) => {
+				await new Promise<void>((resolve) => {
+					if (ctx.signal.aborted) {
+						resolve();
+						return;
+					}
+					ctx.signal.addEventListener("abort", () => resolve(), { once: true });
+				});
+				await Bun.sleep(30);
+			},
+		});
+
+		await Bun.sleep(15);
+		const completed = await runtime.shutdown();
+		expect(completed).toBe(true);
+		runtime = null;
+
+		const reopened = new PruneDatabase(dbPath);
+		try {
+			const persisted = reopened.getJob(immediateJob.jobId);
+			expect(persisted?.status).toBe("cancelled");
+			expect(persisted?.finishedAt).toBeDefined();
+		} finally {
+			reopened.close();
+		}
+
+		// Re-drain after waitForCommitGuardedJobs() when !shouldAbort
+		const dbPath2 = join(sandboxDir, "shutdown-redrain.db");
+		runtime = await BackendRuntime.create({
+			dbPath: dbPath2,
+			dataDir: join(sandboxDir, "data2"),
+			runner,
+			probeCapabilities: async () => createBaseCapabilities(),
+			startTelemetry: false,
+		});
+
+		let releaseCommit!: () => void;
+		const commitGate = new Promise<void>((resolve) => {
+			releaseCommit = resolve;
+		});
+		let followUpJobId = "";
+
+		const guardedJob = runtime.supervisor.submit({
+			domain: "updates",
+			kind: "pkg_upgrade",
+			lane: "mutation",
+			run: async (ctx) => {
+				ctx.setPhase("committing", "commit-guarded");
+				await commitGate;
+			},
+		});
+		await Bun.sleep(15);
+
+		const shutdownPromise = runtime.shutdown({
+			onCommitDeferred: () => {
+				const followUp = runtime?.supervisor.submit({
+					domain: "storage",
+					kind: "storage_scan",
+					lane: "scan",
+					run: async (ctx) => {
+						await new Promise<void>((resolve) => {
+							if (ctx.signal.aborted) {
+								resolve();
+								return;
+							}
+							ctx.signal.addEventListener("abort", () => resolve(), {
+								once: true,
+							});
+						});
+						await Bun.sleep(20);
+					},
+				});
+				followUpJobId = followUp?.jobId ?? "";
+			},
+		});
+		await Bun.sleep(20);
+		releaseCommit();
+
+		const completed2 = await shutdownPromise;
+		expect(completed2).toBe(true);
+		runtime = null;
+
+		const reopened2 = new PruneDatabase(dbPath2);
+		try {
+			expect(reopened2.getJob(guardedJob.jobId)?.status).toBe("succeeded");
+			const persistedFollowUp = reopened2.getJob(followUpJobId);
+			expect(persistedFollowUp?.status).toBe("cancelled");
+			expect(persistedFollowUp?.finishedAt).toBeDefined();
+		} finally {
+			reopened2.close();
+		}
+	});
+
+	test("cleaner.applyTargets skips unprivileged targets and marks job and history cancelled after deferred cancel", async () => {
+		const thumbsDir = join(sandboxDir, "thumbs");
+		mkdirSync(thumbsDir, { recursive: true });
+		const thumbFile = join(thumbsDir, "keep-me.png");
+		writeFileSync(thumbFile, "png-data");
+
+		let activeReqId: string | null = null;
+		let frameEmitter: ((f: Record<string, unknown>) => void) | undefined;
+		let resolveStarted!: () => void;
+		let resolveDeferred!: () => void;
+		let startedGate = new Promise<void>((r) => {
+			resolveStarted = r;
+		});
+		let deferredGate = new Promise<void>((r) => {
+			resolveDeferred = r;
+		});
+
+		const transport: HelperTransport = {
+			async spawn(): Promise<HelperProcessHandle> {
+				setTimeout(() => {
+					frameEmitter?.({
+						type: "ready",
+						protocol: 1,
+						mode: "session",
+						pid: 8001,
+					});
+				}, 5);
+				return {
+					sendLine: (line) => {
+						const req = JSON.parse(line) as {
+							id: string;
+							action: string;
+							target_id?: string;
+						};
+						if (req.action === "shutdown") return;
+						if (req.action === "journal_vacuum") {
+							activeReqId = req.id;
+							frameEmitter?.({
+								type: "phase",
+								id: req.id,
+								phase: "preparing",
+								cancel_mode: "immediate",
+							});
+							resolveStarted();
+						} else if (req.action === "cancel" && req.target_id) {
+							frameEmitter?.({
+								type: "cancel_deferred",
+								id: req.target_id,
+							});
+							resolveDeferred();
+						}
+					},
+					onFrame: (cb) => {
+						frameEmitter = cb;
+					},
+					onExit: () => {},
+					close: () => {},
+				};
+			},
+		};
+
+		const bus = new EngineEventBus();
+		const privilegeSession = new PrivilegeSessionManager(bus, transport);
+		const caps = createBaseCapabilities({
+			hasJournalctl: true,
+			hasHelperInstalled: true,
+			helperPath: "/usr/lib/prune/prune-helper-session",
+		});
+		const { runner } = createMockRunner();
+
+		runtime = await BackendRuntime.create({
+			dbPath: join(sandboxDir, "cleaner-cancel.db"),
+			dataDir: join(sandboxDir, "cleaner-data"),
+			runner,
+			bus,
+			privilegeSession,
+			probeCapabilities: async () => caps,
+			startTelemetry: false,
+		});
+		await runtime.rpcHandlers.updateSettings({
+			privilegeLeaseTimeout: "after-task",
+		});
+
+		const previewItems: CleanupPreviewItem[] = [
+			{
+				id: "journal_vacuum",
+				title: "Systemd Journal",
+				description: "Vacuum old journal logs",
+				tier: "safe",
+				requiresPrivilege: true,
+				defaultChecked: true,
+				estimatedBytes: 4096,
+				itemCount: 1,
+				candidatePaths: [],
+				inspector: { accountingBasis: "allocated", timestamp: Date.now() },
+			},
+			{
+				id: "thumbnails",
+				title: "Thumbnails",
+				description: "Cached thumbnails",
+				tier: "safe",
+				requiresPrivilege: false,
+				defaultChecked: true,
+				estimatedBytes: 128,
+				itemCount: 1,
+				candidatePaths: [thumbsDir],
+				inspector: { accountingBasis: "allocated", timestamp: Date.now() },
+			},
+		];
+
+		// 1) Mixed privTargets + unprivTargets: deferred cancel skips unprivTargets and marks cancelled
+		const mixedJob = runtime.supervisor.submit({
+			domain: "cleaner",
+			kind: "cleanup_apply",
+			lane: "mutation",
+			run: async (ctx) => {
+				await runtime?.cleaner.applyTargets(
+					ctx,
+					["journal_vacuum", "thumbnails"],
+					{ previewItems },
+				);
+			},
+		});
+
+		await startedGate;
+		await runtime.supervisor.cancelJob(mixedJob.jobId);
+		await deferredGate;
+		await Bun.sleep(15);
+
+		frameEmitter?.({
+			type: "result",
+			id: activeReqId,
+			ok: true,
+			data: { exitCode: 0 },
+		});
+		await Bun.sleep(50);
+
+		expect(existsSync(thumbFile)).toBe(true);
+		const mixedJobRow = runtime.db.getJob(mixedJob.jobId);
+		expect(mixedJobRow?.status).toBe("cancelled");
+		expect(mixedJobRow?.errorCode).toBeUndefined();
+		const mixedHistory = runtime.db
+			.getActionHistory(10)
+			.find((h) => h.jobId === mixedJob.jobId);
+		expect(mixedHistory?.status).toBe("cancelled");
+
+		// 2) privTargets-only (unprivTargets=[]): deferred cancel completes as succeeded
+		activeReqId = null;
+		startedGate = new Promise<void>((r) => {
+			resolveStarted = r;
+		});
+		deferredGate = new Promise<void>((r) => {
+			resolveDeferred = r;
+		});
+
+		const privOnlyJob = runtime.supervisor.submit({
+			domain: "cleaner",
+			kind: "cleanup_apply",
+			lane: "mutation",
+			run: async (ctx) => {
+				await runtime?.cleaner.applyTargets(ctx, ["journal_vacuum"], {
+					previewItems,
+				});
+			},
+		});
+
+		await startedGate;
+		await runtime.supervisor.cancelJob(privOnlyJob.jobId);
+		await deferredGate;
+		await Bun.sleep(15);
+
+		frameEmitter?.({
+			type: "result",
+			id: activeReqId,
+			ok: true,
+			data: { exitCode: 0 },
+		});
+		await Bun.sleep(50);
+
+		expect(runtime.db.getJob(privOnlyJob.jobId)?.status).toBe("succeeded");
+		const privHistory = runtime.db
+			.getActionHistory(10)
+			.find((h) => h.jobId === privOnlyJob.jobId);
+		expect(privHistory?.status).toBe("succeeded");
 	});
 });
