@@ -1,11 +1,19 @@
 import { createHash } from "node:crypto";
-import { existsSync, lstatSync, readdirSync, rmSync } from "node:fs";
+import {
+	existsSync,
+	lstatSync,
+	readdirSync,
+	rmdirSync,
+	type Stats,
+	unlinkSync,
+} from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import {
 	probeJournalDiskUsage,
 	probeOrphanPackages,
 } from "#bun/platform/probes.ts";
+import { AppError } from "#shared/errors.ts";
 import type { CleanupPreviewItem } from "#shared/schemas/cleaner.ts";
 import type { CleanerEnvironment, CleanerPreviewDeps } from "../types";
 import { detectRunningBrowsers, getBrowserDefinitions } from "./browser-locks";
@@ -29,11 +37,34 @@ export function createDefaultCleanerEnv(): CleanerEnvironment {
 	};
 }
 
-export function measureDirTree(dirPath: string): {
+function throwIfAborted(
+	signal: AbortSignal | undefined,
+	message: string,
+): void {
+	if (signal?.aborted) {
+		throw new AppError("Cancelled", message);
+	}
+}
+
+export function measureStatAllocatedBytes(
+	st: Pick<Stats, "blocks" | "size" | "nlink" | "isSymbolicLink">,
+	includeHardlinked = false,
+): number {
+	if (!includeHardlinked && !st.isSymbolicLink() && Number(st.nlink) > 1) {
+		return 0;
+	}
+	return Number(st.blocks) * 512 || Number(st.size);
+}
+
+export function measureDirTree(
+	dirPath: string,
+	signal?: AbortSignal,
+): {
 	bytes: number;
 	hardlinkExcludedBytes: number;
 	itemCount: number;
 } {
+	throwIfAborted(signal, "Cleanup preview cancelled");
 	if (!existsSync(dirPath)) {
 		return { bytes: 0, hardlinkExcludedBytes: 0, itemCount: 0 };
 	}
@@ -41,9 +72,9 @@ export function measureDirTree(dirPath: string): {
 	let hardlinkExcludedBytes = 0;
 	let itemCount = 0;
 	const stack = [dirPath];
-	const seenInodes = new Set<string>();
 
 	while (stack.length > 0) {
+		throwIfAborted(signal, "Cleanup preview cancelled");
 		const cur = stack.pop();
 		if (!cur) break;
 		let entries: string[];
@@ -53,21 +84,19 @@ export function measureDirTree(dirPath: string): {
 			continue;
 		}
 		for (const name of entries) {
+			throwIfAborted(signal, "Cleanup preview cancelled");
 			const full = join(cur, name);
 			try {
 				const st = lstatSync(full);
 				if (st.isDirectory() && !st.isSymbolicLink()) {
 					stack.push(full);
 				} else {
-					const sz = Number(st.blocks) * 512 || Number(st.size);
 					itemCount += 1;
-					if (Number(st.nlink) > 1 && !st.isSymbolicLink()) {
+					if (!st.isSymbolicLink() && Number(st.nlink) > 1) {
 						// Hardlinked into active projects (e.g. ~/.bun/install/cache); freeing cache entry won't free blocks.
-						hardlinkExcludedBytes += sz;
-						const key = `${st.dev}:${st.ino}`;
-						seenInodes.add(key);
+						hardlinkExcludedBytes += measureStatAllocatedBytes(st, true);
 					} else {
-						bytes += sz;
+						bytes += measureStatAllocatedBytes(st);
 					}
 				}
 			} catch {
@@ -94,7 +123,7 @@ export async function collectCleanerPreview(
 	// 1. Safe: Thumbnails
 	const thumbDir = join(env.xdgCacheHome, "thumbnails");
 	onProgress?.(`Scanning ${thumbDir}`);
-	const thumbStats = measureDirTree(thumbDir);
+	const thumbStats = measureDirTree(thumbDir, signal);
 	items.push({
 		id: "thumbnails",
 		title: "Thumbnail Cache",
@@ -129,7 +158,7 @@ export async function collectCleanerPreview(
 		}
 		for (const d of existingDirs) {
 			onProgress?.(`Scanning ${d}`);
-			const s = measureDirTree(d);
+			const s = measureDirTree(d, signal);
 			browserBytes += s.bytes;
 			browserCount += s.itemCount;
 			cleanableBrowserDirs.push(d);
@@ -209,13 +238,19 @@ export async function collectCleanerPreview(
 		onProgress?.(`Scanning ${pkgMgr} package cache`);
 	}
 	if (pkgMgr === "apt")
-		pkgCacheBytes = measureDirTree(join(varCacheRoot, "apt", "archives")).bytes;
+		pkgCacheBytes = measureDirTree(
+			join(varCacheRoot, "apt", "archives"),
+			signal,
+		).bytes;
 	else if (pkgMgr === "dnf")
 		pkgCacheBytes =
-			measureDirTree(join(varCacheRoot, "libdnf5")).bytes +
-			measureDirTree(join(varCacheRoot, "dnf")).bytes;
+			measureDirTree(join(varCacheRoot, "libdnf5"), signal).bytes +
+			measureDirTree(join(varCacheRoot, "dnf"), signal).bytes;
 	else if (pkgMgr === "pacman")
-		pkgCacheBytes = measureDirTree(join(varCacheRoot, "pacman", "pkg")).bytes;
+		pkgCacheBytes = measureDirTree(
+			join(varCacheRoot, "pacman", "pkg"),
+			signal,
+		).bytes;
 
 	items.push({
 		id: "pkg_cache_old",
@@ -311,7 +346,7 @@ export async function collectCleanerPreview(
 	const activeDevRoots: string[] = [];
 	for (const r of devRoots) {
 		if (!existsSync(r)) continue;
-		const st = measureDirTree(r);
+		const st = measureDirTree(r, signal);
 		devBytes += st.bytes;
 		devHardlinks += st.hardlinkExcludedBytes;
 		devCount += st.itemCount;
@@ -350,12 +385,13 @@ export async function collectCleanerPreview(
 	if (existsSync(env.coredumpDir)) {
 		try {
 			for (const name of readdirSync(env.coredumpDir).sort()) {
+				throwIfAborted(signal, "Cleanup preview cancelled");
 				const full = join(env.coredumpDir, name);
 				try {
 					const st = lstatSync(full);
 					if (st.isFile()) {
 						coredumpNames.push(name);
-						coredumpBytes += Number(st.blocks) * 512 || Number(st.size);
+						coredumpBytes += measureStatAllocatedBytes(st);
 					}
 				} catch {
 					// Skip unreadable.
@@ -390,15 +426,17 @@ export async function collectCleanerPreview(
 	if (existsSync(downloadsDir)) {
 		try {
 			for (const name of readdirSync(downloadsDir).sort()) {
+				throwIfAborted(signal, "Cleanup preview cancelled");
 				const full = join(downloadsDir, name);
 				try {
 					const st = lstatSync(full);
 					const touchedAt = Math.max(st.mtimeMs, st.ctimeMs);
 					if (now - touchedAt > NINETY_DAYS_MS) {
 						oldDownloads.push(full);
-						oldDownloadBytes += st.isDirectory()
-							? measureDirTree(full).bytes
-							: Number(st.blocks) * 512 || Number(st.size);
+						oldDownloadBytes +=
+							st.isDirectory() && !st.isSymbolicLink()
+								? measureDirTree(full, signal).bytes
+								: measureStatAllocatedBytes(st);
 					}
 				} catch {
 					// Ignore unreadable item.
@@ -429,7 +467,7 @@ export async function collectCleanerPreview(
 	// 10. High-Friction: Desktop XDG Trash
 	const xdgTrashFiles = join(env.xdgDataHome, "Trash", "files");
 	const xdgTrashInfo = join(env.xdgDataHome, "Trash", "info");
-	const xdgTrashStats = measureDirTree(xdgTrashFiles);
+	const xdgTrashStats = measureDirTree(xdgTrashFiles, signal);
 	items.push({
 		id: "xdg_trash",
 		title: "Desktop Trash (~/.local/share/Trash)",
@@ -470,24 +508,132 @@ export async function collectCleanerPreview(
 	return items;
 }
 
+export interface CleanDirectoryOptions {
+	signal?: AbortSignal;
+	onRemoveEntry?: (entryPath: string) => void;
+	onEntryFreed?: (freedBytes: number) => void;
+}
+
+export interface CleanDirectoryResult {
+	removedCount: number;
+	freedBytes: number;
+}
+
+function isEnoentError(error: unknown): boolean {
+	return (
+		typeof error === "object" &&
+		error !== null &&
+		"code" in error &&
+		(error as NodeJS.ErrnoException).code === "ENOENT"
+	);
+}
+
 export function cleanDirectoryContentsUnprivileged(
 	dirPath: string,
-	onRemoveEntry?: (entryPath: string) => void,
-): number {
-	if (!existsSync(dirPath)) return 0;
-	let removed = 0;
+	opts?: CleanDirectoryOptions,
+): CleanDirectoryResult {
+	const signal = opts?.signal;
+	throwIfAborted(signal, "Cleanup cancelled");
+
+	let rootStat: Stats;
+	try {
+		rootStat = lstatSync(dirPath);
+	} catch (err) {
+		if (isEnoentError(err)) {
+			return { removedCount: 0, freedBytes: 0 };
+		}
+		throw err;
+	}
+	if (rootStat.isSymbolicLink() || !rootStat.isDirectory()) {
+		return { removedCount: 0, freedBytes: 0 };
+	}
+
+	let removedCount = 0;
+	let freedBytes = 0;
 	let lastNotifyMs = 0;
-	for (const entry of readdirSync(dirPath)) {
-		const fullPath = join(dirPath, entry);
-		if (onRemoveEntry) {
-			const now = Date.now();
-			if (removed === 0 || now - lastNotifyMs >= 60) {
-				lastNotifyMs = now;
-				onRemoveEntry(fullPath);
+
+	const notifyRemove = (entryPath: string) => {
+		if (!opts?.onRemoveEntry) return;
+		const now = Date.now();
+		if (removedCount === 0 || now - lastNotifyMs >= 60) {
+			lastNotifyMs = now;
+			opts.onRemoveEntry(entryPath);
+		}
+	};
+
+	const stack: Array<{ path: string; isRoot: boolean; expanded: boolean }> = [
+		{ path: dirPath, isRoot: true, expanded: false },
+	];
+
+	while (stack.length > 0) {
+		throwIfAborted(signal, "Cleanup cancelled");
+		const frame = stack[stack.length - 1];
+		if (!frame) break;
+
+		if (frame.expanded) {
+			stack.pop();
+			if (!frame.isRoot) {
+				throwIfAborted(signal, "Cleanup cancelled");
+				notifyRemove(frame.path);
+				try {
+					rmdirSync(frame.path);
+					removedCount += 1;
+				} catch (err) {
+					if (!isEnoentError(err)) throw err;
+				}
+			}
+			continue;
+		}
+
+		frame.expanded = true;
+		let entries: string[];
+		try {
+			entries = readdirSync(frame.path).sort();
+		} catch (err) {
+			if (isEnoentError(err)) {
+				stack.pop();
+				continue;
+			}
+			throw err;
+		}
+
+		const subdirs: string[] = [];
+		for (const name of entries) {
+			throwIfAborted(signal, "Cleanup cancelled");
+			const fullPath = join(frame.path, name);
+			let st: Stats;
+			try {
+				st = lstatSync(fullPath);
+			} catch (err) {
+				if (isEnoentError(err)) continue;
+				throw err;
+			}
+			if (st.isDirectory() && !st.isSymbolicLink()) {
+				subdirs.push(fullPath);
+			} else {
+				const freed = measureStatAllocatedBytes(st);
+				throwIfAborted(signal, "Cleanup cancelled");
+				notifyRemove(fullPath);
+				throwIfAborted(signal, "Cleanup cancelled");
+				try {
+					unlinkSync(fullPath);
+				} catch (err) {
+					if (isEnoentError(err)) continue;
+					throw err;
+				}
+				removedCount += 1;
+				freedBytes += freed;
+				opts?.onEntryFreed?.(freed);
 			}
 		}
-		rmSync(fullPath, { recursive: true, force: true });
-		removed += 1;
+
+		for (let i = subdirs.length - 1; i >= 0; i -= 1) {
+			const sub = subdirs[i];
+			if (sub) {
+				stack.push({ path: sub, isRoot: false, expanded: false });
+			}
+		}
 	}
-	return removed;
+
+	return { removedCount, freedBytes };
 }
