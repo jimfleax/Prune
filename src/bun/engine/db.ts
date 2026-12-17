@@ -587,7 +587,10 @@ export class PruneDatabase {
 		resolution: "raw" | "5m",
 		sinceTs: number,
 		limit = 500,
+		now: number = Date.now(),
 	): TelemetrySnapshot[] {
+		if (limit <= 0) return [];
+
 		interface TelemetrySampleRow {
 			ts: number;
 			cpu_pct: number;
@@ -608,61 +611,149 @@ export class PruneDatabase {
 			fan_max_rpm: number | null;
 		}
 
-		// When spanning > 1h of raw ticks, downsample evenly into <= limit buckets
-		// so wide windows (e.g. 24h) span up to now instead of truncating the tail.
-		const now = Date.now();
+		const RAW_COLS = `cpu_pct, load_1m, mem_used_bytes, mem_avail_bytes, swap_used_bytes, swap_total_bytes,
+			psi_cpu_some, psi_mem_some, psi_io_some, disk_read_bps, disk_write_bps,
+			net_rx_bps, net_tx_bps, temp_max_mc, temp_limit_mc, fan_max_rpm`;
+		const AGG_COLS = `AVG(cpu_pct) AS cpu_pct,
+			AVG(load_1m) AS load_1m,
+			CAST(AVG(mem_used_bytes) AS INTEGER) AS mem_used_bytes,
+			CAST(AVG(mem_avail_bytes) AS INTEGER) AS mem_avail_bytes,
+			CAST(AVG(swap_used_bytes) AS INTEGER) AS swap_used_bytes,
+			CAST(MAX(swap_total_bytes) AS INTEGER) AS swap_total_bytes,
+			AVG(psi_cpu_some) AS psi_cpu_some,
+			AVG(psi_mem_some) AS psi_mem_some,
+			AVG(psi_io_some) AS psi_io_some,
+			CAST(AVG(disk_read_bps) AS INTEGER) AS disk_read_bps,
+			CAST(AVG(disk_write_bps) AS INTEGER) AS disk_write_bps,
+			CAST(AVG(net_rx_bps) AS INTEGER) AS net_rx_bps,
+			CAST(AVG(net_tx_bps) AS INTEGER) AS net_tx_bps,
+			MAX(temp_max_mc) AS temp_max_mc,
+			MAX(temp_limit_mc) AS temp_limit_mc,
+			MAX(fan_max_rpm) AS fan_max_rpm`;
+
+		const FIVE_MIN_MS = 300_000;
 		const spanMs = Math.max(1, now - sinceTs);
 		let rows: TelemetrySampleRow[];
 
-		if (resolution === "raw" && spanMs > 2 * 60 * 60 * 1000 && limit > 0) {
-			const bucketMs = Math.max(2000, Math.ceil(spanMs / limit));
-			rows = this.db
-				.query(
-					`SELECT
-						(ts / ?) * ? AS ts,
-						AVG(cpu_pct) AS cpu_pct,
-						AVG(load_1m) AS load_1m,
-						CAST(AVG(mem_used_bytes) AS INTEGER) AS mem_used_bytes,
-						CAST(AVG(mem_avail_bytes) AS INTEGER) AS mem_avail_bytes,
-						CAST(AVG(swap_used_bytes) AS INTEGER) AS swap_used_bytes,
-						CAST(MAX(swap_total_bytes) AS INTEGER) AS swap_total_bytes,
-						AVG(psi_cpu_some) AS psi_cpu_some,
-						AVG(psi_mem_some) AS psi_mem_some,
-						AVG(psi_io_some) AS psi_io_some,
-						CAST(AVG(disk_read_bps) AS INTEGER) AS disk_read_bps,
-						CAST(AVG(disk_write_bps) AS INTEGER) AS disk_write_bps,
-						CAST(AVG(net_rx_bps) AS INTEGER) AS net_rx_bps,
-						CAST(AVG(net_tx_bps) AS INTEGER) AS net_tx_bps,
-						MAX(temp_max_mc) AS temp_max_mc,
-						MAX(temp_limit_mc) AS temp_limit_mc,
-						MAX(fan_max_rpm) AS fan_max_rpm
-					 FROM telemetry_samples
-					 WHERE resolution = 'raw' AND ts >= ?
-					 GROUP BY ts / ?
-					 ORDER BY ts ASC
-					 LIMIT ?`,
-				)
-				.all(
-					bucketMs,
-					bucketMs,
-					sinceTs,
-					bucketMs,
-					limit,
-				) as TelemetrySampleRow[];
+		if (resolution === "raw") {
+			// When spanning > 2h of raw ticks, downsample evenly into <= limit buckets
+			// keeping the newest buckets up to `now` instead of truncating the tail.
+			if (spanMs > 2 * 60 * 60 * 1000) {
+				const bucketMs = Math.max(2000, Math.floor(spanMs / limit) + 1);
+				rows = (
+					this.db
+						.query(
+							`WITH bucketed AS (
+								SELECT
+									CAST((ts - ?) / ? AS INTEGER) AS bucket_idx,
+									ts AS sample_ts,
+									${RAW_COLS}
+								FROM telemetry_samples
+								WHERE resolution = 'raw' AND ts >= ?
+							),
+							grouped AS (
+								SELECT
+									MAX(sample_ts) AS bucket_ts,
+									${AGG_COLS}
+								FROM bucketed
+								GROUP BY bucket_idx
+							)
+							SELECT bucket_ts AS ts, ${RAW_COLS}
+							FROM grouped
+							ORDER BY bucket_ts DESC
+							LIMIT ?`,
+						)
+						.all(sinceTs, bucketMs, sinceTs, limit) as TelemetrySampleRow[]
+				).reverse();
+			} else {
+				rows = (
+					this.db
+						.query(
+							`SELECT ts, ${RAW_COLS}
+							 FROM telemetry_samples
+							 WHERE resolution = 'raw' AND ts >= ?
+							 ORDER BY ts DESC
+							 LIMIT ?`,
+						)
+						.all(sinceTs, limit) as TelemetrySampleRow[]
+				).reverse();
+			}
 		} else {
-			rows = (
-				this.db
-					.query(
-						`SELECT ts, cpu_pct, load_1m, mem_used_bytes, mem_avail_bytes, swap_used_bytes, swap_total_bytes,
-						        psi_cpu_some, psi_mem_some, psi_io_some, disk_read_bps, disk_write_bps,
-						        net_rx_bps, net_tx_bps, temp_max_mc, temp_limit_mc, fan_max_rpm
-						 FROM telemetry_samples
-						 WHERE resolution = ? AND ts >= ?
-						 ORDER BY ts DESC
-						 LIMIT ?`,
-					)
-					.all(resolution, sinceTs, limit) as TelemetrySampleRow[]
-			).reverse();
+			// Pre-aggregate recent 'raw' samples into 5m buckets before unioning with stored '5m'
+			// rollups so boundary/mixed buckets keep 1:1 weight parity per 5m interval.
+			const fiveMinPointsCte = `WITH five_min_points AS (
+				SELECT
+					bucket_ts,
+					${AGG_COLS}
+				FROM (
+					SELECT
+						ts AS bucket_ts,
+						${RAW_COLS}
+					FROM telemetry_samples
+					WHERE resolution = '5m' AND ts >= ?
+					UNION ALL
+					SELECT
+						(ts / ${FIVE_MIN_MS}) * ${FIVE_MIN_MS} AS bucket_ts,
+						${AGG_COLS}
+					FROM telemetry_samples
+					WHERE resolution = 'raw' AND ts >= ?
+					GROUP BY (ts / ${FIVE_MIN_MS}) * ${FIVE_MIN_MS}
+				)
+				GROUP BY bucket_ts
+			)`;
+
+			if (spanMs > limit * FIVE_MIN_MS) {
+				const bucketMs =
+					Math.ceil((Math.floor(spanMs / limit) + 1) / FIVE_MIN_MS) *
+					FIVE_MIN_MS;
+				rows = (
+					this.db
+						.query(
+							`${fiveMinPointsCte},
+							bucketed AS (
+								SELECT
+									CAST((CASE WHEN bucket_ts > ? THEN bucket_ts - ? ELSE 0 END) / ? AS INTEGER) AS bucket_idx,
+									bucket_ts,
+									${RAW_COLS}
+								FROM five_min_points
+							),
+							grouped AS (
+								SELECT
+									MAX(?, MAX(bucket_ts)) AS clamped_ts,
+									${AGG_COLS}
+								FROM bucketed
+								GROUP BY bucket_idx
+							)
+							SELECT clamped_ts AS ts, ${RAW_COLS}
+							FROM grouped
+							ORDER BY clamped_ts DESC
+							LIMIT ?`,
+						)
+						.all(
+							sinceTs,
+							sinceTs,
+							sinceTs,
+							sinceTs,
+							bucketMs,
+							sinceTs,
+							limit,
+						) as TelemetrySampleRow[]
+				).reverse();
+			} else {
+				rows = (
+					this.db
+						.query(
+							`${fiveMinPointsCte}
+							SELECT
+								MAX(?, bucket_ts) AS ts,
+								${RAW_COLS}
+							FROM five_min_points
+							ORDER BY bucket_ts DESC
+							LIMIT ?`,
+						)
+						.all(sinceTs, sinceTs, sinceTs, limit) as TelemetrySampleRow[]
+				).reverse();
+			}
 		}
 
 		return rows.map((r) => ({

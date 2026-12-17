@@ -624,6 +624,178 @@ describe("PruneDatabase & JobSupervisor", () => {
 		expect(history[0]?.jobId).toBeNull();
 	});
 
+	test("queryTelemetrySamples handles 30d/7d downsampling, raw-only <24h 5m views, and explicit now", () => {
+		const DAY_MS = 24 * 60 * 60 * 1000;
+		const FIVE_MIN_MS = 300_000;
+		// Virtual clock in 1970 (far from Date.now()) to verify 4th `now` parameter.
+		const now = 40 * DAY_MS + 123_456;
+		const makeSample = (ts: number, cpuPct: number) => ({
+			ts,
+			cpuPct,
+			perCorePct: [],
+			loadAvg: [0, 0, 0] as [number, number, number],
+			memUsedBytes: 1000,
+			memAvailBytes: 2000,
+			memTotalBytes: 3000,
+			swapUsedBytes: 0,
+			swapTotalBytes: 0,
+			psiCpuSome: 1,
+			psiMemSome: 0,
+			psiIoSome: 0,
+			diskReadBps: 100,
+			diskWriteBps: 200,
+			netRxBps: 0,
+			netTxBps: 0,
+			tempMaxMc: 50_000,
+			tempLimitMc: null,
+			fanMaxRpm: null,
+			topProcesses: [],
+			failedUnits: [],
+			journalUsageBytes: 0,
+			inspector: { accountingBasis: "procfs" as const, timestamp: ts },
+		});
+
+		// 1. Raw-only <24h queried at "5m" (fresh install before any pruneRetention rollup)
+		// Includes unaligned sinceTs boundary where (ts / 300000) * 300000 < sinceTs.
+		const baseBucket =
+			Math.floor((now - 12 * 3600_000) / FIVE_MIN_MS) * FIVE_MIN_MS;
+		const unalignedSince = baseBucket + 120_000;
+		db.recordTelemetrySample(makeSample(baseBucket + 150_000, 25));
+		db.recordTelemetrySample(makeSample(baseBucket + FIVE_MIN_MS + 5_000, 35));
+		db.recordTelemetrySample(makeSample(now - 5_000, 45));
+
+		const assertMonotonic = (rows: Array<{ ts: number }>) => {
+			for (let i = 1; i < rows.length; i++) {
+				const prev = rows[i - 1];
+				const curr = rows[i];
+				if (!prev || !curr) throw new Error("unexpected missing row");
+				expect(curr.ts).toBeGreaterThan(prev.ts);
+			}
+		};
+
+		const rawOnly5m = db.queryTelemetrySamples("5m", unalignedSince, 1000, now);
+		expect(rawOnly5m.length).toBe(3);
+		expect(rawOnly5m[0]?.ts).toBeGreaterThanOrEqual(unalignedSince);
+		expect(rawOnly5m[0]?.cpuPct).toBe(25);
+		expect(rawOnly5m[2]?.cpuPct).toBe(45);
+
+		// Raw-only >24h span (7d window) must also clamp bucket 0 ts >= sinceTs.
+		const rawOnly7d = db.queryTelemetrySamples(
+			"5m",
+			now - 7 * DAY_MS,
+			1000,
+			now,
+		);
+		expect(rawOnly7d.length).toBe(3);
+		expect(rawOnly7d[0]?.ts).toBeGreaterThanOrEqual(now - 7 * DAY_MS);
+
+		// limit <= 0 returns [].
+		expect(db.queryTelemetrySamples("5m", now - DAY_MS, 0, now)).toEqual([]);
+		expect(db.queryTelemetrySamples("raw", now - DAY_MS, -1, now)).toEqual([]);
+
+		// 2. 30d (8640 5m buckets) + 24h raw, and 7d (2016 5m buckets) + raw.
+		for (let i = 0; i < 8640; i++) {
+			const ts = now - 30 * DAY_MS + i * FIVE_MIN_MS;
+			if (ts < now - DAY_MS) {
+				db.recordTelemetrySample(makeSample(ts + 1_000, 20));
+			}
+		}
+		db.pruneRetention(now);
+		for (let i = 0; i < 288; i++) {
+			const ts = now - DAY_MS + i * FIVE_MIN_MS + 5_000;
+			db.recordTelemetrySample(makeSample(ts, 80));
+		}
+		db.recordTelemetrySample(makeSample(now - 1_000, 99));
+
+		const hist30d = db.queryTelemetrySamples(
+			"5m",
+			now - 30 * DAY_MS,
+			1000,
+			now,
+		);
+		expect(hist30d.length).toBeGreaterThan(500);
+		expect(hist30d.length).toBeLessThanOrEqual(1000);
+		expect(hist30d[0]?.ts).toBeGreaterThanOrEqual(now - 30 * DAY_MS);
+		expect(hist30d.at(-1)?.ts).toBeGreaterThanOrEqual(now - FIVE_MIN_MS);
+		assertMonotonic(hist30d);
+
+		const hist7d = db.queryTelemetrySamples("5m", now - 7 * DAY_MS, 1000, now);
+		expect(hist7d.length).toBeGreaterThan(500);
+		expect(hist7d.length).toBeLessThanOrEqual(1000);
+		expect(hist7d[0]?.ts).toBeGreaterThanOrEqual(now - 7 * DAY_MS);
+		expect(hist7d.at(-1)?.ts).toBeGreaterThanOrEqual(now - FIVE_MIN_MS);
+		assertMonotonic(hist7d);
+
+		// 3. "raw" >2h downsampling preserves tail up to `now` instead of truncating oldest.
+		const raw24h = db.queryTelemetrySamples("raw", now - DAY_MS, 10, now);
+		expect(raw24h.length).toBe(10);
+		expect(raw24h.at(-1)?.ts).toBeGreaterThanOrEqual(now - 2_000);
+		assertMonotonic(raw24h);
+	});
+
+	test("queryTelemetrySamples preserves 1:1 weight parity between stored 5m rollups and raw samples", () => {
+		const DAY_MS = 24 * 60 * 60 * 1000;
+		const FIVE_MIN_MS = 300_000;
+		const boundaryBucket =
+			Math.floor((40 * DAY_MS) / FIVE_MIN_MS) * FIVE_MIN_MS;
+		const makeSample = (ts: number, cpuPct: number) => ({
+			ts,
+			cpuPct,
+			perCorePct: [],
+			loadAvg: [0, 0, 0] as [number, number, number],
+			memUsedBytes: 1000,
+			memAvailBytes: 2000,
+			memTotalBytes: 3000,
+			swapUsedBytes: 0,
+			swapTotalBytes: 0,
+			psiCpuSome: 1,
+			psiMemSome: 0,
+			psiIoSome: 0,
+			diskReadBps: 100,
+			diskWriteBps: 200,
+			netRxBps: 0,
+			netTxBps: 0,
+			tempMaxMc: 50_000,
+			tempLimitMc: null,
+			fanMaxRpm: null,
+			topProcesses: [],
+			failedUnits: [],
+			journalUsageBytes: 0,
+			inspector: { accountingBasis: "procfs" as const, timestamp: ts },
+		});
+
+		// Same 5m bucket: 1 stored '5m' row (cpu=10) + 9 'raw' rows (cpu=90) -> 1:1 parity = 50 (not 82).
+		db.recordTelemetrySample(makeSample(boundaryBucket + 1_000, 10));
+		db.pruneRetention(boundaryBucket + DAY_MS + 2_000);
+		for (let i = 1; i <= 9; i++) {
+			db.recordTelemetrySample(makeSample(boundaryBucket + i * 10_000, 90));
+		}
+		const sameBucket = db.queryTelemetrySamples(
+			"5m",
+			boundaryBucket,
+			100,
+			boundaryBucket + FIVE_MIN_MS,
+		);
+		expect(sameBucket.length).toBe(1);
+		expect(sameBucket[0]?.cpuPct).toBe(50);
+
+		// Across adjacent 5m buckets in a downsampled macro-bucket:
+		// boundaryBucket+FIVE_MIN_MS has 9 raw samples (cpu=90) vs boundaryBucket (avg=50) -> macro avg = 70.
+		for (let i = 1; i <= 9; i++) {
+			db.recordTelemetrySample(
+				makeSample(boundaryBucket + FIVE_MIN_MS + i * 10_000, 90),
+			);
+		}
+		const macroDownsampled = db.queryTelemetrySamples(
+			"5m",
+			boundaryBucket,
+			1,
+			boundaryBucket + 2 * FIVE_MIN_MS,
+		);
+		expect(macroDownsampled.length).toBe(1);
+		expect(macroDownsampled[0]?.cpuPct).toBe(70);
+	});
+
 	test("appends single [truncated] marker past 2,000 job_logs lines", async () => {
 		const bus = new EngineEventBus();
 		const supervisor = new JobSupervisor(db, bus);
