@@ -27,6 +27,7 @@ export interface JobExecutionContext {
 	setProgress: (pct: number) => void;
 	setPhase: (phase: JobPhase, cancelMode?: CancelMode) => void;
 	deferCancel: () => void;
+	markCommitted?: () => void;
 	log: (stream: "stdout" | "stderr" | "meta", line: string) => void;
 }
 
@@ -276,13 +277,10 @@ export class JobSupervisor {
 		}
 	}
 
-	private getActiveMutationLockScopes(): Set<JobLockScope> {
+	private getActiveLockScopes(): Set<JobLockScope> {
 		const scopes = new Set<JobLockScope>();
-		const mutationIds = this.runningByLane.get("mutation");
-		if (!mutationIds) return scopes;
-		for (const id of mutationIds) {
-			const entry = this.active.get(id);
-			if (entry?.record.lockScope && entry.record.lockScope !== "none") {
+		for (const entry of this.active.values()) {
+			if (entry.record.lockScope && entry.record.lockScope !== "none") {
 				scopes.add(entry.record.lockScope);
 			}
 		}
@@ -295,21 +293,14 @@ export class JobSupervisor {
 		if (!queue || !runningSet) return;
 
 		const cap = LANE_CONCURRENCY[lane];
-		const activeMutationScopes =
-			lane === "probe"
-				? this.getActiveMutationLockScopes()
-				: new Set<JobLockScope>();
+		const activeScopes = this.getActiveLockScopes();
 
 		let i = 0;
 		while (runningSet.size < cap && i < queue.length) {
 			const next = queue[i];
 			if (!next) break;
 
-			if (
-				lane === "probe" &&
-				next.lockScope !== "none" &&
-				activeMutationScopes.has(next.lockScope)
-			) {
+			if (next.lockScope !== "none" && activeScopes.has(next.lockScope)) {
 				if (next.record.status !== "waiting-for-lock") {
 					next.record.status = "waiting-for-lock";
 					this.persistStatus(next.record);
@@ -320,6 +311,9 @@ export class JobSupervisor {
 			}
 
 			queue.splice(i, 1);
+			if (next.lockScope !== "none") {
+				activeScopes.add(next.lockScope);
+			}
 			this.startEntry(next);
 		}
 	}
@@ -356,6 +350,8 @@ export class JobSupervisor {
 			}
 		};
 
+		let committedSucceeded = false;
+
 		const ctx: JobExecutionContext = {
 			jobId: record.id,
 			signal: controller.signal,
@@ -390,14 +386,24 @@ export class JobSupervisor {
 				this.persistStatus(record);
 				this.bus.publishJobUpdated({ ...record });
 			},
+			markCommitted: () => {
+				committedSucceeded = true;
+				activeEntry.cancelDeferred = false;
+				if (record.status === "cancelling") {
+					record.status = "running";
+					this.persistStatus(record);
+					this.bus.publishJobUpdated({ ...record });
+				}
+			},
 			log: (stream, line) => {
 				this.appendLog(activeEntry, stream, line);
 			},
 		};
 
 		const isCancelled = () =>
-			record.status === "cancelling" ||
-			(controller.signal.aborted && !activeEntry.cancelDeferred);
+			!committedSucceeded &&
+			(record.status === "cancelling" ||
+				(controller.signal.aborted && !activeEntry.cancelDeferred));
 
 		activeEntry.done = run(ctx)
 			.then(() => {
@@ -434,9 +440,17 @@ export class JobSupervisor {
 				runningSet.delete(record.id);
 				this.persistStatus(record);
 				this.bus.publishJobUpdated({ ...record });
-				this.pumpLane(record.lane);
-				if (record.lane === "mutation") {
-					this.pumpLane("probe");
+				if (record.lockScope && record.lockScope !== "none") {
+					for (const lane of [
+						"mutation",
+						"probe",
+						"scan",
+						"telemetry",
+					] as const) {
+						this.pumpLane(lane);
+					}
+				} else {
+					this.pumpLane(record.lane);
 				}
 				this.flushCommitWaiters();
 			});

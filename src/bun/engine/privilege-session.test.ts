@@ -911,6 +911,91 @@ describe("PrivilegeSessionManager", () => {
 		expect(job.totalRemoved).toBe(2);
 	});
 
+	test("executeForJob with allowAfterAbort omits cancelMode in ctx.setPhase and skips ctx.deferCancel", async () => {
+		const bus = new EngineEventBus();
+		const transport: HelperTransport = {
+			async spawn(): Promise<HelperProcessHandle> {
+				let frameCb: ((f: Record<string, unknown>) => void) | undefined;
+				setTimeout(() => {
+					frameCb?.({ type: "ready", protocol: 1, mode: "session", pid: 5005 });
+				}, 5);
+				return {
+					sendLine: (line) => {
+						const req = JSON.parse(line) as { id: string; action: string };
+						if (req.action === "shutdown") return;
+						setTimeout(() => {
+							frameCb?.({
+								type: "phase",
+								id: req.id,
+								phase: "preparing",
+								cancel_mode: "immediate",
+							});
+							frameCb?.({
+								type: "phase",
+								id: req.id,
+								phase: "committing",
+								cancel_mode: "commit-guarded",
+							});
+							frameCb?.({
+								type: "cancel_deferred",
+								id: req.id,
+							});
+							frameCb?.({
+								type: "result",
+								id: req.id,
+								ok: true,
+								data: { exitCode: 0, snapshotId: 79 },
+							});
+						}, 5);
+					},
+					onFrame: (cb) => {
+						frameCb = cb;
+					},
+					onExit: () => {},
+					close: () => {},
+				};
+			},
+		};
+		const mgr = new PrivilegeSessionManager(bus, transport);
+		mgr.configure({
+			helperInstalled: true,
+			helperPath: "/usr/lib/prune/prune-helper-session",
+			polkitAgentDetected: true,
+			leaseTimeout: "after-task",
+		});
+
+		const job = createTestJobContext("job_allow_after_abort_guard");
+		const reqPhases: Array<{ phase: JobPhase; cancelMode?: CancelMode }> = [];
+		let reqDeferredCalls = 0;
+
+		const res = await mgr.executeForJob("session", job.ctx, {
+			action: "snapshot_create_post",
+			params: {
+				tool: "snapper",
+				job_id: job.ctx.jobId,
+				pre_id: 77,
+				failed: true,
+			},
+			allowAfterAbort: true,
+			onPhase: (phase, cancelMode) => reqPhases.push({ phase, cancelMode }),
+			onCancelDeferred: () => {
+				reqDeferredCalls += 1;
+			},
+		});
+
+		expect(res.snapshotId).toBe(79);
+		expect(job.phases).toEqual([
+			{ phase: "preparing", cancelMode: undefined },
+			{ phase: "committing", cancelMode: undefined },
+		]);
+		expect(job.deferCancelCalls).toBe(0);
+		expect(reqPhases).toEqual([
+			{ phase: "preparing", cancelMode: "immediate" },
+			{ phase: "committing", cancelMode: "commit-guarded" },
+		]);
+		expect(reqDeferredCalls).toBe(1);
+	});
+
 	test("createSubprocessTransport spawns parameterized argv and envOverride over NDJSON", async () => {
 		const bus = new EngineEventBus();
 		const script = [

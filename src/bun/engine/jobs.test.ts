@@ -1,0 +1,151 @@
+import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { PruneDatabase } from "./db";
+import { EngineEventBus } from "./event-bus";
+import { JobSupervisor } from "./jobs";
+
+describe("JobSupervisor lockScope & markCommitted", () => {
+	let sandboxDir: string;
+	let db: PruneDatabase;
+	let bus: EngineEventBus;
+	let supervisor: JobSupervisor;
+
+	beforeEach(() => {
+		sandboxDir = mkdtempSync("/tmp/prune-sandbox-jobs-");
+		writeFileSync(
+			join(sandboxDir, ".prune-test-sandbox"),
+			"PRUNE_TEST_SANDBOX_V1\n",
+		);
+		db = new PruneDatabase(join(sandboxDir, "prune.db"));
+		bus = new EngineEventBus();
+		supervisor = new JobSupervisor(db, bus);
+	});
+
+	afterEach(() => {
+		db.close();
+		rmSync(sandboxDir, { recursive: true, force: true });
+	});
+
+	test("gates mutation and same-scope probe/scan jobs bidirectionally across lanes", async () => {
+		const events: string[] = [];
+		let releaseProbe1!: () => void;
+		const probe1Barrier = new Promise<void>((r) => {
+			releaseProbe1 = r;
+		});
+
+		const probe1 = supervisor.submit({
+			domain: "updates",
+			kind: "updates_probe",
+			lane: "probe",
+			lockScope: "pkg-db",
+			run: async () => {
+				events.push("probe1:start");
+				await probe1Barrier;
+				events.push("probe1:end");
+			},
+		});
+
+		// Second probe with same lockScope must wait even though probe concurrency is 2.
+		const probe2 = supervisor.submit({
+			domain: "cleaner",
+			kind: "pkg_cache_probe",
+			lane: "probe",
+			lockScope: "pkg-db",
+			run: async () => {
+				events.push("probe2:start");
+			},
+		});
+
+		// Unrelated probe (lockScope: 'none') must NOT be blocked in probe slot 2.
+		const probeFree = supervisor.submit({
+			domain: "telemetry",
+			kind: "telemetry_sample",
+			lane: "probe",
+			lockScope: "none",
+			run: async () => {
+				events.push("probeFree:start");
+			},
+		});
+
+		// Queued mutation with matching lockScope must wait for active probe1.
+		const mutPkg = supervisor.submit({
+			domain: "updates",
+			kind: "pkg_upgrade",
+			lane: "mutation",
+			lockScope: "pkg-db",
+			run: async () => {
+				events.push("mutPkg:start");
+			},
+		});
+
+		// Queued scan with matching lockScope must also wait for active probe1.
+		const scanPkg = supervisor.submit({
+			domain: "storage",
+			kind: "pkg_scan",
+			lane: "scan",
+			lockScope: "pkg-db",
+			run: async () => {
+				events.push("scanPkg:start");
+			},
+		});
+
+		await Bun.sleep(25);
+		expect(db.getJob(probe1.jobId)?.status).toBe("running");
+		expect(db.getJob(probe2.jobId)?.status).toBe("waiting-for-lock");
+		expect(db.getJob(probeFree.jobId)?.status).toBe("succeeded");
+		expect(db.getJob(mutPkg.jobId)?.status).toBe("waiting-for-lock");
+		expect(db.getJob(scanPkg.jobId)?.status).toBe("waiting-for-lock");
+
+		releaseProbe1();
+		await Bun.sleep(40);
+
+		expect(db.getJob(probe1.jobId)?.status).toBe("succeeded");
+		expect(db.getJob(probe2.jobId)?.status).toBe("succeeded");
+		expect(db.getJob(mutPkg.jobId)?.status).toBe("succeeded");
+		expect(db.getJob(scanPkg.jobId)?.status).toBe("succeeded");
+		expect(events[0]).toBe("probe1:start");
+		expect(events).toContain("probeFree:start");
+		expect(events.indexOf("probe1:end")).toBeLessThan(
+			events.indexOf("mutPkg:start"),
+		);
+		expect(events.indexOf("probe1:end")).toBeLessThan(
+			events.indexOf("probe2:start"),
+		);
+		expect(events.indexOf("probe1:end")).toBeLessThan(
+			events.indexOf("scanPkg:start"),
+		);
+	});
+
+	test("markCommitted clears re-armed cancelling state so committed job ends succeeded", async () => {
+		let releaseCommit!: () => void;
+		const commitBarrier = new Promise<void>((r) => {
+			releaseCommit = r;
+		});
+
+		const job = supervisor.submit({
+			domain: "updates",
+			kind: "pkg_upgrade",
+			lane: "mutation",
+			lockScope: "pkg-db",
+			run: async (ctx) => {
+				await Bun.sleep(15);
+				ctx.deferCancel();
+				await commitBarrier;
+				ctx.setPhase("verifying", "immediate");
+				ctx.markCommitted?.();
+			},
+		});
+
+		await supervisor.cancelJob(job.jobId);
+		await Bun.sleep(30);
+		expect(db.getJob(job.jobId)?.status).toBe("running");
+
+		releaseCommit();
+		await Bun.sleep(30);
+
+		const finalRecord = db.getJob(job.jobId);
+		expect(finalRecord?.status).toBe("succeeded");
+		expect(finalRecord?.progressPct).toBe(100);
+	});
+});

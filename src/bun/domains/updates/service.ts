@@ -597,14 +597,20 @@ export class UpdatesService {
 				: recoveryHint,
 		};
 
+		const isCancelled =
+			(upgradeError instanceof AppError && upgradeError.code === "Cancelled") ||
+			(upgradeError instanceof Error && upgradeError.name === "AbortError");
+
 		this.db.recordActionHistory({
 			id: `act_${randomUUID().slice(0, 12)}`,
 			jobId: ctx.jobId,
 			domain: "updates",
 			actionType: "pkg_upgrade",
-			summary: upgradeError
-				? `Update (${opts.source}) failed cleanly`
-				: `Updated ${opts.source} packages`,
+			summary: isCancelled
+				? `Update (${opts.source}) cancelled`
+				: upgradeError
+					? `Update (${opts.source}) failed cleanly`
+					: `Updated ${opts.source} packages`,
 			bytesDelta: 0,
 			rollbackRef,
 			inspector: {
@@ -614,7 +620,7 @@ export class UpdatesService {
 				jobId: ctx.jobId,
 				notes: applyResult.recoveryHint,
 			},
-			status: upgradeError ? "failed" : "succeeded",
+			status: isCancelled ? "cancelled" : upgradeError ? "failed" : "succeeded",
 			createdAt: now,
 		});
 
@@ -638,6 +644,7 @@ export class UpdatesService {
 				await this.privilegeSession.runJobTask("session", ctx, (priv) =>
 					this.applyWithPrivilegedSession(ctx, priv, opts),
 				);
+				ctx.markCommitted?.();
 				ctx.setProgress(100);
 			},
 		});
