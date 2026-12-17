@@ -346,6 +346,177 @@ describe("PruneDatabase & JobSupervisor", () => {
 		expect(db.getJob(deferredFailure.jobId)?.errorCode).toBe("CommandFailed");
 	});
 
+	test("marks job cancelled on post-commit AppError('Cancelled') and re-arms deferred cancel on setPhase('immediate')", async () => {
+		const bus = new EngineEventBus();
+		const supervisor = new JobSupervisor(db, bus);
+
+		let releasePostCommitCancel!: () => void;
+		const postCommitBarrier = new Promise<void>((r) => {
+			releasePostCommitCancel = r;
+		});
+		const postCommitCancel = supervisor.submit({
+			domain: "overview",
+			kind: "one_tap",
+			lane: "mutation",
+			run: async (ctx) => {
+				await Bun.sleep(15);
+				ctx.deferCancel();
+				await postCommitBarrier;
+				throw new AppError("Cancelled", "post-commit cleanup cancelled");
+			},
+		});
+
+		await supervisor.cancelJob(postCommitCancel.jobId);
+		await Bun.sleep(30);
+		expect(db.getJob(postCommitCancel.jobId)?.status).toBe("running");
+		expect(db.getJob(postCommitCancel.jobId)?.cancelMode).toBe(
+			"commit-guarded",
+		);
+
+		releasePostCommitCancel();
+		await Bun.sleep(30);
+		const cancelledJob = db.getJob(postCommitCancel.jobId);
+		expect(cancelledJob?.status).toBe("cancelled");
+		expect(cancelledJob?.errorCode).toBeUndefined();
+		expect(cancelledJob?.errorMessage).toBeUndefined();
+
+		let signalAbortedAfterRearm = false;
+		let releaseRearm!: () => void;
+		const rearmBarrier = new Promise<void>((r) => {
+			releaseRearm = r;
+		});
+		const rearmJob = supervisor.submit({
+			domain: "updates",
+			kind: "pkg_upgrade",
+			lane: "mutation",
+			run: async (ctx) => {
+				await Bun.sleep(15);
+				ctx.deferCancel();
+				await rearmBarrier;
+				ctx.setPhase("verifying", "immediate");
+				signalAbortedAfterRearm = ctx.signal.aborted;
+			},
+		});
+
+		await supervisor.cancelJob(rearmJob.jobId);
+		await Bun.sleep(30);
+		releaseRearm();
+		await Bun.sleep(30);
+		expect(signalAbortedAfterRearm).toBe(true);
+		const rearmedRecord = db.getJob(rearmJob.jobId);
+		expect(rearmedRecord?.status).toBe("cancelled");
+		expect(rearmedRecord?.errorCode).toBeUndefined();
+	});
+
+	test("cancelAllOnShutdown awaits immediate jobs settlement, falls back when onCancel throws, and skips commit-guarded transitions", async () => {
+		const bus = new EngineEventBus();
+		const supervisor = new JobSupervisor(db, bus);
+
+		const abortJob = supervisor.submit({
+			domain: "storage",
+			kind: "storage_scan",
+			lane: "scan",
+			run: async (ctx) => {
+				await new Promise<void>((resolve) => {
+					if (ctx.signal.aborted) {
+						resolve();
+						return;
+					}
+					ctx.signal.addEventListener("abort", () => resolve(), { once: true });
+				});
+				await Bun.sleep(25);
+			},
+		});
+
+		let onCancelCleanupDone = false;
+		let releaseOnCancelRun!: () => void;
+		const onCancelJob = supervisor.submit({
+			domain: "telemetry",
+			kind: "telemetry_sample",
+			lane: "probe",
+			onCancel: async () => {
+				await Bun.sleep(15);
+				onCancelCleanupDone = true;
+				releaseOnCancelRun();
+			},
+			run: async () => {
+				await new Promise<void>((resolve) => {
+					releaseOnCancelRun = resolve;
+				});
+				await Bun.sleep(20);
+			},
+		});
+
+		const throwingOnCancelJob = supervisor.submit({
+			domain: "firmware-drivers",
+			kind: "fwupd_probe",
+			lane: "probe",
+			onCancel: async () => {
+				throw new Error("onCancel failed");
+			},
+			run: async (ctx) => {
+				await new Promise<void>((resolve) => {
+					if (ctx.signal.aborted) {
+						resolve();
+						return;
+					}
+					ctx.signal.addEventListener("abort", () => resolve(), { once: true });
+				});
+				await Bun.sleep(15);
+			},
+		});
+
+		// Queued job on scan lane (behind abortJob)
+		const queuedJob = supervisor.submit({
+			domain: "storage",
+			kind: "storage_scan",
+			lane: "scan",
+			run: async () => {},
+		});
+
+		// Job that transitions to commit-guarded inside onCancel must NOT be awaited
+		let releaseGuarded!: () => void;
+		let guardedCtx!: { deferCancel: () => void };
+		const guardedJob = supervisor.submit({
+			domain: "updates",
+			kind: "pkg_upgrade",
+			lane: "mutation",
+			onCancel: async () => {
+				guardedCtx.deferCancel();
+			},
+			run: async (ctx) => {
+				guardedCtx = ctx;
+				await new Promise<void>((resolve) => {
+					releaseGuarded = resolve;
+				});
+			},
+		});
+
+		await Bun.sleep(15);
+		await supervisor.cancelAllOnShutdown();
+
+		expect(onCancelCleanupDone).toBe(true);
+		for (const id of [
+			abortJob.jobId,
+			onCancelJob.jobId,
+			throwingOnCancelJob.jobId,
+			queuedJob.jobId,
+		]) {
+			const record = db.getJob(id);
+			expect(record?.status).toBe("cancelled");
+			expect(record?.finishedAt).toBeDefined();
+		}
+
+		expect(supervisor.hasActiveCommitGuardedJob()).toBe(true);
+		expect(db.getJob(guardedJob.jobId)?.status).toBe("running");
+
+		const waitPromise = supervisor.waitForCommitGuardedJobs();
+		releaseGuarded();
+		await waitPromise;
+		await Bun.sleep(20);
+		expect(db.getJob(guardedJob.jobId)?.status).toBe("succeeded");
+	});
+
 	test("rolls up >24h telemetry_samples, caps scan_snapshots at 5, and sets action_history.job_id NULL on job expiry", () => {
 		const now = Date.now();
 		const oldTs = now - 26 * 60 * 60 * 1000;

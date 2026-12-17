@@ -582,12 +582,16 @@ export class CleanerService {
 				});
 			}
 
-			if (privTargets.length > 0 && ctx.signal.aborted) {
+			if (
+				privTargets.length > 0 &&
+				unprivTargets.length > 0 &&
+				ctx.signal.aborted
+			) {
 				ctx.log(
 					"meta",
 					"Skipping remaining unprivileged targets after deferred cancellation",
 				);
-				return { applied, freedBytes, stagedCount };
+				throw new AppError("Cancelled", "Cleanup cancelled");
 			}
 
 			// Now run unprivileged deletions/staging/purges after Pre-Flight and Polkit auth passed.

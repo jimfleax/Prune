@@ -387,6 +387,7 @@ export class BackendRuntime {
 				}
 				return false;
 			}
+			await this.supervisor.cancelAllOnShutdown();
 		}
 
 		await this.privilegeSession.lock({ force: true });

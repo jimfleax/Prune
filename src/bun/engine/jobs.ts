@@ -56,6 +56,7 @@ interface ActiveEntry {
 	onCancel?: () => Promise<void> | void;
 	logSeq: number;
 	cancelDeferred: boolean;
+	done: Promise<void>;
 }
 
 export class JobSupervisor {
@@ -203,22 +204,74 @@ export class JobSupervisor {
 	}
 
 	async cancelAllOnShutdown(): Promise<void> {
-		for (const q of this.queues.values()) {
-			for (const item of q) {
-				item.record.status = "cancelled";
-				item.record.finishedAt = Date.now();
-				this.persistStatus(item.record);
+		while (true) {
+			let drainedAny = false;
+			for (const q of this.queues.values()) {
+				if (q.length > 0) {
+					drainedAny = true;
+				}
+				for (const item of q) {
+					item.record.status = "cancelled";
+					item.record.finishedAt = Date.now();
+					this.persistStatus(item.record);
+					this.bus.publishJobUpdated({ ...item.record });
+				}
+				q.length = 0;
 			}
-			q.length = 0;
-		}
-		for (const entry of this.active.values()) {
-			if (entry.record.cancelMode === "immediate") {
+
+			const immediateEntries = [...this.active.values()].filter(
+				(entry) => entry.record.cancelMode === "immediate",
+			);
+			if (!drainedAny && immediateEntries.length === 0) {
+				break;
+			}
+
+			for (const entry of immediateEntries) {
+				if (
+					this.active.get(entry.record.id) !== entry ||
+					entry.record.cancelMode !== "immediate"
+				) {
+					continue;
+				}
 				entry.cancelDeferred = false;
+				if (entry.record.status !== "cancelling") {
+					entry.record.status = "cancelling";
+					this.persistStatus(entry.record);
+					this.bus.publishJobUpdated({ ...entry.record });
+				}
 				if (entry.onCancel) {
-					await entry.onCancel();
-				} else {
+					try {
+						await entry.onCancel();
+					} catch {
+						if (!entry.controller.signal.aborted) {
+							entry.controller.abort();
+						}
+					}
+				} else if (!entry.controller.signal.aborted) {
 					entry.controller.abort();
 				}
+			}
+
+			const pendingDone = [...this.active.values()]
+				.filter((entry) => entry.record.cancelMode === "immediate")
+				.map((entry) => entry.done);
+			if (pendingDone.length > 0) {
+				await Promise.allSettled(pendingDone);
+			} else {
+				const hasMoreQueued = [...this.queues.values()].some(
+					(q) => q.length > 0,
+				);
+				if (!hasMoreQueued) {
+					break;
+				}
+			}
+		}
+	}
+
+	private flushCommitWaiters(): void {
+		if (!this.hasActiveCommitGuardedJob()) {
+			while (this.commitWaiters.length > 0) {
+				this.commitWaiters.shift()?.();
 			}
 		}
 	}
@@ -283,6 +336,7 @@ export class JobSupervisor {
 			onCancel,
 			logSeq: 0,
 			cancelDeferred: false,
+			done: Promise.resolve(),
 		};
 
 		record.status = "running";
@@ -317,9 +371,19 @@ export class JobSupervisor {
 					revertCancelIfCommitGuarded();
 				} else if (cancelMode) {
 					record.cancelMode = cancelMode;
+					if (activeEntry.cancelDeferred) {
+						activeEntry.cancelDeferred = false;
+						record.status = "cancelling";
+						if (!controller.signal.aborted) {
+							controller.abort();
+						}
+					}
 				}
 				this.persistStatus(record);
 				this.bus.publishJobUpdated({ ...record });
+				if (cancelMode && cancelMode !== "commit-guarded") {
+					this.flushCommitWaiters();
+				}
 			},
 			deferCancel: () => {
 				revertCancelIfCommitGuarded();
@@ -335,7 +399,7 @@ export class JobSupervisor {
 			record.status === "cancelling" ||
 			(controller.signal.aborted && !activeEntry.cancelDeferred);
 
-		void run(ctx)
+		activeEntry.done = run(ctx)
 			.then(() => {
 				if (isCancelled()) {
 					record.status = "cancelled";
@@ -345,7 +409,10 @@ export class JobSupervisor {
 				}
 			})
 			.catch((err: unknown) => {
-				if (isCancelled()) {
+				if (
+					isCancelled() ||
+					(err instanceof AppError && err.code === "Cancelled")
+				) {
 					record.status = "cancelled";
 					return;
 				}
@@ -371,11 +438,7 @@ export class JobSupervisor {
 				if (record.lane === "mutation") {
 					this.pumpLane("probe");
 				}
-				if (!this.hasActiveCommitGuardedJob()) {
-					while (this.commitWaiters.length > 0) {
-						this.commitWaiters.shift()?.();
-					}
-				}
+				this.flushCommitWaiters();
 			});
 	}
 
