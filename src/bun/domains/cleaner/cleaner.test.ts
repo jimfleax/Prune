@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import {
 	existsSync,
+	linkSync,
 	lstatSync,
 	mkdirSync,
 	mkdtempSync,
@@ -29,6 +30,10 @@ import {
 } from "#bun/platform/test-shim.ts";
 import { AppError } from "#shared/errors.ts";
 import type { SystemCapabilities } from "#shared/schemas/system.ts";
+import {
+	cleanDirectoryContentsUnprivileged,
+	measureDirTree,
+} from "./adapters/targets";
 import { CleanerService, planSafeTargets } from "./index";
 import type { CleanerEnvironment } from "./types";
 
@@ -1182,6 +1187,566 @@ describe("CleanerService (sandboxed)", () => {
 		});
 		expect(cleaner.getLatestPreview().previewHash).toBe(res2.previewHash);
 	});
+
+	test("invalidates in-memory preview, DB scan_snapshots, and stale in-flight previews after applyTargets", async () => {
+		const thumbDir = join(env.xdgCacheHome, "thumbnails");
+		mkdirSync(thumbDir, { recursive: true });
+		writeFileSync(join(thumbDir, "inv.png"), "T".repeat(4096));
+
+		let holdJournal = false;
+		let resolveStarted!: () => void;
+		const journalStarted = new Promise<void>((r) => {
+			resolveStarted = r;
+		});
+		let resolveRelease!: () => void;
+		const journalRelease = new Promise<void>((r) => {
+			resolveRelease = r;
+		});
+
+		const runner: CommandRunner = {
+			hasBinary: () => false,
+			async run(argv) {
+				if (argv[0] === "journalctl" && argv[1] === "--disk-usage") {
+					if (holdJournal) {
+						resolveStarted();
+						await journalRelease;
+					}
+					return {
+						exitCode: 0,
+						stdout:
+							"Archived and active journals take up 10.0M in the file system.\n",
+						stderr: "",
+					};
+				}
+				return { exitCode: 1, stdout: "", stderr: "" };
+			},
+			async stream() {
+				return { exitCode: 1, stdout: "", stderr: "" };
+			},
+		};
+
+		const caps: SystemCapabilities = {
+			distroId: "fedora",
+			distroName: "Fedora",
+			distroFamily: "fedora",
+			packageManagers: [],
+			snapshotTools: [],
+			isImmutableOs: false,
+			hasSystemd: true,
+			hasPolkitAgent: false,
+			hasHelperInstalled: false,
+			hasFwupd: false,
+			hasPkexec: false,
+			hasJournalctl: true,
+			hasSensors: false,
+			mounts: [],
+			excludedMounts: [],
+		};
+
+		const cleaner = new CleanerService({
+			supervisor,
+			db,
+			runner,
+			privilegeSession: new PrivilegeSessionManager(bus),
+			trashService,
+			getCapabilities: () => caps,
+			env,
+		});
+
+		const preview = await cleaner.runPreviewNow();
+		expect(db.countScanSnapshots("cleaner-preview", "system")).toBe(1);
+
+		// Failing before any target mutates preserves preview & DB snapshot.
+		const failJob = cleaner.startApply(["thumbnails", "journal_vacuum"], {
+			expectedHash: preview.previewHash,
+		});
+		const failRec = await waitForCleanerJob(db, failJob.jobId);
+		expect(failRec.status).toBe("failed");
+		expect(cleaner.getLatestPreview().previewHash).toBe(preview.previewHash);
+		expect(db.countScanSnapshots("cleaner-preview", "system")).toBe(1);
+
+		// Start an in-flight preview BEFORE apply completes; it must not repopulate cache after invalidation.
+		holdJournal = true;
+		const stalePreviewPromise = cleaner.runPreviewNow();
+		await journalStarted;
+
+		const okJob = cleaner.startApply(["thumbnails"], {
+			expectedHash: preview.previewHash,
+		});
+		const okRec = await waitForCleanerJob(db, okJob.jobId);
+		expect(okRec.status).toBe("succeeded");
+
+		expect(cleaner.getLatestPreview()).toEqual({ items: [], previewHash: "" });
+		expect(db.countScanSnapshots("cleaner-preview", "system")).toBe(0);
+
+		resolveRelease();
+		await stalePreviewPromise;
+		expect(cleaner.getLatestPreview()).toEqual({ items: [], previewHash: "" });
+		expect(db.countScanSnapshots("cleaner-preview", "system")).toBe(0);
+
+		// Fresh CleanerService instance must also see invalidated snapshot.
+		const freshCleaner = new CleanerService({
+			supervisor,
+			db,
+			runner,
+			privilegeSession: new PrivilegeSessionManager(bus),
+			trashService,
+			getCapabilities: () => caps,
+			env,
+		});
+		expect(freshCleaner.getLatestPreview()).toEqual({
+			items: [],
+			previewHash: "",
+		});
+
+		// Re-applying with invalidated hash fails closed with PreviewDrifted.
+		expect(() =>
+			cleaner.startApply(["thumbnails"], { expectedHash: preview.previewHash }),
+		).toThrow();
+	});
+
+	test("excludes trash-delegated targets (downloads_old, prune_staging_trash) from cleanup_apply history while preserving return totals", async () => {
+		const thumbDir = join(env.xdgCacheHome, "thumbnails");
+		mkdirSync(thumbDir, { recursive: true });
+		const thumbFile = join(thumbDir, "hist-thumb.png");
+		writeFileSync(thumbFile, "T".repeat(4096));
+		const thumbSt = lstatSync(thumbFile);
+		const thumbBytes = Number(thumbSt.blocks) * 512 || Number(thumbSt.size);
+
+		const downloadsDir = join(env.homeDir, "Downloads");
+		mkdirSync(downloadsDir, { recursive: true });
+		const oldDlFile = join(downloadsDir, "old-archive.tar.gz");
+		writeFileSync(oldDlFile, "D".repeat(8192));
+		const dlSt = lstatSync(oldDlFile);
+		const dlBytes = Number(dlSt.blocks) * 512 || Number(dlSt.size);
+
+		const futureEnv: CleanerEnvironment = {
+			...env,
+			nowMs: () => Date.now() + 95 * 24 * 60 * 60 * 1000,
+		};
+		const caps: SystemCapabilities = {
+			distroId: "fedora",
+			distroName: "Fedora",
+			distroFamily: "fedora",
+			packageManagers: [],
+			snapshotTools: [],
+			isImmutableOs: false,
+			hasSystemd: false,
+			hasPolkitAgent: false,
+			hasHelperInstalled: false,
+			hasFwupd: false,
+			hasPkexec: false,
+			hasJournalctl: false,
+			hasSensors: false,
+			mounts: [],
+			excludedMounts: [],
+		};
+
+		const cleaner = new CleanerService({
+			supervisor,
+			db,
+			runner: createMockRunner(),
+			privilegeSession: new PrivilegeSessionManager(bus),
+			trashService,
+			getCapabilities: () => caps,
+			env: futureEnv,
+		});
+
+		// 1. Mixed thumbnails + downloads_old: return includes both, cleanup_apply history only records thumbnails with rollbackRef=null.
+		const preview1 = await cleaner.runPreviewNow();
+		let mixedRes:
+			| Awaited<ReturnType<CleanerService["applyTargets"]>>
+			| undefined;
+		const mixedSub = supervisor.submit({
+			domain: "cleaner",
+			kind: "cleanup_apply",
+			lane: "mutation",
+			lockScope: "pkg-db",
+			dedupeKey: "cleaner:test:mixed-history",
+			argvPreview: ["cleaner-test-mixed-history"],
+			run: async (ctx) => {
+				mixedRes = await cleaner.applyTargets(
+					ctx,
+					["thumbnails", "downloads_old"],
+					{ previewItems: preview1.items },
+				);
+			},
+		});
+		expect((await waitForCleanerJob(db, mixedSub.jobId)).status).toBe(
+			"succeeded",
+		);
+		expect(mixedRes).toEqual({
+			applied: ["thumbnails", "downloads_old"],
+			freedBytes: thumbBytes + dlBytes,
+			stagedCount: 1,
+		});
+
+		const hist1 = db
+			.getActionHistory(20)
+			.filter((h) => h.jobId === mixedSub.jobId);
+		const cleanupRows1 = hist1.filter((h) => h.actionType === "cleanup_apply");
+		const stageRows1 = hist1.filter((h) => h.actionType === "trash_stage");
+		expect(cleanupRows1).toHaveLength(1);
+		expect(stageRows1).toHaveLength(1);
+		expect(cleanupRows1[0]?.bytesDelta).toBe(thumbBytes);
+		expect(cleanupRows1[0]?.inspector.paths).toEqual(["thumbnails"]);
+		expect(cleanupRows1[0]?.rollbackRef).toBeNull();
+		expect(stageRows1[0]?.bytesDelta).toBe(dlBytes);
+		expect(stageRows1[0]?.rollbackRef).toMatch(/^tr_/);
+
+		// 2. downloads_old alone: zero cleanup_apply rows, only trash_stage.
+		const oldDl2 = join(downloadsDir, "old-only.iso");
+		writeFileSync(oldDl2, "O".repeat(4096));
+		const dl2St = lstatSync(oldDl2);
+		const dl2Bytes = Number(dl2St.blocks) * 512 || Number(dl2St.size);
+		const preview2 = await cleaner.runPreviewNow();
+		const dlOnlySub = cleaner.startApply(["downloads_old"], {
+			expectedHash: preview2.previewHash,
+		});
+		expect((await waitForCleanerJob(db, dlOnlySub.jobId)).status).toBe(
+			"succeeded",
+		);
+		const hist2 = db
+			.getActionHistory(20)
+			.filter((h) => h.jobId === dlOnlySub.jobId);
+		expect(hist2.filter((h) => h.actionType === "cleanup_apply")).toHaveLength(
+			0,
+		);
+		expect(hist2.filter((h) => h.actionType === "trash_stage")).toHaveLength(1);
+		expect(hist2[0]?.bytesDelta).toBe(dl2Bytes);
+
+		// 3. prune_staging_trash alone: zero cleanup_apply rows, only trash_purge; empty purge omits target.
+		const preview3 = await cleaner.runPreviewNow();
+		let purgeRes:
+			| Awaited<ReturnType<CleanerService["applyTargets"]>>
+			| undefined;
+		const purgeSub = supervisor.submit({
+			domain: "cleaner",
+			kind: "cleanup_apply",
+			lane: "mutation",
+			lockScope: "pkg-db",
+			dedupeKey: "cleaner:test:purge-history",
+			argvPreview: ["cleaner-test-purge-history"],
+			run: async (ctx) => {
+				purgeRes = await cleaner.applyTargets(ctx, ["prune_staging_trash"], {
+					previewItems: preview3.items,
+				});
+			},
+		});
+		expect((await waitForCleanerJob(db, purgeSub.jobId)).status).toBe(
+			"succeeded",
+		);
+		expect(purgeRes).toEqual({
+			applied: ["prune_staging_trash"],
+			freedBytes: dlBytes + dl2Bytes,
+			stagedCount: 0,
+		});
+		const hist3 = db
+			.getActionHistory(20)
+			.filter((h) => h.jobId === purgeSub.jobId);
+		expect(hist3.filter((h) => h.actionType === "cleanup_apply")).toHaveLength(
+			0,
+		);
+		expect(hist3.filter((h) => h.actionType === "trash_purge")).toHaveLength(1);
+
+		// 4. Empty downloads_old / prune_staging_trash omits targets from applied.
+		let emptyRes:
+			| Awaited<ReturnType<CleanerService["applyTargets"]>>
+			| undefined;
+		const emptySub = supervisor.submit({
+			domain: "cleaner",
+			kind: "cleanup_apply",
+			lane: "mutation",
+			lockScope: "pkg-db",
+			dedupeKey: "cleaner:test:empty-trash-targets",
+			argvPreview: ["cleaner-test-empty-trash-targets"],
+			run: async (ctx) => {
+				emptyRes = await cleaner.applyTargets(
+					ctx,
+					["downloads_old", "prune_staging_trash"],
+					{ previewItems: preview3.items },
+				);
+			},
+		});
+		expect((await waitForCleanerJob(db, emptySub.jobId)).status).toBe(
+			"succeeded",
+		);
+		expect(emptyRes).toEqual({
+			applied: [],
+			freedBytes: 0,
+			stagedCount: 0,
+		});
+	});
+
+	test("accounts live freed bytes, excludes hardlinks, preserves root/symlink targets, and skips empty dirs", async () => {
+		// 1. Direct cleanDirectoryContentsUnprivileged invariants:
+		const outsideDir = join(sandboxDir, "outside-secret");
+		mkdirSync(outsideDir, { recursive: true });
+		const outsideFile = join(outsideDir, "keep.txt");
+		writeFileSync(outsideFile, "S".repeat(4096));
+
+		// Root symlink is never followed.
+		const rootLink = join(sandboxDir, "root-link");
+		symlinkSync(outsideDir, rootLink);
+		expect(cleanDirectoryContentsUnprivileged(rootLink)).toEqual({
+			removedCount: 0,
+			freedBytes: 0,
+		});
+		expect(existsSync(outsideFile)).toBe(true);
+
+		// Nested subdirs + symlink child + ENOENT race right before unlinkSync.
+		const scratchCache = join(sandboxDir, "scratch-cache");
+		const nestedSub = join(scratchCache, "nested", "deep");
+		mkdirSync(nestedSub, { recursive: true });
+		const keepTarget = join(nestedSub, "a.bin");
+		writeFileSync(keepTarget, "A".repeat(4096));
+		const keepSt = lstatSync(keepTarget);
+		const expectedKeepBytes =
+			Number(keepSt.blocks) * 512 || Number(keepSt.size);
+		symlinkSync(outsideDir, join(scratchCache, "z-escape-link"));
+
+		const freedEvents: number[] = [];
+		const cleanRes = cleanDirectoryContentsUnprivileged(scratchCache, {
+			onEntryFreed: (bytes) => {
+				freedEvents.push(bytes);
+			},
+		});
+		expect(existsSync(scratchCache)).toBe(true);
+		expect(existsSync(join(scratchCache, "nested"))).toBe(false);
+		expect(existsSync(outsideFile)).toBe(true);
+		expect(cleanRes.freedBytes).toBeGreaterThanOrEqual(expectedKeepBytes);
+		expect(freedEvents).toHaveLength(2);
+
+		// If unlinkSync hits ENOENT (file vanished after lstatSync), onEntryFreed must NOT fire.
+		const raceDir = join(sandboxDir, "race-cache");
+		mkdirSync(raceDir, { recursive: true });
+		const raceFile = join(raceDir, "vanish.bin");
+		writeFileSync(raceFile, "V".repeat(4096));
+		const raceFreed: number[] = [];
+		const raceRes = cleanDirectoryContentsUnprivileged(raceDir, {
+			onRemoveEntry: (entryPath) => {
+				rmSync(entryPath, { force: true });
+			},
+			onEntryFreed: (bytes) => {
+				raceFreed.push(bytes);
+			},
+		});
+		expect(raceRes).toEqual({ removedCount: 0, freedBytes: 0 });
+		expect(raceFreed).toEqual([]);
+
+		// 2. CleanerService live freed bytes (drift after preview) & hardlink-only dev_caches & empty skip.
+		const thumbDir = join(env.xdgCacheHome, "thumbnails");
+		mkdirSync(thumbDir, { recursive: true });
+		const thumb1 = join(thumbDir, "t1.png");
+		writeFileSync(thumb1, "T".repeat(4096));
+
+		const bunCacheDir = join(env.homeDir, ".bun", "install", "cache");
+		mkdirSync(bunCacheDir, { recursive: true });
+		const projectHardlinkSource = join(sandboxDir, "active-project-pkg.tgz");
+		writeFileSync(projectHardlinkSource, "H".repeat(8192));
+		const cachedHardlink = join(bunCacheDir, "pkg.tgz");
+		linkSync(projectHardlinkSource, cachedHardlink);
+
+		const caps: SystemCapabilities = {
+			distroId: "fedora",
+			distroName: "Fedora",
+			distroFamily: "fedora",
+			packageManagers: [],
+			snapshotTools: [],
+			isImmutableOs: false,
+			hasSystemd: false,
+			hasPolkitAgent: false,
+			hasHelperInstalled: false,
+			hasFwupd: false,
+			hasPkexec: false,
+			hasJournalctl: false,
+			hasSensors: false,
+			mounts: [],
+			excludedMounts: [],
+		};
+
+		const cleaner = new CleanerService({
+			supervisor,
+			db,
+			runner: createMockRunner(),
+			privilegeSession: new PrivilegeSessionManager(bus),
+			trashService,
+			getCapabilities: () => caps,
+			env,
+		});
+
+		const preview = await cleaner.runPreviewNow();
+		expect(
+			preview.items.find((i) => i.id === "dev_caches")?.estimatedBytes,
+		).toBe(0);
+		expect(
+			preview.items.find((i) => i.id === "dev_caches")?.hardlinkExcludedBytes,
+		).toBeGreaterThan(0);
+
+		// Mutate thumbnails AFTER preview to verify live freed bytes instead of stale preview.estimatedBytes.
+		const thumb2 = join(thumbDir, "t2-added.png");
+		writeFileSync(thumb2, "N".repeat(8192));
+		const t1St = lstatSync(thumb1);
+		const t2St = lstatSync(thumb2);
+		const liveThumbBytes =
+			(Number(t1St.blocks) * 512 || Number(t1St.size)) +
+			(Number(t2St.blocks) * 512 || Number(t2St.size));
+
+		// Also create empty xdg_trash to verify removedCount === 0 is omitted.
+		const xdgTrashFiles = join(env.xdgDataHome, "Trash", "files");
+		mkdirSync(xdgTrashFiles, { recursive: true });
+		const previewWithTrash = await cleaner.runPreviewNow();
+		// Re-check liveThumbBytes after previewWithTrash? Add one more file AFTER previewWithTrash!
+		const thumb3 = join(thumbDir, "t3-added.png");
+		writeFileSync(thumb3, "X".repeat(4096));
+		const t3St = lstatSync(thumb3);
+		const totalLiveThumbBytes =
+			liveThumbBytes + (Number(t3St.blocks) * 512 || Number(t3St.size));
+
+		let applyRes:
+			| Awaited<ReturnType<CleanerService["applyTargets"]>>
+			| undefined;
+		const sub = supervisor.submit({
+			domain: "cleaner",
+			kind: "cleanup_apply",
+			lane: "mutation",
+			lockScope: "pkg-db",
+			dedupeKey: "cleaner:test:live-accounting",
+			argvPreview: ["cleaner-test-live-accounting"],
+			run: async (ctx) => {
+				applyRes = await cleaner.applyTargets(
+					ctx,
+					["thumbnails", "dev_caches", "xdg_trash"],
+					{ previewItems: previewWithTrash.items },
+				);
+			},
+		});
+		expect((await waitForCleanerJob(db, sub.jobId)).status).toBe("succeeded");
+		expect(applyRes).toEqual({
+			applied: ["thumbnails", "dev_caches"],
+			freedBytes: totalLiveThumbBytes,
+			stagedCount: 0,
+		});
+		expect(existsSync(cachedHardlink)).toBe(false);
+		expect(existsSync(projectHardlinkSource)).toBe(true);
+		expect(existsSync(thumbDir)).toBe(true);
+		expect(
+			db.getActionHistory(10).find((h) => h.jobId === sub.jobId)?.bytesDelta,
+		).toBe(totalLiveThumbBytes);
+	});
+
+	test("aborts mid-directory traversal on AbortSignal and records partial freed bytes on cancel", async () => {
+		// 1. measureDirTree throws Cancelled when signal is aborted.
+		const treeDir = join(sandboxDir, "abort-tree");
+		mkdirSync(treeDir, { recursive: true });
+		writeFileSync(join(treeDir, "01-first.bin"), "A".repeat(4096));
+		writeFileSync(join(treeDir, "02-second.bin"), "B".repeat(4096));
+		const subTree = join(treeDir, "03-sub");
+		mkdirSync(subTree, { recursive: true });
+		writeFileSync(join(subTree, "03-nested.bin"), "C".repeat(4096));
+
+		const preAborted = new AbortController();
+		preAborted.abort();
+		expect(() => measureDirTree(treeDir, preAborted.signal)).toThrow(AppError);
+
+		// 2. cleanDirectoryContentsUnprivileged aborts mid-dir after unlinking 01-first.bin.
+		const midController = new AbortController();
+		const freed: number[] = [];
+		let caught: unknown;
+		try {
+			cleanDirectoryContentsUnprivileged(treeDir, {
+				signal: midController.signal,
+				onEntryFreed: (bytes) => {
+					freed.push(bytes);
+					midController.abort();
+				},
+			});
+		} catch (err) {
+			caught = err;
+		}
+		expect(caught).toBeInstanceOf(AppError);
+		expect((caught as AppError).code).toBe("Cancelled");
+		expect(freed).toHaveLength(1);
+		expect(existsSync(join(treeDir, "01-first.bin"))).toBe(false);
+		expect(existsSync(join(treeDir, "02-second.bin"))).toBe(true);
+		expect(existsSync(join(subTree, "03-nested.bin"))).toBe(true);
+
+		// 3. CleanerService.applyTargets records partial live freed bytes when cancelled mid-unprivileged apply.
+		const ffCache = join(env.xdgCacheHome, "mozilla", "firefox");
+		mkdirSync(ffCache, { recursive: true });
+		const ffFile = join(ffCache, "ff.bin");
+		writeFileSync(ffFile, "F".repeat(8192));
+		const ffSt = lstatSync(ffFile);
+		const expectedFfBytes = Number(ffSt.blocks) * 512 || Number(ffSt.size);
+
+		const chromCache = join(env.xdgCacheHome, "chromium");
+		mkdirSync(chromCache, { recursive: true });
+		const chromFile = join(chromCache, "chrom.bin");
+		writeFileSync(chromFile, "C".repeat(4096));
+
+		const caps: SystemCapabilities = {
+			distroId: "fedora",
+			distroName: "Fedora",
+			distroFamily: "fedora",
+			packageManagers: [],
+			snapshotTools: [],
+			isImmutableOs: false,
+			hasSystemd: false,
+			hasPolkitAgent: false,
+			hasHelperInstalled: false,
+			hasFwupd: false,
+			hasPkexec: false,
+			hasJournalctl: false,
+			hasSensors: false,
+			mounts: [],
+			excludedMounts: [],
+		};
+
+		const cleaner = new CleanerService({
+			supervisor,
+			db,
+			runner: createMockRunner(),
+			privilegeSession: new PrivilegeSessionManager(bus),
+			trashService,
+			getCapabilities: () => caps,
+			env,
+		});
+
+		const preview = await cleaner.runPreviewNow();
+		const sub = supervisor.submit({
+			domain: "cleaner",
+			kind: "cleanup_apply",
+			lane: "mutation",
+			lockScope: "pkg-db",
+			dedupeKey: "cleaner:test:mid-cancel",
+			argvPreview: ["cleaner-test-mid-cancel"],
+			run: async (ctx) => {
+				const wrappedCtx = {
+					...ctx,
+					log: (stream: "stdout" | "stderr" | "meta", line: string) => {
+						ctx.log(stream, line);
+						if (line.includes("Removing Chromium cache")) {
+							void supervisor.cancelJob(ctx.jobId);
+						}
+					},
+				};
+				await cleaner.applyTargets(wrappedCtx, ["browser_caches"], {
+					previewItems: preview.items,
+				});
+			},
+		});
+		const job = await waitForCleanerJob(db, sub.jobId);
+		expect(job.status).toBe("cancelled");
+
+		expect(existsSync(ffFile)).toBe(false);
+		expect(existsSync(chromFile)).toBe(true);
+		const cancelHist = db
+			.getActionHistory(10)
+			.find((h) => h.jobId === sub.jobId);
+		expect(cancelHist?.status).toBe("cancelled");
+		expect(cancelHist?.bytesDelta).toBe(expectedFfBytes);
+		expect(cancelHist?.inspector.paths).toEqual(["browser_caches"]);
+	});
 });
 
 const HELPER_SESSION_SCRIPT = resolve(
@@ -1387,10 +1952,11 @@ describe("Live Bun <-> prune_helper_core.py cleaner parity", () => {
 		);
 
 		// Drift: runtime disappeared before Apply
+		const preview2 = await cleaner.runPreviewNow();
 		rmSync(logPath, { force: true });
 		sandbox.writeFile("fixtures/flatpak-unused.txt", "");
 		const subDrift = cleaner.startApply(["flatpak_unused"], {
-			expectedHash: preview.previewHash,
+			expectedHash: preview2.previewHash,
 		});
 		const jobDrift = await waitForCleanerJob(db, subDrift.jobId);
 		expect(jobDrift.status).toBe("failed");
@@ -1442,10 +2008,11 @@ describe("Live Bun <-> prune_helper_core.py cleaner parity", () => {
 		);
 
 		// Drift: one orphan disappeared before Apply
+		const preview2 = await cleaner.runPreviewNow();
 		rmSync(logPath, { force: true });
 		sandbox.writeFile("fixtures/pacman-orphans.txt", "orphan-a\n");
 		const subDrift = cleaner.startApply(["pkg_orphans"], {
-			expectedHash: preview.previewHash,
+			expectedHash: preview2.previewHash,
 		});
 		const jobDrift = await waitForCleanerJob(db, subDrift.jobId);
 		expect(jobDrift.status).toBe("failed");

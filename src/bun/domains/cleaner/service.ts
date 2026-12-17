@@ -28,7 +28,6 @@ import {
 	cleanDirectoryContentsUnprivileged,
 	collectCleanerPreview,
 	createDefaultCleanerEnv,
-	measureDirTree,
 } from "./adapters/targets";
 import type { CleanerEnvironment } from "./types";
 
@@ -45,6 +44,33 @@ function dedupeTargetIds(
  * Selects safe one-tap cleanup targets split into privileged and unprivileged IDs
  * based on preview state and host capabilities.
  */
+function resolveApplyStatus(
+	err: unknown,
+	signal: AbortSignal,
+): "cancelled" | "failed" {
+	return (err instanceof AppError && err.code === "Cancelled") || signal.aborted
+		? "cancelled"
+		: "failed";
+}
+
+interface ApplyAccumulator {
+	applied: CleanupTargetId[];
+	freedBytes: number;
+	stagedCount: number;
+	historyApplied: CleanupTargetId[];
+	historyFreedBytes: number;
+}
+
+function createApplyAccumulator(): ApplyAccumulator {
+	return {
+		applied: [],
+		freedBytes: 0,
+		stagedCount: 0,
+		historyApplied: [],
+		historyFreedBytes: 0,
+	};
+}
+
 export function planSafeTargets(
 	items: CleanupPreviewItem[],
 	caps: SystemCapabilities,
@@ -165,6 +191,19 @@ export class CleanerService {
 		return result;
 	}
 
+	private invalidatePreview(): void {
+		this.lastPreview = [];
+		this.lastPreviewHash = "";
+		this.latestCommittedPreviewSeq = Math.max(
+			this.latestCommittedPreviewSeq,
+			this.previewSeq,
+		);
+		this.db.deleteScanSnapshots(
+			CLEANER_PREVIEW_SNAPSHOT_KIND,
+			CLEANER_PREVIEW_SNAPSHOT_ROOT,
+		);
+	}
+
 	getLatestPreview(): CleanupPreviewResult {
 		if (!this.lastPreviewHash) {
 			const cached = this.db.getLatestScanSnapshot<CleanupPreviewResult>(
@@ -237,13 +276,54 @@ export class CleanerService {
 		freedBytes: number;
 		errors: Array<{ targetId: CleanupTargetId; error: unknown }>;
 	}> {
+		const acc = createApplyAccumulator();
+		const errors: Array<{ targetId: CleanupTargetId; error: unknown }> = [];
+		let applyStatus: "succeeded" | "failed" | "cancelled" = "succeeded";
+		try {
+			await this.runPrivilegedTargets(
+				ctx,
+				priv,
+				privTargets,
+				opts,
+				acc,
+				errors,
+			);
+			if (errors.length > 0) {
+				applyStatus = "failed";
+			}
+		} catch (err) {
+			applyStatus = resolveApplyStatus(err, ctx.signal);
+			throw err;
+		} finally {
+			if (opts.recordHistory && acc.historyApplied.length > 0) {
+				this.recordCleanupHistory(
+					ctx,
+					acc.historyApplied,
+					acc.historyFreedBytes,
+					0,
+					applyStatus,
+				);
+			}
+		}
+
+		return { applied: acc.applied, freedBytes: acc.freedBytes, errors };
+	}
+
+	private async runPrivilegedTargets(
+		ctx: JobExecutionContext,
+		priv: JobPrivilegeSession<"session">,
+		privTargets: CleanupTargetId[],
+		opts: {
+			continueOnError?: boolean;
+			previewItems?: CleanupPreviewItem[];
+		},
+		acc: ApplyAccumulator,
+		errors: Array<{ targetId: CleanupTargetId; error: unknown }>,
+	): Promise<void> {
 		const caps = this.getCapabilities();
 		const uniquePrivTargets = dedupeTargetIds(privTargets);
 		const previewItems = opts.previewItems ?? this.getLatestPreview().items;
 		const latestMap = new Map(previewItems.map((p) => [p.id, p]));
-		const applied: CleanupTargetId[] = [];
-		const errors: Array<{ targetId: CleanupTargetId; error: unknown }> = [];
-		let freedBytes = 0;
 
 		for (const pid of uniquePrivTargets) {
 			if (ctx.signal.aborted) {
@@ -261,8 +341,10 @@ export class CleanerService {
 					caps,
 				);
 				if (result.applied) {
-					applied.push(pid);
-					freedBytes += result.freedBytes;
+					acc.applied.push(pid);
+					acc.freedBytes += result.freedBytes;
+					acc.historyApplied.push(pid);
+					acc.historyFreedBytes += result.freedBytes;
 				}
 			} catch (err) {
 				if (!opts.continueOnError || isFatalPrivilegeOrCancelError(err)) {
@@ -275,18 +357,6 @@ export class CleanerService {
 				);
 			}
 		}
-
-		if (opts.recordHistory && applied.length > 0) {
-			this.recordCleanupHistory(
-				ctx,
-				applied,
-				freedBytes,
-				0,
-				errors.length > 0 ? "failed" : "succeeded",
-			);
-		}
-
-		return { applied, freedBytes, errors };
 	}
 
 	private async executePrivilegedTarget(
@@ -384,12 +454,98 @@ export class CleanerService {
 		freedBytes: number;
 		stagedCount: number;
 	} {
+		const acc = createApplyAccumulator();
+		let applyStatus: "succeeded" | "failed" | "cancelled" = "succeeded";
+		try {
+			this.runUnprivilegedTargets(ctx, unprivTargets, opts, acc);
+		} catch (err) {
+			applyStatus = resolveApplyStatus(err, ctx.signal);
+			throw err;
+		} finally {
+			if (opts.recordHistory && acc.historyApplied.length > 0) {
+				this.recordCleanupHistory(
+					ctx,
+					acc.historyApplied,
+					acc.historyFreedBytes,
+					0,
+					applyStatus,
+				);
+			}
+		}
+
+		return {
+			applied: acc.applied,
+			freedBytes: acc.freedBytes,
+			stagedCount: acc.stagedCount,
+		};
+	}
+
+	private cleanUnprivilegedDirs(
+		ctx: JobExecutionContext,
+		targetId: CleanupTargetId,
+		dirs: string[],
+		acc: ApplyAccumulator,
+		opts?: {
+			logHeader?: (dir: string) => string | undefined;
+			logEntries?: boolean;
+		},
+	): void {
+		let targetRemoved = 0;
+		let pushed = false;
+
+		const markAppliedIfRemoved = () => {
+			if (!pushed && targetRemoved > 0) {
+				pushed = true;
+				acc.applied.push(targetId);
+				acc.historyApplied.push(targetId);
+			}
+		};
+
+		try {
+			for (const dir of dirs) {
+				if (ctx.signal.aborted) {
+					throw new AppError("Cancelled", "Cleanup cancelled");
+				}
+				const header = opts?.logHeader?.(dir);
+				if (header) {
+					ctx.log("meta", header);
+				}
+				const res = cleanDirectoryContentsUnprivileged(dir, {
+					signal: ctx.signal,
+					onRemoveEntry: opts?.logEntries
+						? (entryPath) => {
+								ctx.log("meta", `Removing ${entryPath}`);
+							}
+						: undefined,
+					onEntryFreed: (freed) => {
+						targetRemoved += 1;
+						acc.freedBytes += freed;
+						acc.historyFreedBytes += freed;
+						markAppliedIfRemoved();
+					},
+				});
+				if (res.removedCount > 0 && targetRemoved === 0) {
+					targetRemoved += res.removedCount;
+					markAppliedIfRemoved();
+				}
+			}
+		} finally {
+			markAppliedIfRemoved();
+		}
+	}
+
+	private runUnprivilegedTargets(
+		ctx: JobExecutionContext,
+		unprivTargets: CleanupTargetId[],
+		opts: {
+			confirmLargeCrossFs?: boolean;
+			previewItems?: CleanupPreviewItem[];
+		},
+		acc: ApplyAccumulator,
+	): void {
 		const uniqueUnprivTargets = dedupeTargetIds(unprivTargets);
 		const previewItems = opts.previewItems ?? this.getLatestPreview().items;
 		const latestMap = new Map(previewItems.map((p) => [p.id, p]));
-		const applied: CleanupTargetId[] = [];
-		let freedBytes = 0;
-		let stagedCount = 0;
 
 		if (uniqueUnprivTargets.length > 0) {
 			ctx.setPhase("committing", "immediate");
@@ -402,19 +558,15 @@ export class CleanerService {
 			if (!preview) continue;
 
 			if (id === "thumbnails") {
-				for (const dir of preview.candidatePaths ?? []) {
-					ctx.log("meta", `Removing thumbnails in ${dir}`);
-					cleanDirectoryContentsUnprivileged(dir, (entryPath) => {
-						ctx.log("meta", `Removing ${entryPath}`);
-					});
-				}
-				freedBytes += preview.estimatedBytes;
-				applied.push(id);
+				this.cleanUnprivilegedDirs(ctx, id, preview.candidatePaths ?? [], acc, {
+					logHeader: (dir) => `Removing thumbnails in ${dir}`,
+					logEntries: true,
+				});
 			} else if (id === "browser_caches") {
 				const defs = getBrowserDefinitions(this.env);
 				const running = detectRunningBrowsers(defs, this.env);
-				let cleanedDirs = 0;
-				let cleanedBytes = 0;
+				const browserDirs: string[] = [];
+				const dirHeaders = new Map<string, string>();
 				for (const def of defs) {
 					if (running.has(def.id)) {
 						ctx.log(
@@ -428,25 +580,17 @@ export class CleanerService {
 							(preview.candidatePaths ?? []).includes(dir) &&
 							existsSync(dir)
 						) {
-							cleanedBytes += measureDirTree(dir).bytes;
-							ctx.log("meta", `Removing ${def.name} cache in ${dir}`);
-							cleanDirectoryContentsUnprivileged(dir, (entryPath) => {
-								ctx.log("meta", `Removing ${entryPath}`);
-							});
-							cleanedDirs += 1;
+							browserDirs.push(dir);
+							dirHeaders.set(dir, `Removing ${def.name} cache in ${dir}`);
 						}
 					}
 				}
-				if (cleanedDirs > 0) {
-					freedBytes += cleanedBytes;
-					applied.push(id);
-				}
-			} else if (id === "dev_caches") {
-				for (const dir of preview.candidatePaths ?? []) {
-					cleanDirectoryContentsUnprivileged(dir);
-				}
-				freedBytes += preview.estimatedBytes;
-				applied.push(id);
+				this.cleanUnprivilegedDirs(ctx, id, browserDirs, acc, {
+					logHeader: (dir) => dirHeaders.get(dir),
+					logEntries: true,
+				});
+			} else if (id === "dev_caches" || id === "xdg_trash") {
+				this.cleanUnprivilegedDirs(ctx, id, preview.candidatePaths ?? [], acc);
 			} else if (id === "downloads_old") {
 				const candidates = (preview.candidatePaths ?? []).filter((p) =>
 					existsSync(p),
@@ -461,39 +605,25 @@ export class CleanerService {
 							signal: ctx.signal,
 						},
 					);
-					stagedCount += staged.stagedItems.length;
-					freedBytes += staged.totalBytes;
+					if (staged.stagedItems.length > 0) {
+						acc.stagedCount += staged.stagedItems.length;
+						acc.freedBytes += staged.totalBytes;
+						acc.applied.push(id);
+					}
 				}
-				applied.push(id);
-			} else if (id === "xdg_trash") {
-				for (const dir of preview.candidatePaths ?? []) {
-					cleanDirectoryContentsUnprivileged(dir);
-				}
-				freedBytes += preview.estimatedBytes;
-				applied.push(id);
 			} else if (id === "prune_staging_trash") {
 				const activeIds = this.db.listTrashItems(false).map((t) => t.id);
 				if (activeIds.length > 0) {
 					const purged = this.trashService.purgeItems(ctx.jobId, activeIds, {
 						signal: ctx.signal,
 					});
-					freedBytes += purged.purgedBytes;
+					if (purged.purgedCount > 0) {
+						acc.freedBytes += purged.purgedBytes;
+						acc.applied.push(id);
+					}
 				}
-				applied.push(id);
 			}
 		}
-
-		if (opts.recordHistory && applied.length > 0) {
-			this.recordCleanupHistory(
-				ctx,
-				applied,
-				freedBytes,
-				stagedCount,
-				"succeeded",
-			);
-		}
-
-		return { applied, freedBytes, stagedCount };
 	}
 
 	private recordCleanupHistory(
@@ -592,16 +722,20 @@ export class CleanerService {
 			opts.confirmLargeCrossFs,
 		);
 
-		const applied: CleanupTargetId[] = [];
-		let freedBytes = 0;
-		let stagedCount = 0;
+		const acc = createApplyAccumulator();
+		const privErrors: Array<{ targetId: CleanupTargetId; error: unknown }> = [];
 		let applyStatus: "succeeded" | "failed" | "cancelled" = "succeeded";
 
 		try {
+			// Yield one microtask so concurrent duplicate startApply() calls hit JobSupervisor dedupe before preview invalidation.
+			await Promise.resolve();
+			if (ctx.signal.aborted) {
+				throw new AppError("Cancelled", "Cleanup cancelled");
+			}
 			// Acquire Polkit & execute privileged targets FIRST so PolkitDenied/AgentMissing leaves zero data loss.
 			if (privTargets.length > 0) {
 				await this.privilegeSession.runJobTask("session", ctx, async (priv) => {
-					const res = await this.applyPrivilegedTargetsWithSession(
+					await this.runPrivilegedTargets(
 						ctx,
 						priv,
 						privTargets,
@@ -609,9 +743,9 @@ export class CleanerService {
 							continueOnError: opts.continueOnError,
 							previewItems,
 						},
+						acc,
+						privErrors,
 					);
-					applied.push(...res.applied);
-					freedBytes += res.freedBytes;
 				});
 			}
 
@@ -629,34 +763,39 @@ export class CleanerService {
 
 			// Now run unprivileged deletions/staging/purges after Pre-Flight and Polkit auth passed.
 			if (unprivTargets.length > 0) {
-				const unprivRes = this.applyUnprivilegedTargets(ctx, unprivTargets, {
-					confirmLargeCrossFs: opts.confirmLargeCrossFs,
-					previewItems,
-				});
-				applied.push(...unprivRes.applied);
-				freedBytes += unprivRes.freedBytes;
-				stagedCount += unprivRes.stagedCount;
+				this.runUnprivilegedTargets(
+					ctx,
+					unprivTargets,
+					{
+						confirmLargeCrossFs: opts.confirmLargeCrossFs,
+						previewItems,
+					},
+					acc,
+				);
 			}
 		} catch (err) {
-			applyStatus =
-				(err instanceof AppError && err.code === "Cancelled") ||
-				ctx.signal.aborted
-					? "cancelled"
-					: "failed";
+			applyStatus = resolveApplyStatus(err, ctx.signal);
 			throw err;
 		} finally {
-			if ((opts.recordHistory ?? true) && applied.length > 0) {
+			if (acc.applied.length > 0 || applyStatus === "succeeded") {
+				this.invalidatePreview();
+			}
+			if ((opts.recordHistory ?? true) && acc.historyApplied.length > 0) {
 				this.recordCleanupHistory(
 					ctx,
-					applied,
-					freedBytes,
-					stagedCount,
+					acc.historyApplied,
+					acc.historyFreedBytes,
+					0,
 					applyStatus,
 				);
 			}
 		}
 
-		return { applied, freedBytes, stagedCount };
+		return {
+			applied: acc.applied,
+			freedBytes: acc.freedBytes,
+			stagedCount: acc.stagedCount,
+		};
 	}
 
 	startApply(

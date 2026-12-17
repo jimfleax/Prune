@@ -553,6 +553,12 @@ export class PruneDatabase {
 		}
 	}
 
+	deleteScanSnapshots(kind: string, rootPath: string): void {
+		this.db
+			.query("DELETE FROM scan_snapshots WHERE kind = ? AND root_path = ?")
+			.run(kind, rootPath);
+	}
+
 	recordTelemetrySample(snapshot: TelemetrySnapshot): void {
 		this.db
 			.query(
