@@ -58,7 +58,30 @@ const PROTECTED_SYSTEM_PATHS = new Set([
 	"/tmp",
 	"/usr",
 	"/var",
+	"/var/home",
 ]);
+
+const PROTECTED_SYSTEM_PREFIXES = [
+	"/bin",
+	"/boot",
+	"/dev",
+	"/etc",
+	"/lib",
+	"/lib64",
+	"/proc",
+	"/root",
+	"/run",
+	"/sbin",
+	"/sys",
+	"/usr",
+	"/var",
+] as const;
+
+interface SafeTargetRoots {
+	userHome: string;
+	xdgTrash: string;
+	pruneTrash: string;
+}
 
 export function resolvePruneTrashDir(): string {
 	return join(resolvePruneDataDir(), "trash");
@@ -86,6 +109,8 @@ export type TrashStatLike = Pick<
 /** Optional filesystem probes for deterministic TrashService testing. */
 export interface TrashFsProbes {
 	lstat?: (path: string) => TrashStatLike;
+	exists?: (path: string) => boolean;
+	realpath?: (path: string) => string;
 	availableBytes?: (dirPath: string) => number;
 	rename?: (oldPath: string, newPath: string) => void;
 	cp?: (src: string, dest: string, opts?: CopySyncOptions) => void;
@@ -177,6 +202,8 @@ export class TrashService {
 	private readonly db: PruneDatabase;
 	private readonly bus: EngineEventBus;
 	private readonly lstat: (path: string) => TrashStatLike;
+	private readonly exists: (path: string) => boolean;
+	private readonly realpath: (path: string) => string;
 	private readonly availableBytes: (dirPath: string) => number;
 	private readonly rename: (oldPath: string, newPath: string) => void;
 	private readonly cp: (
@@ -195,6 +222,8 @@ export class TrashService {
 		this.db = db;
 		this.bus = bus;
 		this.lstat = probes.lstat ?? lstatSync;
+		this.exists = probes.exists ?? existsSync;
+		this.realpath = probes.realpath ?? realpathSync;
 		this.availableBytes = probes.availableBytes ?? getAvailableBytes;
 		this.rename = probes.rename ?? renameSync;
 		this.cp = probes.cp ?? cpSync;
@@ -221,8 +250,8 @@ export class TrashService {
 		let cleanedPartialStaging = 0;
 
 		for (const row of rows) {
-			const origExists = existsSync(row.originalPath);
-			const stagedExists = existsSync(row.stagedPath);
+			const origExists = this.exists(row.originalPath);
+			const stagedExists = this.exists(row.stagedPath);
 
 			if (row.status === "copied") {
 				// Two-phase EXDEV copy+fsync+verify succeeded before crash while unlinking source.
@@ -383,6 +412,82 @@ export class TrashService {
 		return dir;
 	}
 
+	private canonicalizePath(targetPath: string): string {
+		const abs = resolve(targetPath);
+		const tail: string[] = [];
+		let cur = abs;
+		while (!this.exists(cur)) {
+			const parent = dirname(cur);
+			if (parent === cur) {
+				break;
+			}
+			tail.unshift(basename(cur));
+			cur = parent;
+		}
+		let resolvedBase = cur;
+		if (this.exists(cur)) {
+			try {
+				resolvedBase = this.realpath(cur);
+			} catch {
+				resolvedBase = cur;
+			}
+		}
+		return tail.length > 0 ? join(resolvedBase, ...tail) : resolvedBase;
+	}
+
+	private assertSafeCandidatePath(
+		candidate: string,
+		roots: SafeTargetRoots,
+	): void {
+		if (PROTECTED_SYSTEM_PATHS.has(candidate)) {
+			throw new AppError(
+				"ValidationError",
+				`Refusing to stage protected system path: ${candidate}`,
+			);
+		}
+		if (
+			candidate === roots.userHome ||
+			candidate === roots.xdgTrash ||
+			candidate.startsWith(`${roots.xdgTrash}/`) ||
+			candidate === roots.pruneTrash ||
+			candidate.startsWith(`${roots.pruneTrash}/`)
+		) {
+			throw new AppError(
+				"ValidationError",
+				`Refusing to stage protected user/trash root: ${candidate}`,
+			);
+		}
+		// Never touch sensitive user config/key directories from Storage/Cleaner staging.
+		const forbiddenSubdirs = [
+			join(roots.userHome, ".config"),
+			join(roots.userHome, ".ssh"),
+			join(roots.userHome, ".gnupg"),
+		];
+		for (const protectedSub of forbiddenSubdirs) {
+			if (
+				candidate === protectedSub ||
+				candidate.startsWith(`${protectedSub}/`)
+			) {
+				throw new AppError(
+					"ValidationError",
+					`Refusing to touch protected user directory: ${candidate}`,
+				);
+			}
+		}
+		for (const sysPrefix of PROTECTED_SYSTEM_PREFIXES) {
+			// Fedora Silverblue/OSTree mounts user homes under /var/home; exempt only /var/home/* here.
+			if (sysPrefix === "/var" && candidate.startsWith("/var/home/")) {
+				continue;
+			}
+			if (candidate === sysPrefix || candidate.startsWith(`${sysPrefix}/`)) {
+				throw new AppError(
+					"ValidationError",
+					`Resolved path enters protected system tree: ${candidate}`,
+				);
+			}
+		}
+	}
+
 	validateSafeUserTarget(rawPath: string): {
 		canonicalPath: string;
 		isDir: boolean;
@@ -399,74 +504,44 @@ export class TrashService {
 			);
 		}
 		const abs = resolve(rawPath);
-		if (PROTECTED_SYSTEM_PATHS.has(abs)) {
-			throw new AppError(
-				"ValidationError",
-				`Refusing to stage protected system path: ${abs}`,
-			);
-		}
-		const userHome = resolve(resolveUserHome());
-		const xdgTrash = resolve(resolveDesktopXdgTrashDir());
-		const pruneTrash = resolve(this.ensureTrashRoot());
-		if (
-			abs === userHome ||
-			abs === xdgTrash ||
-			abs.startsWith(`${xdgTrash}/`) ||
-			abs === pruneTrash ||
-			abs.startsWith(`${pruneTrash}/`)
-		) {
-			throw new AppError(
-				"ValidationError",
-				`Refusing to stage protected user/trash root: ${abs}`,
-			);
-		}
-		// Never touch sensitive user config/key directories from Storage/Cleaner staging.
-		const forbiddenSubdirs = [
-			join(userHome, ".config"),
-			join(userHome, ".ssh"),
-			join(userHome, ".gnupg"),
-		];
-		for (const protectedSub of forbiddenSubdirs) {
-			if (abs === protectedSub || abs.startsWith(`${protectedSub}/`)) {
-				throw new AppError(
-					"ValidationError",
-					`Refusing to touch protected user directory: ${abs}`,
-				);
-			}
-		}
+		const rawRoots: SafeTargetRoots = {
+			userHome: resolve(resolveUserHome()),
+			xdgTrash: resolve(resolveDesktopXdgTrashDir()),
+			pruneTrash: resolve(this.ensureTrashRoot()),
+		};
+		this.assertSafeCandidatePath(abs, rawRoots);
 
 		// Canonicalize parent directory ONLY; inspect leaf with lstat so symlinks stay symlinks.
 		const parentDir = dirname(abs);
-		if (!existsSync(parentDir)) {
+		if (!this.exists(parentDir)) {
 			throw new AppError("NotFound", `Parent directory missing: ${parentDir}`);
 		}
-		const canonicalParent = realpathSync(parentDir);
-		const canonicalLeaf = join(canonicalParent, basename(abs));
-		for (const sysPrefix of [
-			"/bin",
-			"/boot",
-			"/dev",
-			"/etc",
-			"/lib",
-			"/lib64",
-			"/proc",
-			"/root",
-			"/run",
-			"/sbin",
-			"/sys",
-			"/usr",
-			"/var",
-		]) {
-			if (
-				canonicalLeaf === sysPrefix ||
-				canonicalLeaf.startsWith(`${sysPrefix}/`)
-			) {
+		let canonicalParent: string;
+		try {
+			canonicalParent = this.realpath(parentDir);
+		} catch (err) {
+			const code = (err as NodeJS.ErrnoException).code;
+			if (code === "ENOENT" || code === "ENOTDIR") {
 				throw new AppError(
-					"ValidationError",
-					`Resolved path enters protected system tree: ${canonicalLeaf}`,
+					"NotFound",
+					`Parent directory missing: ${parentDir}`,
 				);
 			}
+			if (code === "ELOOP") {
+				throw new AppError(
+					"ValidationError",
+					`Too many levels of symbolic links resolving parent: ${parentDir}`,
+				);
+			}
+			throw err;
 		}
+		const canonicalLeaf = join(canonicalParent, basename(abs));
+		const canonicalRoots: SafeTargetRoots = {
+			userHome: this.canonicalizePath(rawRoots.userHome),
+			xdgTrash: this.canonicalizePath(rawRoots.xdgTrash),
+			pruneTrash: this.canonicalizePath(rawRoots.pruneTrash),
+		};
+		this.assertSafeCandidatePath(canonicalLeaf, canonicalRoots);
 
 		let st: TrashStatLike;
 		try {
@@ -648,7 +723,7 @@ export class TrashService {
 							force: false,
 						});
 					} catch (rmErr) {
-						if (!target.isDir && existsSync(target.canonicalPath)) {
+						if (!target.isDir && this.exists(target.canonicalPath)) {
 							try {
 								this.rm(stagedPath, { recursive: true, force: true });
 							} catch {
@@ -694,6 +769,30 @@ export class TrashService {
 		return { stagedItems, totalBytes };
 	}
 
+	private resolveRestoreDestination(
+		originalPath: string,
+		timestampMs: number,
+		reserved: Set<string>,
+	): string {
+		if (!reserved.has(originalPath) && !this.exists(originalPath)) {
+			reserved.add(originalPath);
+			return originalPath;
+		}
+		const stamp = new Date(timestampMs)
+			.toISOString()
+			.replace(/[-:T]/g, "")
+			.slice(0, 14);
+		const base = `${originalPath}.restored-${stamp}`;
+		let dest = base;
+		let suffix = 2;
+		while (reserved.has(dest) || this.exists(dest)) {
+			dest = `${base}-${suffix}`;
+			suffix += 1;
+		}
+		reserved.add(dest);
+		return dest;
+	}
+
 	restoreItems(
 		jobId: string,
 		ids: string[],
@@ -707,7 +806,8 @@ export class TrashService {
 			throw new AppError("NotFound", "No matching staged trash items found");
 		}
 
-		const now = this.now();
+		const reservedDests = new Set<string>();
+		let latestNow = 0;
 		const restoredPaths: string[] = [];
 		let missingCount = 0;
 		let actionStatus: "succeeded" | "failed" | "cancelled" = "succeeded";
@@ -716,22 +816,22 @@ export class TrashService {
 			for (const item of candidates) {
 				throwIfAborted(opts.signal, "Trash restore");
 
-				if (!existsSync(item.stagedPath)) {
-					this.db.updateTrashItemStatus(item.id, "missing", now);
+				const itemNow = this.now();
+				latestNow = itemNow;
+
+				if (!this.exists(item.stagedPath)) {
+					this.db.updateTrashItemStatus(item.id, "missing", itemNow);
 					missingCount += 1;
 					continue;
 				}
 				const parent = dirname(item.originalPath);
 				mkdirSync(parent, { recursive: true });
 
-				let dest = item.originalPath;
-				if (existsSync(dest)) {
-					const stamp = new Date(now)
-						.toISOString()
-						.replace(/[-:T]/g, "")
-						.slice(0, 15);
-					dest = `${item.originalPath}.restored-${stamp}`;
-				}
+				const dest = this.resolveRestoreDestination(
+					item.originalPath,
+					itemNow,
+					reservedDests,
+				);
 
 				try {
 					this.rename(item.stagedPath, dest);
@@ -758,7 +858,7 @@ export class TrashService {
 					this.rm(item.stagedPath, { recursive: true, force: false });
 				}
 
-				this.db.updateTrashItemStatus(item.id, "restored", now);
+				this.db.updateTrashItemStatus(item.id, "restored", itemNow);
 				restoredPaths.push(dest);
 			}
 		} catch (err) {
@@ -777,11 +877,11 @@ export class TrashService {
 					inspector: {
 						paths: restoredPaths,
 						accountingBasis: "allocated",
-						timestamp: now,
+						timestamp: latestNow,
 						jobId,
 					},
 					status: actionStatus,
-					createdAt: now,
+					createdAt: latestNow,
 				});
 			}
 			if (restoredPaths.length > 0 || missingCount > 0) {
