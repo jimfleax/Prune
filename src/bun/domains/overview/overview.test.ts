@@ -111,6 +111,16 @@ function makePreviewItem(
 	};
 }
 
+function safeTargetsFromItems(items: CleanupPreviewItem[] = []): {
+	privilegedIds: CleanupTargetId[];
+	unprivilegedIds: CleanupTargetId[];
+} {
+	return {
+		privilegedIds: items.filter((i) => i.requiresPrivilege).map((i) => i.id),
+		unprivilegedIds: items.filter((i) => !i.requiresPrivilege).map((i) => i.id),
+	};
+}
+
 function createStubPorts(
 	overrides: {
 		storage?: Partial<OverviewStoragePort>;
@@ -1048,6 +1058,366 @@ describe("OverviewService", () => {
 			expect(scanOnlyRec.status).toBe("succeeded");
 			expect(scanOnlyPrivItems).toEqual(scanPreviewItems);
 			expect(scanOnlyUnprivItems).toEqual(scanPreviewItems);
+		});
+
+		test("uses live checkNetworkOnline over stale capabilities.networkOnline and lets explicit opts.networkOnline bypass probe", async () => {
+			const seen: Array<{
+				refresh: boolean | undefined;
+				onlineArg: boolean;
+			}> = [];
+			const runProbeScenario = async (
+				capsOnline: boolean,
+				liveOnline: boolean,
+				explicitOpt?: boolean,
+			) => {
+				let probeCalls = 0;
+				const { overview } = buildUnitOverview({
+					caps: createCaps({ networkOnline: capsOnline }),
+					env: {
+						checkNetworkOnline: async () => {
+							probeCalls += 1;
+							return liveOnline;
+						},
+					},
+					ports: {
+						updates: {
+							probeSummary: async (refresh) => {
+								seen.push({ refresh, onlineArg: false });
+								return makeUpdateSummary();
+							},
+							evaluateOneTapEligibility: (_summary, networkOnline) => {
+								const last = seen.at(-1);
+								if (last) last.onlineArg = networkOnline;
+								return {
+									native: { eligible: false, count: 0 },
+									flatpak: { eligible: false, count: 0 },
+								};
+							},
+						},
+					},
+				});
+
+				const job = overview.startOneTapOptimize(
+					createCaps({ networkOnline: capsOnline }),
+					explicitOpt === undefined
+						? undefined
+						: { networkOnline: explicitOpt },
+				);
+				const rec = await waitForJobTerminal(db, job.jobId);
+				expect(rec.status).toBe("succeeded");
+				return probeCalls;
+			};
+
+			// Stale false overridden by live true
+			expect(await runProbeScenario(false, true)).toBe(1);
+			expect(seen.at(0)).toEqual({ refresh: true, onlineArg: true });
+
+			// Stale true overridden by live false
+			expect(await runProbeScenario(true, false)).toBe(1);
+			expect(seen.at(2)).toEqual({ refresh: false, onlineArg: false });
+
+			// Explicit opts.networkOnline bypasses checkNetworkOnline in both directions
+			expect(await runProbeScenario(false, false, true)).toBe(0);
+			expect(seen.at(4)).toEqual({ refresh: true, onlineArg: true });
+
+			expect(await runProbeScenario(true, true, false)).toBe(0);
+			expect(seen.at(6)).toEqual({ refresh: false, onlineArg: false });
+		});
+
+		test("reconciles dropped clean_safe_priv after package updates as skipped and keeps progress valid", async () => {
+			const { transport } = createRecordingTransport(() => ({ ok: true }));
+			const caps = createCaps();
+			let previewPass = 0;
+			let privCleanCalled = false;
+
+			const { overview } = buildUnitOverview({
+				caps,
+				transport,
+				ports: {
+					updates: {
+						evaluateOneTapEligibility: () => ({
+							native: { eligible: true, source: "dnf", count: 1 },
+							flatpak: { eligible: false, count: 0 },
+						}),
+						applyWithPrivilegedSession: async () => ({ upgradedCount: 1 }),
+					},
+					cleaner: {
+						runPreviewNow: async () => {
+							previewPass += 1;
+							if (previewPass === 1) {
+								return {
+									items: [makePreviewItem("journal_vacuum", 512, true)],
+								};
+							}
+							return { items: [] };
+						},
+						getOneTapSafeTargets: safeTargetsFromItems,
+						applyPrivilegedTargetsWithSession: async () => {
+							privCleanCalled = true;
+							return { applied: [], freedBytes: 0, errors: [] };
+						},
+					},
+				},
+			});
+
+			const pcts: number[] = [];
+			bus.attachSink({
+				jobUpdated: () => {},
+				jobLogBatch: () => {},
+				storageTreeDelta: () => {},
+				telemetryTick: () => {},
+				privilegeStateChanged: () => {},
+				trashUpdated: () => {},
+				oneTapProgress: (r) => pcts.push(r.progressPct),
+			});
+
+			const job = overview.startOneTapOptimize(caps, { networkOnline: true });
+			const rec = await waitForJobTerminal(db, job.jobId);
+			expect(rec.status).toBe("succeeded");
+			expect(privCleanCalled).toBe(false);
+
+			const report = overview.getLatestOneTapReport();
+			const privStep = report?.steps.find((s) => s.id === "clean_safe_priv");
+			expect(privStep?.status).toBe("skipped");
+			expect(privStep?.detail).toBe("No system caches or old logs to clean");
+			expect(report?.skippedCount).toBe(3);
+
+			for (let i = 1; i < pcts.length; i++) {
+				expect(pcts[i]).toBeGreaterThanOrEqual(pcts[i - 1] ?? 0);
+			}
+			expect(pcts).toContain(61);
+			expect(pcts).toContain(92);
+			expect(pcts.at(-1)).toBe(100);
+		});
+
+		test("reconciles activated clean_safe_unpriv after package updates with cleared detail and monotonic progress", async () => {
+			const { transport } = createRecordingTransport(() => ({ ok: true }));
+			const caps = createCaps();
+			let previewPass = 0;
+
+			const { overview } = buildUnitOverview({
+				caps,
+				transport,
+				ports: {
+					updates: {
+						evaluateOneTapEligibility: () => ({
+							native: { eligible: true, source: "dnf", count: 1 },
+							flatpak: { eligible: false, count: 0 },
+						}),
+						applyWithPrivilegedSession: async () => ({ upgradedCount: 1 }),
+					},
+					cleaner: {
+						runPreviewNow: async () => {
+							previewPass += 1;
+							if (previewPass === 1) {
+								return { items: [] };
+							}
+							return { items: [makePreviewItem("thumbnails", 256, false)] };
+						},
+						getOneTapSafeTargets: safeTargetsFromItems,
+						applyUnprivilegedTargets: (_ctx, ids) => ({
+							applied: ids,
+							freedBytes: 256,
+						}),
+					},
+				},
+			});
+
+			const events: OneTapOptimizeReport[] = [];
+			bus.attachSink({
+				jobUpdated: () => {},
+				jobLogBatch: () => {},
+				storageTreeDelta: () => {},
+				telemetryTick: () => {},
+				privilegeStateChanged: () => {},
+				trashUpdated: () => {},
+				oneTapProgress: (r) => events.push(r),
+			});
+
+			const job = overview.startOneTapOptimize(caps, { networkOnline: true });
+			const rec = await waitForJobTerminal(db, job.jobId);
+			expect(rec.status).toBe("succeeded");
+
+			const activatedEvent = events.find((e) => {
+				const step = e.steps.find((s) => s.id === "clean_safe_unpriv");
+				return (
+					e.steps.find((s) => s.id === "update_native")?.status ===
+						"succeeded" && step?.status === "pending"
+				);
+			});
+			expect(activatedEvent).toBeDefined();
+			expect(
+				activatedEvent?.steps.find((s) => s.id === "clean_safe_unpriv")?.detail,
+			).toBeUndefined();
+			expect(activatedEvent?.skippedCount).toBe(2);
+
+			const pcts = events.map((e) => e.progressPct);
+			for (let i = 1; i < pcts.length; i++) {
+				expect(pcts[i]).toBeGreaterThanOrEqual(pcts[i - 1] ?? 0);
+			}
+			expect(pcts.at(-1)).toBe(100);
+
+			const report = overview.getLatestOneTapReport();
+			expect(
+				report?.steps.find((s) => s.id === "clean_safe_unpriv")?.status,
+			).toBe("succeeded");
+			expect(report?.freedBytes).toBe(256);
+			expect(report?.skippedCount).toBe(2);
+		});
+
+		test("handles post-update cleanup symmetry swap and cancel-after-activation cleanly", async () => {
+			const { transport } = createRecordingTransport(() => ({ ok: true }));
+			const caps = createCaps();
+
+			// Part 1: symmetry swap (priv pending -> skipped, unpriv skipped -> pending -> succeeded)
+			let swapPreviewPass = 0;
+			let swapPrivCalled = false;
+			const { overview: swapOverview } = buildUnitOverview({
+				caps,
+				transport,
+				ports: {
+					updates: {
+						evaluateOneTapEligibility: () => ({
+							native: { eligible: true, source: "dnf", count: 1 },
+							flatpak: { eligible: false, count: 0 },
+						}),
+						applyWithPrivilegedSession: async () => ({ upgradedCount: 1 }),
+					},
+					cleaner: {
+						runPreviewNow: async () => {
+							swapPreviewPass += 1;
+							if (swapPreviewPass === 1) {
+								return {
+									items: [makePreviewItem("journal_vacuum", 512, true)],
+								};
+							}
+							return { items: [makePreviewItem("thumbnails", 128, false)] };
+						},
+						getOneTapSafeTargets: safeTargetsFromItems,
+						applyPrivilegedTargetsWithSession: async () => {
+							swapPrivCalled = true;
+							return { applied: [], freedBytes: 0, errors: [] };
+						},
+						applyUnprivilegedTargets: (_ctx, ids) => ({
+							applied: ids,
+							freedBytes: 128,
+						}),
+					},
+				},
+			});
+
+			const swapPcts: number[] = [];
+			bus.attachSink({
+				jobUpdated: () => {},
+				jobLogBatch: () => {},
+				storageTreeDelta: () => {},
+				telemetryTick: () => {},
+				privilegeStateChanged: () => {},
+				trashUpdated: () => {},
+				oneTapProgress: (r) => swapPcts.push(r.progressPct),
+			});
+
+			const swapJob = swapOverview.startOneTapOptimize(caps, {
+				networkOnline: true,
+			});
+			const swapRec = await waitForJobTerminal(db, swapJob.jobId);
+			expect(swapRec.status).toBe("succeeded");
+			expect(swapPrivCalled).toBe(false);
+			for (let i = 1; i < swapPcts.length; i++) {
+				expect(swapPcts[i]).toBeGreaterThanOrEqual(swapPcts[i - 1] ?? 0);
+			}
+			expect(swapPcts).toContain(61);
+			expect(swapPcts).toContain(66);
+			expect(swapPcts).toContain(92);
+
+			const swapReport = swapOverview.getLatestOneTapReport();
+			expect(
+				swapReport?.steps.find((s) => s.id === "clean_safe_priv")?.status,
+			).toBe("skipped");
+			expect(
+				swapReport?.steps.find((s) => s.id === "clean_safe_unpriv")?.status,
+			).toBe("succeeded");
+			expect(swapReport?.freedBytes).toBe(128);
+			expect(swapReport?.skippedCount).toBe(2);
+
+			// Part 2: cancel-after-activation marks newly-activated pending steps as cancelled with cleared detail
+			let cancelPreviewPass = 0;
+			let unprivCalledOnCancel = false;
+			let privCleanStartedResolve: (() => void) | undefined;
+			const privCleanStarted = new Promise<void>((r) => {
+				privCleanStartedResolve = r;
+			});
+			let unblockPrivClean: (() => void) | undefined;
+
+			const { overview: cancelOverview } = buildUnitOverview({
+				caps,
+				transport,
+				ports: {
+					updates: {
+						evaluateOneTapEligibility: () => ({
+							native: { eligible: true, source: "dnf", count: 1 },
+							flatpak: { eligible: false, count: 0 },
+						}),
+						applyWithPrivilegedSession: async () => ({ upgradedCount: 1 }),
+					},
+					cleaner: {
+						runPreviewNow: async () => {
+							cancelPreviewPass += 1;
+							if (cancelPreviewPass === 1) {
+								return { items: [] };
+							}
+							return {
+								items: [
+									makePreviewItem("journal_vacuum", 512, true),
+									makePreviewItem("thumbnails", 128, false),
+								],
+							};
+						},
+						getOneTapSafeTargets: safeTargetsFromItems,
+						applyPrivilegedTargetsWithSession: async (ctx) => {
+							privCleanStartedResolve?.();
+							await new Promise<void>((resolve, reject) => {
+								const onAbort = () =>
+									reject(new AppError("Cancelled", "Cancelled during clean"));
+								if (ctx.signal.aborted) {
+									onAbort();
+									return;
+								}
+								ctx.signal.addEventListener("abort", onAbort, { once: true });
+								unblockPrivClean = resolve;
+							});
+							return { applied: [], freedBytes: 0, errors: [] };
+						},
+						applyUnprivilegedTargets: () => {
+							unprivCalledOnCancel = true;
+							return { applied: [], freedBytes: 0 };
+						},
+					},
+				},
+			});
+
+			const cancelJob = cancelOverview.startOneTapOptimize(caps, {
+				networkOnline: true,
+			});
+			await privCleanStarted;
+			await supervisor.cancelJob(cancelJob.jobId);
+			unblockPrivClean?.();
+
+			const cancelRec = await waitForJobTerminal(db, cancelJob.jobId);
+			expect(cancelRec.status).toBe("cancelled");
+			expect(unprivCalledOnCancel).toBe(false);
+
+			const cancelReport = cancelOverview.getLatestOneTapReport();
+			expect(cancelReport?.phase).toBe("cancelled");
+			expect(
+				cancelReport?.steps.find((s) => s.id === "clean_safe_priv")?.status,
+			).toBe("cancelled");
+			const unprivStep = cancelReport?.steps.find(
+				(s) => s.id === "clean_safe_unpriv",
+			);
+			expect(unprivStep?.status).toBe("cancelled");
+			expect(unprivStep?.detail).toBeUndefined();
+			expect(cancelReport?.skippedCount).toBe(1);
 		});
 	});
 

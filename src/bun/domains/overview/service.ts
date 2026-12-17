@@ -151,7 +151,6 @@ interface OneTapExecutionPlan {
 	};
 	willRunNative: boolean;
 	willRunFlatpak: boolean;
-	willRunPrivClean: boolean;
 	hasPrivilegedWork: boolean;
 }
 
@@ -160,7 +159,6 @@ interface OneTapRunState {
 	startedAt: number;
 	steps: OneTapStepRecord[];
 	report: OneTapOptimizeReport;
-	activeWeightUnits: number;
 	completedUnits: number;
 	syncCountersAndEmit: (pct?: number) => void;
 	markStep: (
@@ -172,6 +170,65 @@ interface OneTapRunState {
 	) => void;
 	advanceProgress: (units: number) => void;
 	checkCancelled: () => void;
+}
+
+const ONE_TAP_STEP_WEIGHTS: Record<OneTapStepId, number> = {
+	scan_diagnose: 0,
+	update_native: 30,
+	update_flatpak: 20,
+	clean_safe_priv: 20,
+	clean_safe_unpriv: 15,
+	verify_health: 0,
+};
+
+const CLEANUP_STEP_SPECS: ReadonlyArray<{
+	stepId: "clean_safe_priv" | "clean_safe_unpriv";
+	targetKey: "privilegedIds" | "unprivilegedIds";
+	weight: number;
+	emptyDetail: string;
+}> = [
+	{
+		stepId: "clean_safe_priv",
+		targetKey: "privilegedIds",
+		weight: ONE_TAP_STEP_WEIGHTS.clean_safe_priv,
+		emptyDetail: "No system caches or old logs to clean",
+	},
+	{
+		stepId: "clean_safe_unpriv",
+		targetKey: "unprivilegedIds",
+		weight: ONE_TAP_STEP_WEIGHTS.clean_safe_unpriv,
+		emptyDetail: "Thumbnails & browser caches are already clean",
+	},
+];
+
+function computeActiveWeightUnits(steps: readonly OneTapStepRecord[]): number {
+	return steps.reduce(
+		(sum, step) =>
+			step.status === "skipped" ? sum : sum + ONE_TAP_STEP_WEIGHTS[step.id],
+		0,
+	);
+}
+
+function reconcilePostUpdateCleanupSteps(
+	state: OneTapRunState,
+	nextTargets: OneTapExecutionPlan["safeTargets"],
+): void {
+	let changed = false;
+	for (const spec of CLEANUP_STEP_SPECS) {
+		const step = state.steps.find((s) => s.id === spec.stepId);
+		if (!step) continue;
+		const hasTargets = nextTargets[spec.targetKey].length > 0;
+		if (hasTargets && step.status === "skipped") {
+			state.markStep(spec.stepId, "pending");
+			changed = true;
+		} else if (!hasTargets && step.status === "pending") {
+			state.markStep(spec.stepId, "skipped", { detail: spec.emptyDetail });
+			changed = true;
+		}
+	}
+	if (changed) {
+		state.advanceProgress(0);
+	}
 }
 
 function measureDiskSpace(path: string): {
@@ -480,7 +537,6 @@ export class OverviewService {
 			startedAt,
 			steps,
 			report,
-			activeWeightUnits: 0,
 			completedUnits: 0,
 			syncCountersAndEmit: (pct?: number) => {
 				if (pct !== undefined) {
@@ -499,7 +555,11 @@ export class OverviewService {
 			markStep: (id, status, extra = {}) => {
 				const step = findStep(id);
 				step.status = status;
-				if (extra.detail !== undefined) step.detail = extra.detail;
+				if (extra.detail !== undefined) {
+					step.detail = extra.detail;
+				} else if (status === "pending") {
+					step.detail = undefined;
+				}
 				if (extra.bytesFreed !== undefined) step.bytesFreed = extra.bytesFreed;
 				if (extra.itemsAffected !== undefined) {
 					step.itemsAffected = extra.itemsAffected;
@@ -510,12 +570,12 @@ export class OverviewService {
 			},
 			advanceProgress: (units: number) => {
 				state.completedUnits += units;
+				const activeWeightUnits = computeActiveWeightUnits(steps);
 				const pct =
-					state.activeWeightUnits === 0
+					activeWeightUnits === 0
 						? 90
-						: 15 +
-							Math.round((state.completedUnits / state.activeWeightUnits) * 77);
-				state.syncCountersAndEmit(pct);
+						: 15 + Math.round((state.completedUnits / activeWeightUnits) * 77);
+				state.syncCountersAndEmit(Math.max(report.progressPct, pct));
 			},
 			checkCancelled: () => {
 				if (ctx.signal.aborted) {
@@ -539,8 +599,7 @@ export class OverviewService {
 		state.syncCountersAndEmit(4);
 
 		const checkOnline = this.env.checkNetworkOnline ?? checkNetworkOnline;
-		const online =
-			networkOnlineOpt ?? capabilities.networkOnline ?? (await checkOnline());
+		const online = networkOnlineOpt ?? (await checkOnline());
 
 		const scanRes = await this.collectAndSaveOverviewSummary(capabilities, {
 			jobId: state.ctx.jobId,
@@ -573,28 +632,16 @@ export class OverviewService {
 				detail: updatePlan.flatpak.skipReason ?? "All Flatpak apps are current",
 			});
 		}
-		if (safeTargets.privilegedIds.length === 0) {
-			state.markStep("clean_safe_priv", "skipped", {
-				detail: "No system caches or old logs to clean",
-			});
-		}
-		if (safeTargets.unprivilegedIds.length === 0) {
-			state.markStep("clean_safe_unpriv", "skipped", {
-				detail: "Thumbnails & browser caches are already clean",
-			});
+		for (const spec of CLEANUP_STEP_SPECS) {
+			if (safeTargets[spec.targetKey].length === 0) {
+				state.markStep(spec.stepId, "skipped", { detail: spec.emptyDetail });
+			}
 		}
 
 		const willRunNative = updatePlan.native.eligible;
 		const willRunFlatpak = updatePlan.flatpak.eligible;
 		const willRunPrivClean = safeTargets.privilegedIds.length > 0;
-		const willRunUnprivClean = safeTargets.unprivilegedIds.length > 0;
 		const needsPrivilege = willRunNative || willRunFlatpak || willRunPrivClean;
-
-		state.activeWeightUnits =
-			(willRunNative ? 30 : 0) +
-			(willRunFlatpak ? 20 : 0) +
-			(willRunPrivClean ? 20 : 0) +
-			(willRunUnprivClean ? 15 : 0);
 
 		if (needsPrivilege && !capabilities.hasHelperInstalled) {
 			if (willRunNative) {
@@ -612,10 +659,11 @@ export class OverviewService {
 					detail: "Skipped — privileged helper not installed",
 				});
 			}
-			state.activeWeightUnits = willRunUnprivClean ? 15 : 0;
 		}
 
-		state.syncCountersAndEmit(state.activeWeightUnits === 0 ? 75 : 15);
+		state.syncCountersAndEmit(
+			computeActiveWeightUnits(state.steps) === 0 ? 75 : 15,
+		);
 
 		return {
 			updatePlan,
@@ -623,7 +671,6 @@ export class OverviewService {
 			safeTargets,
 			willRunNative,
 			willRunFlatpak,
-			willRunPrivClean,
 			hasPrivilegedWork: capabilities.hasHelperInstalled && needsPrivilege,
 		};
 	}
@@ -678,12 +725,8 @@ export class OverviewService {
 		priv: JobPrivilegeSession<"session">,
 		privilegedIds: CleanupTargetId[],
 		previewItems: CleanupPreviewItem[],
-		wasInitiallyPlanned: boolean,
 	): Promise<void> {
 		state.checkCancelled();
-		if (!wasInitiallyPlanned) {
-			state.activeWeightUnits += 20;
-		}
 		state.markStep("clean_safe_priv", "running", {
 			detail: `Cleaning ${privilegedIds.length} system target(s)`,
 		});
@@ -723,7 +766,7 @@ export class OverviewService {
 				detail: err instanceof Error ? err.message : String(err),
 			});
 		} finally {
-			state.advanceProgress(20);
+			state.advanceProgress(ONE_TAP_STEP_WEIGHTS.clean_safe_priv);
 		}
 	}
 
@@ -743,7 +786,7 @@ export class OverviewService {
 				source: plan.updatePlan.native.source,
 				count: plan.updatePlan.native.count,
 				digest: plan.updatePlan.native.digest,
-				weight: 30,
+				weight: ONE_TAP_STEP_WEIGHTS.update_native,
 				noun: `${plan.updatePlan.native.source} package(s)`,
 			});
 			anyUpdateApplied ||= applied;
@@ -755,7 +798,7 @@ export class OverviewService {
 				source: "flatpak",
 				count: plan.updatePlan.flatpak.count,
 				digest: plan.updatePlan.flatpak.digest,
-				weight: 20,
+				weight: ONE_TAP_STEP_WEIGHTS.update_flatpak,
 				noun: "Flatpak app(s)",
 			});
 			anyUpdateApplied ||= applied;
@@ -772,6 +815,7 @@ export class OverviewService {
 			);
 			previewItems = freshPreview.items;
 			safeTargets = this.cleaner.getOneTapSafeTargets(previewItems);
+			reconcilePostUpdateCleanupSteps(state, safeTargets);
 		}
 
 		if (safeTargets.privilegedIds.length > 0) {
@@ -780,7 +824,6 @@ export class OverviewService {
 				priv,
 				safeTargets.privilegedIds,
 				previewItems,
-				plan.willRunPrivClean,
 			);
 		}
 
@@ -811,7 +854,7 @@ export class OverviewService {
 			bytesFreed: unprivRes.freedBytes,
 			itemsAffected: unprivRes.applied.length,
 		});
-		state.advanceProgress(15);
+		state.advanceProgress(ONE_TAP_STEP_WEIGHTS.clean_safe_unpriv);
 	}
 
 	private async runVerifyHealthStep(
