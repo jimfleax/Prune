@@ -2,6 +2,7 @@ import { RotateCcw } from "lucide-react";
 import { motion } from "motion/react";
 import { useCallback, useEffect, useRef, useState } from "react";
 import type { SettingsDto } from "#shared/schemas/system.ts";
+import { useContextMenu } from "../../shared-ui/ContextMenu";
 import {
 	Button,
 	MOTION_TOKEN_DEFAULTS,
@@ -165,6 +166,7 @@ export function MotionBallPreview({
 }: {
 	setting: SettingsDto["reducedMotion"];
 }) {
+	const { openContextMenu } = useContextMenu();
 	const [osReduced, setOsReduced] = useState<boolean>(() => {
 		if (typeof window === "undefined" || !window.matchMedia) return false;
 		return window.matchMedia("(prefers-reduced-motion: reduce)").matches;
@@ -254,6 +256,20 @@ export function MotionBallPreview({
 			<div
 				onMouseEnter={triggerPreview}
 				onClick={triggerPreview}
+				onContextMenu={(e) =>
+					openContextMenu(
+						e,
+						[
+							{
+								id: "motion-preview-replay",
+								label: "Replay Motion Preview",
+								icon: <RotateCcw className="h-3.5 w-3.5" />,
+								onSelect: triggerPreview,
+							},
+						],
+						{ ariaLabel: "Motion preview menu" },
+					)
+				}
 				className="cursor-pointer rounded-[var(--radius-control)] border border-[var(--border-subtle)] bg-[var(--surface-panel)] px-3.5 py-3"
 			>
 				<div ref={laneRef} className="relative flex h-6 w-full items-center">

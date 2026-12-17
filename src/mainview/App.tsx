@@ -1,5 +1,11 @@
 import { MotionConfig } from "motion/react";
-import { useEffect, useMemo, useState, useSyncExternalStore } from "react";
+import {
+	useCallback,
+	useEffect,
+	useMemo,
+	useState,
+	useSyncExternalStore,
+} from "react";
 import type { SettingsDto } from "#shared/schemas/system.ts";
 import { CleanerPanel } from "./features/cleaner/CleanerPanel";
 import { FirmwareDriversPanel } from "./features/firmware-drivers/FirmwareDriversPanel";
@@ -9,19 +15,34 @@ import { StoragePanel } from "./features/storage/StoragePanel";
 import { TelemetryPanel } from "./features/telemetry/TelemetryPanel";
 import { TrashHistoryPanel } from "./features/trash-history/TrashHistoryPanel";
 import { UpdatesPanel } from "./features/updates/UpdatesPanel";
+import { rpc } from "./rpc-client";
+import { AboutModal } from "./shared-ui/AboutModal";
 import {
 	AppShellContext,
 	buildAppShellContextValue,
 } from "./shared-ui/AppContext";
 import { AppShell } from "./shared-ui/AppShell";
+import { BootScreen } from "./shared-ui/BootScreen";
 import { CommandPalette } from "./shared-ui/CommandPalette";
+import {
+	buildGlobalContextMenuEntries,
+	ContextMenuProvider,
+} from "./shared-ui/ContextMenu";
 import { mapReducedMotion } from "./shared-ui/format";
-import { Button, KiboCodeBlock, ModalSheet } from "./shared-ui/primitives";
+import {
+	PermissionGate,
+	PermissionPromptBody,
+	resolvePermissionGateState,
+} from "./shared-ui/PermissionGate";
+import { Button, ModalSheet } from "./shared-ui/primitives";
 import { canLockPrivilege, createShellStore } from "./shared-ui/shell-store";
 
 export function App() {
 	const [store] = useState(() => createShellStore());
 	const state = useSyncExternalStore(store.subscribe, store.getSnapshot);
+	const [bootComplete, setBootComplete] = useState(false);
+	const [aboutOpen, setAboutOpen] = useState(false);
+	const [appVersion, setAppVersion] = useState("");
 
 	// Sync Theme, Density, and Reduced Motion attributes onto <html> and localStorage.
 	const settings = state.settings;
@@ -49,9 +70,12 @@ export function App() {
 		document.documentElement.dataset.maximized = String(state.isMaximized);
 	}, [state.isMaximized]);
 
-	// Ctrl+K Command Palette shortcut in WebKitGTK.
+	const permissionGateState = resolvePermissionGateState(state.capabilities);
+
+	// Ctrl+K Command Palette shortcut in WebKitGTK (active only after boot and unlock).
 	useEffect(() => {
 		const onKeyDown = (e: KeyboardEvent) => {
+			if (!bootComplete || permissionGateState !== "ready") return;
 			if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "k") {
 				e.preventDefault();
 				store.togglePalette();
@@ -59,7 +83,7 @@ export function App() {
 		};
 		window.addEventListener("keydown", onKeyDown);
 		return () => window.removeEventListener("keydown", onKeyDown);
-	}, [store]);
+	}, [store, bootComplete, permissionGateState]);
 
 	// Bootstrap shell store + live subscriptions + focus/visibility privilege sync.
 	useEffect(() => {
@@ -88,7 +112,69 @@ export function App() {
 		[state, store],
 	);
 
+	useEffect(() => {
+		let active = true;
+		void rpc.request.getAppVersion().then((res) => {
+			if (active && res.ok && res.data.version) {
+				setAppVersion(`v${res.data.version}`);
+			}
+		});
+		return () => {
+			active = false;
+		};
+	}, []);
+
 	const canLock = canLockPrivilege(state.privilegeStatus);
+	const canNavigate = bootComplete && permissionGateState === "ready";
+	const canInstallHelper = Boolean(
+		state.capabilities && !state.capabilities.isImmutableOs,
+	);
+	const needsHelperSetup = Boolean(
+		state.capabilities &&
+			(!state.capabilities.hasHelperInstalled ||
+				state.capabilities.helperUpToDate === false),
+	);
+
+	const getGlobalEntries = useCallback(
+		() =>
+			buildGlobalContextMenuEntries({
+				canNavigate,
+				activeTab: state.activeTab,
+				onNavigate: store.navigate,
+				onOpenCommandPalette: () => store.setPaletteOpen(true),
+				onRunSmartScan: () => void store.runSmartScan(),
+				inspectorOpen: state.inspectorOpen,
+				onToggleInspector: store.toggleInspector,
+				jobDrawerOpen: state.jobDrawerOpen,
+				onToggleJobDrawer: store.toggleJobDrawer,
+				canInstallHelper,
+				needsHelperSetup,
+				onOpenHelperSetup: store.openHelperSetup,
+				canLockPrivilege: canLock,
+				onLockPrivilege: () => void store.lockPrivilege(),
+				onRefreshData: () => void store.refreshCapabilities(),
+				onReloadWindow: () => window.location.reload(),
+				isMaximized: state.isMaximized,
+				onMinimize: () => void rpc.request.windowMinimize(),
+				onToggleMaximize: () =>
+					void rpc.request.windowToggleMaximize().then((res) => {
+						if (res.ok) store.setMaximized(res.data.maximized);
+					}),
+				onOpenAbout: () => setAboutOpen(true),
+				onCloseWindow: () => void rpc.request.windowClose(),
+			}),
+		[
+			canInstallHelper,
+			canLock,
+			canNavigate,
+			needsHelperSetup,
+			state.activeTab,
+			state.inspectorOpen,
+			state.isMaximized,
+			state.jobDrawerOpen,
+			store,
+		],
+	);
 
 	const initialReducedMotion =
 		state.settings?.reducedMotion ??
@@ -100,96 +186,105 @@ export function App() {
 	return (
 		<MotionConfig reducedMotion={mapReducedMotion(initialReducedMotion)}>
 			<AppShellContext.Provider value={contextValue}>
-				<AppShell>
-					{state.activeTab === "overview" && <OverviewPanel />}
-					{state.activeTab === "storage" && <StoragePanel />}
-					{state.activeTab === "cleaner" && <CleanerPanel />}
-					{state.activeTab === "telemetry" && <TelemetryPanel />}
-					{state.activeTab === "updates" && <UpdatesPanel />}
-					{state.activeTab === "firmware-drivers" && <FirmwareDriversPanel />}
-					{state.activeTab === "trash-history" && <TrashHistoryPanel />}
-					{state.activeTab === "settings" && <SettingsPanel />}
-				</AppShell>
-
-				<CommandPalette
-					open={state.paletteOpen}
-					onOpenChange={store.setPaletteOpen}
-					onSelectTab={store.navigate}
-					onRunSmartScan={() => void store.runSmartScan()}
-					onToggleInspector={store.toggleInspector}
-					onToggleJobDrawer={store.toggleJobDrawer}
-					onLockPrivilege={() => void store.lockPrivilege()}
-					onRefreshCapabilities={() => void store.refreshCapabilities()}
-					onOpenHelperSetup={store.openHelperSetup}
-					canLockPrivilege={canLock}
-					canInstallHelper={Boolean(
-						state.capabilities && !state.capabilities.isImmutableOs,
-					)}
-				/>
-
-				<ModalSheet
-					open={state.helperSetupOpen}
-					onOpenChange={store.setHelperSetupOpen}
-					title={
-						state.capabilities?.hasHelperInstalled
-							? "Update Admin Helper"
-							: "Enable Admin Maintenance"
-					}
-					description="Prune runs safely as a normal app and installs only a small, verified admin helper and permission policy using one password prompt."
-					footer={
+				<ContextMenuProvider getGlobalEntries={getGlobalEntries}>
+					{!bootComplete ? (
+						<BootScreen
+							capabilities={state.capabilities}
+							isMaximized={state.isMaximized}
+							onMaximizedChange={store.setMaximized}
+							onBootComplete={() => setBootComplete(true)}
+							onOpenAbout={() => setAboutOpen(true)}
+						/>
+					) : permissionGateState !== "ready" ? (
+						<PermissionGate
+							gateState={permissionGateState}
+							capabilities={state.capabilities}
+							installingHelper={state.installingHelper}
+							isMaximized={state.isMaximized}
+							alerts={state.alerts}
+							onMaximizedChange={store.setMaximized}
+							onEnablePermissions={() => void store.installPrivilegedHelper()}
+							onRefreshCapabilities={() => void store.refreshCapabilities()}
+							onOpenAbout={() => setAboutOpen(true)}
+						/>
+					) : (
 						<>
-							<Button
-								variant="secondary"
-								disabled={state.installingHelper}
-								onClick={() => store.setHelperSetupOpen(false)}
-							>
-								Cancel
-							</Button>
-							<Button
-								variant="primary"
-								disabled={
-									state.installingHelper ||
-									Boolean(state.capabilities?.isImmutableOs)
-								}
-								onClick={() => void store.installPrivilegedHelper()}
-							>
-								{state.installingHelper
-									? "Waiting for Password..."
-									: "Authorize & Install (1 Prompt)"}
-							</Button>
-						</>
-					}
-				>
-					<div className="space-y-3 text-xs">
-						<div className="space-y-1.5">
-							{(state.helperPlan?.assets ?? []).map((asset) => (
-								<div
-									key={asset.targetPath}
-									className="prune-row flex flex-wrap items-center justify-between gap-2 rounded-[var(--radius-control)] border border-[var(--border-subtle)] bg-[var(--surface-recessed)] px-3 py-1.5"
-								>
-									<div className="min-w-0">
-										<div className="truncate font-mono font-medium text-[var(--ink-primary)]">
-											{asset.targetPath}
-										</div>
-										<div className="font-mono text-xs text-[var(--ink-muted)]">
-											sha256: {asset.sha256.slice(0, 16)}…
-										</div>
-									</div>
-									<span className="font-mono text-xs text-[var(--ink-muted)]">
-										System-owned (root · 0{asset.mode.toString(8)})
-									</span>
-								</div>
-							))}
-						</div>
+							<AppShell onOpenAbout={() => setAboutOpen(true)}>
+								{state.activeTab === "overview" && <OverviewPanel />}
+								{state.activeTab === "storage" && <StoragePanel />}
+								{state.activeTab === "cleaner" && <CleanerPanel />}
+								{state.activeTab === "telemetry" && <TelemetryPanel />}
+								{state.activeTab === "updates" && <UpdatesPanel />}
+								{state.activeTab === "firmware-drivers" && (
+									<FirmwareDriversPanel />
+								)}
+								{state.activeTab === "trash-history" && <TrashHistoryPanel />}
+								{state.activeTab === "settings" && <SettingsPanel />}
+							</AppShell>
 
-						{state.helperPlan && (
-							<KiboCodeBlock
-								label="Installer Command (SHA-256 Verified)"
-								lines={[state.helperPlan.argv.join(" ")]}
+							<CommandPalette
+								open={state.paletteOpen}
+								onOpenChange={store.setPaletteOpen}
+								onSelectTab={store.navigate}
+								onRunSmartScan={() => void store.runSmartScan()}
+								onToggleInspector={store.toggleInspector}
+								onToggleJobDrawer={store.toggleJobDrawer}
+								onLockPrivilege={() => void store.lockPrivilege()}
+								onRefreshCapabilities={() => void store.refreshCapabilities()}
+								onOpenHelperSetup={store.openHelperSetup}
+								canLockPrivilege={canLock}
+								canInstallHelper={canInstallHelper}
 							/>
-						)}
-					</div>
-				</ModalSheet>
+
+							<ModalSheet
+								open={state.helperSetupOpen}
+								onOpenChange={store.setHelperSetupOpen}
+								title={
+									state.capabilities?.hasHelperInstalled
+										? "Update Admin Permissions"
+										: "Allow Admin Permissions"
+								}
+								description="Prune needs your permission to run system cleanup and updates safely."
+								maxWidthClass="max-w-md"
+								footer={
+									<>
+										<Button
+											variant="secondary"
+											disabled={state.installingHelper}
+											onClick={() => store.setHelperSetupOpen(false)}
+										>
+											Cancel
+										</Button>
+										<Button
+											variant="primary"
+											disabled={
+												state.installingHelper ||
+												Boolean(state.capabilities?.isImmutableOs)
+											}
+											onClick={() => void store.installPrivilegedHelper()}
+										>
+											{state.installingHelper
+												? "Waiting for Password..."
+												: state.capabilities?.hasHelperInstalled
+													? "Update Permissions"
+													: "Allow Admin Permissions"}
+										</Button>
+									</>
+								}
+							>
+								<PermissionPromptBody
+									isUpdate={Boolean(state.capabilities?.hasHelperInstalled)}
+								/>
+							</ModalSheet>
+						</>
+					)}
+					<AboutModal
+						open={aboutOpen}
+						onOpenChange={setAboutOpen}
+						appVersion={appVersion}
+						capabilities={state.capabilities}
+					/>
+				</ContextMenuProvider>
 			</AppShellContext.Provider>
 		</MotionConfig>
 	);

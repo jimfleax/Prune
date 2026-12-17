@@ -1,9 +1,12 @@
 import {
 	AlertTriangle,
 	BatteryCharging,
+	Copy,
+	Info,
 	Lock,
 	RefreshCw,
 	ShieldCheck,
+	Terminal,
 } from "lucide-react";
 import { useCallback, useEffect, useState } from "react";
 import { resolveApplyErrorOutcome } from "#mainview/shared-ui/error-handling.ts";
@@ -13,6 +16,7 @@ import type {
 } from "#shared/schemas/firmware.ts";
 import { rpc, subscribeJobUpdates } from "../../rpc-client";
 import { useAppShell } from "../../shared-ui/AppContext";
+import { useContextMenu } from "../../shared-ui/ContextMenu";
 import { formatTimestamp } from "../../shared-ui/format";
 import { NAV_ICON_BY_ID } from "../../shared-ui/nav-items";
 import {
@@ -26,6 +30,7 @@ import {
 
 export function FirmwareDriversPanel() {
 	const shell = useAppShell();
+	const { openContextMenu } = useContextMenu();
 	const [report, setReport] = useState<FirmwareAndDriverReport | null>(null);
 	const [selectedFw, setSelectedFw] = useState<FirmwareUpdateItem | null>(null);
 	const [applying, setApplying] = useState(false);
@@ -93,9 +98,47 @@ export function FirmwareDriversPanel() {
 	};
 
 	const FirmwareIcon = NAV_ICON_BY_ID["firmware-drivers"];
+	const UpdatesIcon = NAV_ICON_BY_ID.updates;
+
+	const copyText = (text: string) => {
+		void navigator.clipboard?.writeText(text).catch(() => {});
+	};
 
 	return (
-		<div className="space-y-4">
+		// biome-ignore lint/a11y/noStaticElementInteractions: firmware and drivers page exposes check and package update context menu
+		<div
+			onContextMenu={(e) =>
+				openContextMenu(
+					e,
+					[
+						{
+							id: "fw-page-check-installed",
+							label: probing ? "Checking Firmware..." : "Check Installed",
+							icon: <RefreshCw className="h-3.5 w-3.5" />,
+							disabled: probing,
+							onSelect: () => triggerCheck(false),
+						},
+						{
+							id: "fw-page-check-lvfs",
+							label: "Check Online (LVFS)",
+							icon: <RefreshCw className="h-3.5 w-3.5" />,
+							disabled:
+								probing || !shell.networkOnline || !report?.fwupdAvailable,
+							onSelect: () => triggerCheck(true),
+						},
+						{ type: "separator", id: "fw-page-sep" },
+						{
+							id: "fw-page-updates",
+							label: "Check Package Updates",
+							icon: <UpdatesIcon className="h-3.5 w-3.5" />,
+							onSelect: () => shell.navigate("updates"),
+						},
+					],
+					{ ariaLabel: "Firmware and Drivers page menu", includeGlobal: true },
+				)
+			}
+			className="space-y-4"
+		>
 			{/* Top Firmware Section */}
 			<PanelCard scanning={probing} className="space-y-4">
 				<div className="flex flex-wrap items-center justify-between gap-3">
@@ -162,8 +205,61 @@ export function FirmwareDriversPanel() {
 				) : (
 					<div className="space-y-2.5">
 						{report.firmwareUpdates.map((fw) => (
+							// biome-ignore lint/a11y/noStaticElementInteractions: firmware update card exposes inspect/install/copy menu
 							<div
 								key={`${fw.deviceId}:${fw.newVersion}`}
+								onContextMenu={(e) =>
+									openContextMenu(
+										e,
+										[
+											{
+												id: `fw-item-inspect-${fw.deviceId}`,
+												label: "Inspect Firmware Details",
+												icon: <Info className="h-3.5 w-3.5" />,
+												onSelect: () =>
+													shell.inspectTarget({
+														title: fw.deviceName,
+														subtitle: `${fw.vendor}: ${fw.currentVersion} -> ${fw.newVersion}`,
+														inspector: {
+															paths: [fw.deviceId],
+															argv: ["fwupdmgr", "update", fw.deviceId, "-y"],
+															accountingBasis: "repo-reported",
+															timestamp: report.lastRefreshedAt ?? Date.now(),
+															notes: fw.releaseSummary,
+														},
+													}),
+											},
+											{
+												id: `fw-item-install-${fw.deviceId}`,
+												label: report.acPowerOnline
+													? "Install Firmware Update"
+													: "Install Update (Plug in AC Power)",
+												icon: <Lock className="h-3.5 w-3.5" />,
+												tone: "accent",
+												disabled: !report.acPowerOnline,
+												onSelect: () => setSelectedFw(fw),
+											},
+											{ type: "separator", id: `fw-item-sep-${fw.deviceId}` },
+											{
+												id: `fw-item-copy-id-${fw.deviceId}`,
+												label: "Copy Device ID & Version",
+												icon: <Copy className="h-3.5 w-3.5" />,
+												onSelect: () =>
+													copyText(
+														`${fw.deviceName} (${fw.deviceId}): ${fw.currentVersion} -> ${fw.newVersion}`,
+													),
+											},
+											{
+												id: `fw-item-copy-cmd-${fw.deviceId}`,
+												label: "Copy fwupdmgr Command",
+												icon: <Terminal className="h-3.5 w-3.5" />,
+												onSelect: () =>
+													copyText(`fwupdmgr update ${fw.deviceId} -y`),
+											},
+										],
+										{ ariaLabel: `${fw.deviceName} firmware actions` },
+									)
+								}
 								className="prune-row flex flex-wrap items-center justify-between gap-3 rounded-[var(--radius-control)] border border-[var(--border-default)] bg-[var(--surface-elevated)] p-3 text-xs"
 							>
 								<button
@@ -230,7 +326,7 @@ export function FirmwareDriversPanel() {
 						</h2>
 						{report && (
 							<>
-								<span className="font-mono text-xs text-[var(--ink-muted)]">
+								<span className="font-mono text-xs text-[var(--ink-muted)] select-text">
 									Kernel {report.kernelVersion}
 								</span>
 								<StatusIndicator
@@ -282,15 +378,51 @@ export function FirmwareDriversPanel() {
 								{(report?.drivers ?? []).map((d) => (
 									<tr
 										key={`${d.category}-${d.device}-${d.kernelDriver}`}
-										className="prune-row border-b border-[var(--border-subtle)]/60"
+										onContextMenu={(e) =>
+											openContextMenu(
+												e,
+												[
+													{
+														id: `drv-inspect-${d.device}`,
+														label: "Inspect Driver Details",
+														icon: <Info className="h-3.5 w-3.5" />,
+														onSelect: () =>
+															shell.inspectTarget({
+																title: d.device,
+																subtitle: `${d.category.toUpperCase()} · Driver: ${d.kernelDriver}`,
+																inspector: {
+																	paths: [d.kernelDriver],
+																	timestamp:
+																		report?.lastRefreshedAt ?? Date.now(),
+																},
+															}),
+													},
+													{
+														id: `drv-copy-both-${d.device}`,
+														label: "Copy Device & Driver",
+														icon: <Copy className="h-3.5 w-3.5" />,
+														onSelect: () =>
+															copyText(`${d.device} (${d.kernelDriver})`),
+													},
+													{
+														id: `drv-copy-mod-${d.device}`,
+														label: `Copy Driver (${d.kernelDriver})`,
+														icon: <Copy className="h-3.5 w-3.5" />,
+														onSelect: () => copyText(d.kernelDriver),
+													},
+												],
+												{ ariaLabel: `${d.device} driver actions` },
+											)
+										}
+										className="prune-row border-b border-[var(--border-subtle)]/60 hover:bg-[var(--surface-hover)]"
 									>
 										<td className="py-1.5 pr-3 font-mono text-xs uppercase text-[var(--ink-muted)]">
 											{d.category}
 										</td>
-										<td className="py-1.5 pr-3 font-mono text-xs">
+										<td className="py-1.5 pr-3 font-mono text-xs select-text">
 											{d.device}
 										</td>
-										<td className="py-1.5 font-mono text-[var(--accent-prune)]">
+										<td className="py-1.5 font-mono text-[var(--accent-prune)] select-text">
 											{d.kernelDriver}
 										</td>
 									</tr>

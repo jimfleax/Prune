@@ -16,6 +16,7 @@ export default {
 			"dist/index.html": "views/mainview/index.html",
 			"dist/assets": "views/mainview/assets",
 			"dist/favicon.ico": "views/mainview/favicon.ico",
+			"dist/manifest.webmanifest": "views/mainview/manifest.webmanifest",
 			"dist/icons": "views/mainview/icons",
 		},
 		// Ignore Vite output in watch mode — HMR handles view rebuilds separately

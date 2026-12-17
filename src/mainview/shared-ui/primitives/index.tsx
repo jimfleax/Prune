@@ -17,9 +17,11 @@ import {
 	useContext,
 	useEffect,
 	useId,
+	useRef,
 	useState,
 } from "react";
 import type { SettingsDto } from "#shared/schemas/system.ts";
+import { useContextMenu } from "../ContextMenu";
 import { cn } from "../format";
 
 export const SPRING_TRANSITION = {
@@ -372,12 +374,14 @@ export function PanelCard({
 	spotlight = false,
 	scanning = false,
 	onClick,
+	onContextMenu,
 }: {
 	children: React.ReactNode;
 	className?: string;
 	spotlight?: boolean;
 	scanning?: boolean;
 	onClick?: () => void;
+	onContextMenu?: React.MouseEventHandler<HTMLDivElement>;
 }) {
 	const handleMove = (ev: React.MouseEvent<HTMLDivElement>) => {
 		if (!spotlight) return;
@@ -397,6 +401,7 @@ export function PanelCard({
 		<div
 			onMouseMove={handleMove}
 			onClick={onClick}
+			onContextMenu={onContextMenu}
 			onKeyDown={
 				onClick
 					? (e) => {
@@ -981,6 +986,7 @@ export const TooltipContent = forwardRef<
 	<TooltipPrimitive.Portal>
 		<TooltipPrimitive.Content
 			ref={ref}
+			data-slot="tooltip-content"
 			sideOffset={sideOffset}
 			className={cn(
 				"z-[var(--z-popover)] max-w-xs rounded-[var(--radius-control)] border border-[var(--border-default)] bg-[var(--surface-elevated)] px-2.5 py-1.5 text-xs text-[var(--ink-primary)] [box-shadow:var(--shadow-popover)]",
@@ -991,6 +997,41 @@ export const TooltipContent = forwardRef<
 	</TooltipPrimitive.Portal>
 ));
 TooltipContent.displayName = "TooltipContent";
+
+export const Kbd = forwardRef<
+	HTMLElement,
+	React.ComponentPropsWithoutRef<"kbd"> & {
+		variant?: "default" | "ghost";
+	}
+>(({ className, variant = "default", ...props }, ref) => (
+	<kbd
+		ref={ref}
+		data-slot="kbd"
+		className={cn(
+			"pointer-events-none inline-flex h-3.5 w-fit min-w-3.5 select-none items-center justify-center gap-0.5 font-mono text-[9px] font-medium leading-none tracking-tight text-[var(--ink-subtle)]",
+			"[&_svg:not([class*='size-'])]:size-2.5",
+			variant === "default" &&
+				"rounded-[3px] border border-[var(--border-subtle)] bg-[var(--surface-elevated)]/60 px-1 [[data-slot=tooltip-content]_&]:border-[var(--border-subtle)] [[data-slot=tooltip-content]_&]:bg-[var(--surface-recessed)] [[data-slot=tooltip-content]_&]:text-[var(--ink-muted)]",
+			variant === "ghost" && "border-0 bg-transparent px-0",
+			className,
+		)}
+		{...props}
+	/>
+));
+Kbd.displayName = "Kbd";
+
+export const KbdGroup = forwardRef<
+	HTMLElement,
+	React.ComponentPropsWithoutRef<"kbd">
+>(({ className, ...props }, ref) => (
+	<kbd
+		ref={ref}
+		data-slot="kbd-group"
+		className={cn("inline-flex items-center gap-0.5", className)}
+		{...props}
+	/>
+));
+KbdGroup.displayName = "KbdGroup";
 
 export function ModalSheet({
 	open,
@@ -1013,36 +1054,38 @@ export function ModalSheet({
 		<DialogPrimitive.Root open={open} onOpenChange={onOpenChange}>
 			<DialogPrimitive.Portal>
 				<DialogPrimitive.Overlay className="prune-window-overlay fixed inset-0 z-[var(--z-modal)] bg-[var(--surface-overlay)]" />
-				<DialogPrimitive.Content
-					className={cn(
-						"fixed left-1/2 top-1/2 z-[var(--z-modal)] w-[94vw] -translate-x-1/2 -translate-y-1/2 rounded-[var(--radius-sheet)] border border-[var(--border-default)] bg-[var(--surface-panel)] p-5 [box-shadow:var(--shadow-overlay)] focus-visible:outline-2 focus-visible:outline-[var(--border-focus)]",
-						maxWidthClass,
-					)}
-				>
-					<div className="flex items-start justify-between gap-3">
-						<div>
-							<DialogPrimitive.Title className="text-sm font-semibold text-[var(--ink-primary)]">
-								{title}
-							</DialogPrimitive.Title>
-							{description ? (
-								<DialogPrimitive.Description className="mt-1 text-xs text-[var(--ink-muted)]">
-									{description}
-								</DialogPrimitive.Description>
-							) : null}
+				<div className="pointer-events-none fixed inset-0 z-[var(--z-modal)] flex items-center justify-center p-4">
+					<DialogPrimitive.Content
+						className={cn(
+							"pointer-events-auto w-[94vw] rounded-[var(--radius-sheet)] border border-[var(--border-default)] bg-[var(--surface-panel)] p-5 [box-shadow:var(--shadow-overlay)] focus-visible:outline-2 focus-visible:outline-[var(--border-focus)]",
+							maxWidthClass,
+						)}
+					>
+						<div className="flex items-start justify-between gap-3">
+							<div>
+								<DialogPrimitive.Title className="text-sm font-semibold text-[var(--ink-primary)]">
+									{title}
+								</DialogPrimitive.Title>
+								{description ? (
+									<DialogPrimitive.Description className="mt-1 text-xs text-[var(--ink-muted)] select-text">
+										{description}
+									</DialogPrimitive.Description>
+								) : null}
+							</div>
+							<DialogPrimitive.Close className="cursor-pointer rounded-[var(--radius-control)] p-1 text-[var(--ink-muted)] hover:bg-[var(--surface-hover)] hover:text-[var(--ink-primary)]">
+								<X className="h-4 w-4" />
+							</DialogPrimitive.Close>
 						</div>
-						<DialogPrimitive.Close className="cursor-pointer rounded-[var(--radius-control)] p-1 text-[var(--ink-muted)] hover:bg-[var(--surface-hover)] hover:text-[var(--ink-primary)]">
-							<X className="h-4 w-4" />
-						</DialogPrimitive.Close>
-					</div>
-					<div className="mt-4 max-h-[65vh] overflow-y-auto pr-1">
-						{children}
-					</div>
-					{footer ? (
-						<div className="mt-4 flex items-center justify-end gap-2 border-t border-[var(--border-subtle)] pt-3">
-							{footer}
+						<div className="mt-4 max-h-[65vh] overflow-y-auto pr-1">
+							{children}
 						</div>
-					) : null}
-				</DialogPrimitive.Content>
+						{footer ? (
+							<div className="mt-4 flex items-center justify-end gap-2 border-t border-[var(--border-subtle)] pt-3">
+								{footer}
+							</div>
+						) : null}
+					</DialogPrimitive.Content>
+				</div>
 			</DialogPrimitive.Portal>
 		</DialogPrimitive.Root>
 	);
@@ -1060,7 +1103,9 @@ export function KiboCodeBlock({
 	lines: string[];
 	className?: string;
 }) {
+	const { openContextMenu } = useContextMenu();
 	const [copied, setCopied] = useState(false);
+	const preRef = useRef<HTMLPreElement | null>(null);
 	const text = lines.join("\n");
 
 	const handleCopy = async () => {
@@ -1073,8 +1118,42 @@ export function KiboCodeBlock({
 		}
 	};
 
+	const handleSelectAll = () => {
+		const el = preRef.current;
+		if (!el || typeof window === "undefined") return;
+		const selection = window.getSelection();
+		if (!selection) return;
+		const range = document.createRange();
+		range.selectNodeContents(el);
+		selection.removeAllRanges();
+		selection.addRange(range);
+	};
+
 	return (
+		// biome-ignore lint/a11y/noStaticElementInteractions: code/log transcript exposes copy and select-all context menu
 		<div
+			onContextMenu={(e) =>
+				openContextMenu(
+					e,
+					[
+						{
+							id: "codeblock-copy",
+							label: `Copy ${label}`,
+							icon: <Copy className="h-3.5 w-3.5" />,
+							disabled: !text,
+							onSelect: () => void handleCopy(),
+						},
+						{
+							id: "codeblock-select-all",
+							label: "Select All Text",
+							shortcut: "Ctrl+A",
+							disabled: !text,
+							onSelect: handleSelectAll,
+						},
+					],
+					{ ariaLabel: `${label} context menu` },
+				)
+			}
 			className={cn(
 				"rounded-[var(--radius-control)] border border-[var(--border-subtle)] bg-[var(--surface-recessed)]",
 				className,
@@ -1098,7 +1177,10 @@ export function KiboCodeBlock({
 					{copied ? "Copied" : "Copy"}
 				</button>
 			</div>
-			<pre className="max-h-40 overflow-auto whitespace-pre-wrap break-all p-2.5 font-mono text-xs leading-relaxed text-[var(--ink-primary)]">
+			<pre
+				ref={preRef}
+				className="max-h-40 overflow-auto whitespace-pre-wrap break-all p-2.5 font-mono text-xs leading-relaxed text-[var(--ink-primary)] select-text"
+			>
 				{text || "—"}
 			</pre>
 		</div>

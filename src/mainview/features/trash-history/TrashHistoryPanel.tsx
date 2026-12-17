@@ -1,4 +1,15 @@
-import { AlertTriangle, Clock, RotateCcw, Trash2 } from "lucide-react";
+import {
+	AlertTriangle,
+	CheckSquare,
+	Clock,
+	Copy,
+	Info,
+	RefreshCw,
+	RotateCcw,
+	Square,
+	Terminal,
+	Trash2,
+} from "lucide-react";
 import { useCallback, useEffect, useState } from "react";
 import type { ActionHistoryDto, TrashItemDto } from "#shared/schemas/system.ts";
 import {
@@ -7,6 +18,7 @@ import {
 	subscribeTrashUpdates,
 } from "../../rpc-client";
 import { useAppShell } from "../../shared-ui/AppContext";
+import { useContextMenu } from "../../shared-ui/ContextMenu";
 import {
 	formatBytes,
 	formatDomainLabel,
@@ -30,6 +42,7 @@ import { buildRollbackCommand } from "./rollback";
 
 export function TrashHistoryPanel() {
 	const shell = useAppShell();
+	const { openContextMenu } = useContextMenu();
 	const [tab, setTab] = useState<"trash" | "history">("trash");
 	const [trashItems, setTrashItems] = useState<TrashItemDto[]>([]);
 	const [historyItems, setHistoryItems] = useState<ActionHistoryDto[]>([]);
@@ -69,18 +82,27 @@ export function TrashHistoryPanel() {
 	const selectedItems = trashItems.filter((i) => selectedIds.has(i.id));
 	const selectedBytes = selectedItems.reduce((s, i) => s + i.sizeBytes, 0);
 
-	const handleRestoreSelected = async () => {
-		if (selectedIds.size === 0 || submittingAction) return;
+	const handleRestoreIds = async (ids: string[]) => {
+		if (ids.length === 0 || submittingAction) return;
 		setSubmittingAction("restore");
 		try {
-			const res = await rpc.request.restoreTrashItems({
-				ids: [...selectedIds],
-			});
-			if (res.ok) setSelectedIds(new Set());
-			else shell.reportRpcError(res.error);
+			const res = await rpc.request.restoreTrashItems({ ids });
+			if (res.ok) {
+				setSelectedIds((prev) => {
+					const next = new Set(prev);
+					for (const id of ids) next.delete(id);
+					return next;
+				});
+			} else {
+				shell.reportRpcError(res.error);
+			}
 		} finally {
 			setSubmittingAction(null);
 		}
+	};
+
+	const handleRestoreSelected = async () => {
+		await handleRestoreIds([...selectedIds]);
 	};
 
 	const handlePurgeSelected = async () => {
@@ -103,8 +125,78 @@ export function TrashHistoryPanel() {
 
 	const TrashHistoryIcon = NAV_ICON_BY_ID["trash-history"];
 
+	const copyText = (text: string) => {
+		void navigator.clipboard?.writeText(text).catch(() => {});
+	};
+
 	return (
-		<div className="space-y-4">
+		// biome-ignore lint/a11y/noStaticElementInteractions: trash and history page exposes tab/restore/refresh context menu
+		<div
+			onContextMenu={(e) =>
+				openContextMenu(
+					e,
+					[
+						{
+							id: "th-page-refresh",
+							label: "Refresh Trash & History",
+							icon: <RefreshCw className="h-3.5 w-3.5" />,
+							onSelect: () => void refreshAll(),
+						},
+						{ type: "separator", id: "th-page-sep-tabs" },
+						{
+							id: "th-page-tab-trash",
+							label: `View Prune Trash (${trashItems.length})`,
+							checked: tab === "trash",
+							onSelect: () => setTab("trash"),
+						},
+						{
+							id: "th-page-tab-history",
+							label: `View Activity History (${historyItems.length})`,
+							checked: tab === "history",
+							onSelect: () => setTab("history"),
+						},
+						...(tab === "trash" && trashItems.length > 0
+							? [
+									{ type: "separator" as const, id: "th-page-sep-actions" },
+									{
+										id: "th-page-select-all",
+										label: "Select All Trash Items",
+										icon: <CheckSquare className="h-3.5 w-3.5" />,
+										onSelect: () =>
+											setSelectedIds(new Set(trashItems.map((i) => i.id))),
+									},
+									{
+										id: "th-page-deselect-all",
+										label: "Deselect All Trash Items",
+										icon: <Square className="h-3.5 w-3.5" />,
+										disabled: selectedIds.size === 0,
+										onSelect: () => setSelectedIds(new Set()),
+									},
+									{
+										id: "th-page-restore",
+										label: `Restore Selected (${selectedIds.size})`,
+										icon: <RotateCcw className="h-3.5 w-3.5" />,
+										disabled:
+											selectedIds.size === 0 || submittingAction !== null,
+										onSelect: () => void handleRestoreSelected(),
+									},
+									{
+										id: "th-page-purge",
+										label: `Delete Permanently (${formatBytes(selectedBytes)})`,
+										icon: <Trash2 className="h-3.5 w-3.5" />,
+										tone: "danger" as const,
+										disabled:
+											selectedIds.size === 0 || submittingAction !== null,
+										onSelect: () => setPurgeConfirmOpen(true),
+									},
+								]
+							: []),
+					],
+					{ ariaLabel: "Trash and History page menu", includeGlobal: true },
+				)
+			}
+			className="space-y-4"
+		>
 			<Tabs value={tab} onValueChange={(v) => setTab(v as "trash" | "history")}>
 				<div className="flex flex-wrap items-center justify-between gap-3">
 					<TabsList>
@@ -195,39 +287,100 @@ export function TrashHistoryPanel() {
 										</label>
 									</div>
 								</div>
-								{trashItems.map((item) => (
-									<div
-										key={item.id}
-										className="prune-row flex items-center justify-between gap-3 rounded-[var(--radius-control)] border border-[var(--border-subtle)] bg-[var(--surface-elevated)] px-3 py-1.5 text-xs"
-									>
-										<div className="flex min-w-0 flex-1 items-center gap-2.5">
-											<Checkbox
-												aria-label={`Select ${item.originalPath}`}
-												checked={selectedIds.has(item.id)}
-												onCheckedChange={(checked) =>
-													setSelectedIds((prev) => {
-														const next = new Set(prev);
-														if (checked) next.add(item.id);
-														else next.delete(item.id);
-														return next;
-													})
-												}
-											/>
-											<div className="min-w-0 flex-1">
-												<div className="truncate font-mono text-xs font-medium text-[var(--ink-primary)]">
-													{item.originalPath}
-												</div>
-												<div className="flex flex-wrap items-center gap-x-3 gap-y-0.5 text-xs text-[var(--ink-muted)]">
-													<span>Moved {formatTimestamp(item.createdAt)}</span>
-													<span>Expires {formatTimestamp(item.expiresAt)}</span>
+								{trashItems.map((item) => {
+									const isChecked = selectedIds.has(item.id);
+									return (
+										// biome-ignore lint/a11y/noStaticElementInteractions: staging trash row exposes restore/purge/copy context menu
+										<div
+											key={item.id}
+											onContextMenu={(e) =>
+												openContextMenu(
+													e,
+													[
+														{
+															id: `th-item-toggle-${item.id}`,
+															label: isChecked
+																? "Deselect Item"
+																: "Select Item",
+															icon: isChecked ? (
+																<Square className="h-3.5 w-3.5" />
+															) : (
+																<CheckSquare className="h-3.5 w-3.5" />
+															),
+															onSelect: () =>
+																setSelectedIds((prev) => {
+																	const next = new Set(prev);
+																	if (isChecked) next.delete(item.id);
+																	else next.add(item.id);
+																	return next;
+																}),
+														},
+														{
+															id: `th-item-restore-${item.id}`,
+															label: "Restore Item",
+															icon: <RotateCcw className="h-3.5 w-3.5" />,
+															disabled: submittingAction !== null,
+															tone: "accent",
+															onSelect: () => void handleRestoreIds([item.id]),
+														},
+														{
+															id: `th-item-copy-${item.id}`,
+															label: "Copy Original Path",
+															icon: <Copy className="h-3.5 w-3.5" />,
+															onSelect: () => copyText(item.originalPath),
+														},
+														{
+															type: "separator",
+															id: `th-item-sep-${item.id}`,
+														},
+														{
+															id: `th-item-purge-${item.id}`,
+															label: "Delete Permanently...",
+															icon: <Trash2 className="h-3.5 w-3.5" />,
+															tone: "danger",
+															disabled: submittingAction !== null,
+															onSelect: () => {
+																setSelectedIds(new Set([item.id]));
+																setPurgeConfirmOpen(true);
+															},
+														},
+													],
+													{ ariaLabel: "Trash item actions" },
+												)
+											}
+											className="prune-row flex items-center justify-between gap-3 rounded-[var(--radius-control)] border border-[var(--border-subtle)] bg-[var(--surface-elevated)] px-3 py-1.5 text-xs"
+										>
+											<div className="flex min-w-0 flex-1 items-center gap-2.5">
+												<Checkbox
+													aria-label={`Select ${item.originalPath}`}
+													checked={selectedIds.has(item.id)}
+													onCheckedChange={(checked) =>
+														setSelectedIds((prev) => {
+															const next = new Set(prev);
+															if (checked) next.add(item.id);
+															else next.delete(item.id);
+															return next;
+														})
+													}
+												/>
+												<div className="min-w-0 flex-1 select-text">
+													<div className="truncate font-mono text-xs font-medium text-[var(--ink-primary)]">
+														{item.originalPath}
+													</div>
+													<div className="flex flex-wrap items-center gap-x-3 gap-y-0.5 text-xs text-[var(--ink-muted)]">
+														<span>Moved {formatTimestamp(item.createdAt)}</span>
+														<span>
+															Expires {formatTimestamp(item.expiresAt)}
+														</span>
+													</div>
 												</div>
 											</div>
+											<div className="shrink-0 font-mono text-xs tabular text-[var(--ink-muted)]">
+												{formatBytes(item.sizeBytes)}
+											</div>
 										</div>
-										<div className="shrink-0 font-mono text-xs tabular text-[var(--ink-muted)]">
-											{formatBytes(item.sizeBytes)}
-										</div>
-									</div>
-								))}
+									);
+								})}
 							</div>
 						)}
 					</PanelCard>
@@ -248,13 +401,53 @@ export function TrashHistoryPanel() {
 										shell.capabilities,
 									);
 									return (
-										<div key={entry.id} className="relative space-y-2 text-xs">
+										// biome-ignore lint/a11y/noStaticElementInteractions: history entry exposes inspect and rollback copy menu
+										<div
+											key={entry.id}
+											onContextMenu={(e) =>
+												openContextMenu(
+													e,
+													[
+														{
+															id: `hist-inspect-${entry.id}`,
+															label: "Inspect Details & Logs",
+															icon: <Info className="h-3.5 w-3.5" />,
+															onSelect: () =>
+																shell.inspectTarget({
+																	title: `${formatDomainLabel(entry.domain)}: ${entry.actionType}`,
+																	subtitle: entry.summary,
+																	riskBadge: formatHistoryStatus(entry.status),
+																	inspector: entry.inspector,
+																}),
+														},
+														{
+															id: `hist-copy-sum-${entry.id}`,
+															label: "Copy Summary",
+															icon: <Copy className="h-3.5 w-3.5" />,
+															onSelect: () => copyText(entry.summary),
+														},
+														...(rollbackCli
+															? [
+																	{
+																		id: `hist-copy-cli-${entry.id}`,
+																		label: "Copy Rollback Command",
+																		icon: <Terminal className="h-3.5 w-3.5" />,
+																		onSelect: () => copyText(rollbackCli),
+																	},
+																]
+															: []),
+													],
+													{ ariaLabel: "History entry actions" },
+												)
+											}
+											className="relative space-y-2 text-xs"
+										>
 											<span className="absolute -left-[17px] top-1.5 h-2.5 w-2.5 rounded-full border border-[var(--surface-panel)] bg-[var(--accent-prune)]" />
 											<div className="rounded-[var(--radius-control)] border border-[var(--border-subtle)] bg-[var(--surface-elevated)] p-3 space-y-2">
 												<div className="flex flex-wrap items-center justify-between gap-2">
 													<div className="flex flex-wrap items-center gap-2">
 														<TrashHistoryIcon className="h-3.5 w-3.5 text-[var(--ink-muted)] stroke-[1.5]" />
-														<span className="font-medium text-[var(--ink-primary)]">
+														<span className="font-medium text-[var(--ink-primary)] select-text">
 															{entry.summary}
 														</span>
 														<StatusIndicator
@@ -269,7 +462,7 @@ export function TrashHistoryPanel() {
 															{formatHistoryStatus(entry.status)}
 														</StatusIndicator>
 														{entry.rollbackRef && (
-															<span className="font-mono text-xs text-[var(--ink-muted)]">
+															<span className="font-mono text-xs text-[var(--ink-muted)] select-text">
 																Snapshot: {entry.rollbackRef}
 															</span>
 														)}

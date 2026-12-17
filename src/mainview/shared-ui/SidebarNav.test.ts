@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import type {
+	JobRecord,
 	PrivilegeStatusDto,
 	SystemCapabilities,
 } from "#shared/schemas/system.ts";
@@ -15,7 +16,7 @@ import {
 import {
 	canToggleSidebarCollapse,
 	getCollapseControlMeta,
-	getPrivilegeCardMeta,
+	getSidebarFooterMeta,
 	readStoredCollapsed,
 	resolveEffectiveCollapsed,
 	SIDEBAR_AUTO_COLLAPSE_BREAKPOINT_PX,
@@ -57,6 +58,23 @@ function makePrivilege(
 		helperInstalled: true,
 		helperPath: "/usr/lib/prune/prune-helper",
 		polkitAgentDetected: true,
+		...overrides,
+	};
+}
+
+function makeActiveJob(overrides: Partial<JobRecord> = {}): JobRecord {
+	return {
+		id: "job-1",
+		domain: "overview",
+		kind: "smart_scan",
+		lane: "scan",
+		status: "running",
+		cancelMode: "immediate",
+		progressPct: 42,
+		phase: "preparing",
+		argvPreview: [],
+		createdAt: 1,
+		startedAt: 1,
 		...overrides,
 	};
 }
@@ -196,97 +214,151 @@ describe("SidebarNav collapse, resize & persistence helpers", () => {
 		});
 	});
 
-	test("getPrivilegeCardMeta maps all privilege, precedence, null, and OS states cleanly", () => {
-		expect(
-			getPrivilegeCardMeta(
-				makePrivilege({ state: "unlocked" }),
-				makeCapabilities(),
-			),
-		).toMatchObject({
-			label: "Admin Unlocked",
-			actionKind: "lock",
-			actionLabel: "Lock",
-			dotClass: "bg-[var(--signal-ok)]",
-			textClass: "text-[var(--signal-ok)]",
-		});
+	test("getSidebarFooterMeta prioritizes safety, active work, staged trash, offline state, and resting scan", () => {
+		const emptyTrash = { pendingCount: 0, totalBytes: 0 };
 
-		// Precedence: commitGuardedActive overrides inUse and unlocked.
+		// 1. Commit-guarded update wins over everything else.
 		expect(
-			getPrivilegeCardMeta(
-				makePrivilege({
+			getSidebarFooterMeta({
+				privilegeStatus: makePrivilege({
 					state: "unlocked",
 					commitGuardedActive: true,
 					inUse: true,
 				}),
-				makeCapabilities(),
-			),
+				capabilities: makeCapabilities(),
+				trashSummary: { pendingCount: 3, totalBytes: 1024 * 1024 },
+				networkOnline: false,
+				activeJob: makeActiveJob(),
+			}),
 		).toMatchObject({
+			kind: "commit-guarded",
 			label: "Update In Progress",
 			actionKind: "none",
 			actionLabel: null,
 			dotClass: "bg-[var(--signal-warn)]",
-			textClass: "text-[var(--signal-warn)]",
 		});
 
-		// Precedence: inUse overrides unlocked.
+		// 2. Active admin task overrides unlocked lease.
 		expect(
-			getPrivilegeCardMeta(
-				makePrivilege({ state: "unlocked", inUse: true }),
-				makeCapabilities(),
-			),
+			getSidebarFooterMeta({
+				privilegeStatus: makePrivilege({ state: "unlocked", inUse: true }),
+				capabilities: makeCapabilities(),
+				trashSummary: emptyTrash,
+				networkOnline: true,
+			}),
 		).toMatchObject({
+			kind: "in-use",
 			label: "Admin Task Running",
 			actionKind: "none",
 			actionLabel: null,
 			dotClass: "bg-[var(--accent-prune)]",
-			textClass: "text-[var(--accent-prune)]",
 		});
 
+		// 3. Unlocked session shows remaining countdown and Lock trigger.
 		expect(
-			getPrivilegeCardMeta(
-				makePrivilege({ state: "locked" }),
-				makeCapabilities(),
-			),
+			getSidebarFooterMeta({
+				privilegeStatus: makePrivilege({
+					state: "unlocked",
+					remainingMs: 125_000,
+				}),
+				capabilities: makeCapabilities(),
+				trashSummary: emptyTrash,
+				networkOnline: true,
+			}),
 		).toMatchObject({
-			label: "Admin Locked",
-			actionKind: "none",
-			actionLabel: null,
+			kind: "unlocked",
+			label: "Admin Unlocked",
+			detail: "Locks in 02:05",
+			actionKind: "lock",
+			actionLabel: "Lock",
+			dotClass: "bg-[var(--signal-ok)]",
 		});
 
+		// 4. Missing helper on mutable OS shows setup fallback.
 		expect(
-			getPrivilegeCardMeta(
-				makePrivilege({ state: "unavailable", helperInstalled: false }),
-				makeCapabilities({ isImmutableOs: false, hasHelperInstalled: false }),
-			),
+			getSidebarFooterMeta({
+				privilegeStatus: makePrivilege({
+					state: "unavailable",
+					helperInstalled: false,
+				}),
+				capabilities: makeCapabilities({
+					isImmutableOs: false,
+					hasHelperInstalled: false,
+				}),
+				trashSummary: emptyTrash,
+				networkOnline: true,
+			}),
 		).toMatchObject({
-			label: "Setup Needed",
+			kind: "setup",
+			label: "Permissions Needed",
 			actionKind: "setup",
 			actionLabel: "Enable",
 		});
 
+		// 5. Running background task takes priority over trash/offline/idle.
 		expect(
-			getPrivilegeCardMeta(
-				makePrivilege({ state: "unavailable", helperInstalled: false }),
-				makeCapabilities({ isImmutableOs: true, hasHelperInstalled: false }),
-			),
+			getSidebarFooterMeta({
+				privilegeStatus: makePrivilege({ state: "locked" }),
+				capabilities: makeCapabilities(),
+				trashSummary: { pendingCount: 2, totalBytes: 2048 },
+				networkOnline: false,
+				activeJob: makeActiveJob({ kind: "storage_scan", progressPct: 68 }),
+			}),
 		).toMatchObject({
-			label: "Read-Only System",
+			kind: "active-job",
+			label: "Disk Space Scan",
+			detail: "68% · View progress",
+			actionKind: "jobs",
+			actionLabel: "Tasks",
+		});
+
+		// 6. Staged trash summary links directly to trash-history review.
+		expect(
+			getSidebarFooterMeta({
+				privilegeStatus: makePrivilege({ state: "locked" }),
+				capabilities: makeCapabilities(),
+				trashSummary: { pendingCount: 4, totalBytes: 1536 * 1024 * 1024 },
+				networkOnline: false,
+			}),
+		).toMatchObject({
+			kind: "trash",
+			label: "Staging Trash",
+			detail: "1.50 GB · 4 items",
+			actionKind: "trash",
+			actionLabel: "Review",
+		});
+
+		// 7. Offline notice when locked with no active job or staged trash.
+		expect(
+			getSidebarFooterMeta({
+				privilegeStatus: makePrivilege({ state: "locked" }),
+				capabilities: makeCapabilities(),
+				trashSummary: emptyTrash,
+				networkOnline: false,
+			}),
+		).toMatchObject({
+			kind: "offline",
+			label: "Offline",
+			detail: "Update checks paused",
 			actionKind: "none",
 			actionLabel: null,
 		});
 
-		// Initial loading state (null privilegeStatus and null capabilities).
-		expect(getPrivilegeCardMeta(null, null)).toMatchObject({
-			label: "Setup Needed",
-			actionKind: "setup",
-			actionLabel: "Enable",
-		});
+		// 8. Resting state offers one-tap Smart Scan trigger across all pages.
 		expect(
-			getPrivilegeCardMeta(null, makeCapabilities({ isImmutableOs: true })),
+			getSidebarFooterMeta({
+				privilegeStatus: makePrivilege({ state: "locked" }),
+				capabilities: makeCapabilities(),
+				trashSummary: emptyTrash,
+				networkOnline: true,
+			}),
 		).toMatchObject({
-			label: "Read-Only System",
-			actionKind: "none",
-			actionLabel: null,
+			kind: "scan",
+			label: "Smart Scan",
+			detail: "Check reclaimable space",
+			actionKind: "scan",
+			actionLabel: "Run",
+			dotClass: null,
 		});
 	});
 });

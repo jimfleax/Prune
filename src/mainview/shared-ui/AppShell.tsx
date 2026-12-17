@@ -3,15 +3,19 @@ import {
 	CheckCircle2,
 	ChevronDown,
 	ChevronUp,
+	Copy,
 	Info,
+	PanelRight,
 	RefreshCw,
 	ShieldAlert,
+	Square,
 	Terminal,
 	X,
 } from "lucide-react";
 import { AnimatePresence, motion } from "motion/react";
 import type { ReactNode } from "react";
 import { useAppShell } from "./AppContext";
+import { useContextMenu } from "./ContextMenu";
 import {
 	cn,
 	formatJobKind,
@@ -36,10 +40,12 @@ import { TitleBar } from "./TitleBar";
 
 export interface AppShellProps {
 	children: ReactNode;
+	onOpenAbout?: () => void;
 }
 
-export function AppShell({ children }: AppShellProps) {
+export function AppShell({ children, onOpenAbout }: AppShellProps) {
 	const shell = useAppShell();
+	const { openContextMenu } = useContextMenu();
 	const panelDurationSec = useTokenDurationSec("--duration-panel", 0.22);
 
 	const activeJobs = shell.jobs.filter(
@@ -73,6 +79,8 @@ export function AppShell({ children }: AppShellProps) {
 						onMaximizedChange={shell.setMaximized}
 						inspectorOpen={shell.inspectorOpen}
 						onToggleInspector={shell.toggleInspector}
+						canToggleInspector
+						onOpenAbout={onOpenAbout}
 					/>
 					<div className="flex min-h-0 flex-1 overflow-hidden">
 						{/* Left Precision Rail (220px expanded, 64px collapsed or <1080px) */}
@@ -81,9 +89,14 @@ export function AppShell({ children }: AppShellProps) {
 							onSelectTab={shell.navigate}
 							capabilities={shell.capabilities}
 							privilegeStatus={shell.privilegeStatus}
+							trashSummary={shell.trashSummary}
+							networkOnline={shell.networkOnline}
+							activeJob={activeJobs[0] ?? null}
 							onOpenCommandPalette={() => shell.setPaletteOpen(true)}
 							onOpenHelperSetup={shell.openHelperSetup}
 							onLockPrivilege={() => void shell.lockPrivilege()}
+							onOpenJobDrawer={() => shell.setJobDrawerOpen(true)}
+							onRunSmartScan={() => void shell.runSmartScan()}
 						/>
 
 						{/* Main Workspace Column */}
@@ -110,7 +123,7 @@ export function AppShell({ children }: AppShellProps) {
 												<div className="mb-4 flex flex-wrap items-center justify-between gap-2 rounded-[var(--radius-card)] border border-[var(--signal-warn)]/50 bg-[var(--signal-warn-soft)] px-4 py-2.5 text-xs text-[var(--ink-primary)]">
 													<div className="flex items-center gap-2">
 														<ShieldAlert className="h-4 w-4 shrink-0 text-[var(--signal-warn)]" />
-														<span>
+														<span className="select-text">
 															<strong className="text-[var(--signal-warn)]">
 																Admin Helper Not Set Up:
 															</strong>{" "}
@@ -147,7 +160,7 @@ export function AppShell({ children }: AppShellProps) {
 												<div className="mb-4 flex flex-wrap items-center justify-between gap-2 rounded-[var(--radius-card)] border border-[var(--signal-info)]/50 bg-[var(--signal-info-soft)] px-4 py-2.5 text-xs text-[var(--ink-primary)]">
 													<div className="flex items-center gap-2">
 														<Info className="h-4 w-4 shrink-0 text-[var(--signal-info)]" />
-														<span>
+														<span className="select-text">
 															<strong className="text-[var(--signal-info)]">
 																Admin Helper Update Available:
 															</strong>{" "}
@@ -171,7 +184,7 @@ export function AppShell({ children }: AppShellProps) {
 										{shell.capabilities?.isImmutableOs && (
 											<div className="mb-4 flex items-center gap-2 rounded-[var(--radius-card)] border border-[var(--signal-info)]/50 bg-[var(--signal-info-soft)] px-4 py-2.5 text-xs text-[var(--ink-primary)]">
 												<Info className="h-4 w-4 shrink-0 text-[var(--signal-info)]" />
-												<span>
+												<span className="select-text">
 													<strong className="text-[var(--signal-info)]">
 														Read-Only System Mode:
 													</strong>{" "}
@@ -184,8 +197,42 @@ export function AppShell({ children }: AppShellProps) {
 										)}
 
 										{shell.alerts.map((alert) => (
+											// biome-ignore lint/a11y/noStaticElementInteractions: alert banner exposes contextual copy/dismiss menu
 											<div
 												key={alert.id}
+												onContextMenu={(e) =>
+													openContextMenu(
+														e,
+														[
+															...(alert.actionLabel && alert.onAction
+																? [
+																		{
+																			id: `alert-action-${alert.id}`,
+																			label: alert.actionLabel,
+																			onSelect: alert.onAction,
+																		},
+																	]
+																: []),
+															{
+																id: `alert-copy-${alert.id}`,
+																label: "Copy Notification",
+																icon: <Copy className="h-3.5 w-3.5" />,
+																onSelect: () => {
+																	void navigator.clipboard?.writeText(
+																		`${alert.title}: ${alert.message}`,
+																	);
+																},
+															},
+															{
+																id: `alert-dismiss-${alert.id}`,
+																label: "Dismiss Notification",
+																icon: <X className="h-3.5 w-3.5" />,
+																onSelect: () => shell.dismissAlert(alert.id),
+															},
+														],
+														{ ariaLabel: "Notification actions" },
+													)
+												}
 												className={cn(
 													"mb-3 flex flex-wrap items-center justify-between gap-2 rounded-[var(--radius-card)] border px-4 py-2.5 text-xs",
 													alert.tone === "danger" &&
@@ -213,7 +260,7 @@ export function AppShell({ children }: AppShellProps) {
 															)}
 														/>
 													)}
-													<span>
+													<span className="select-text">
 														<strong>{alert.title}:</strong> {alert.message}
 													</span>
 												</div>
@@ -268,7 +315,37 @@ export function AppShell({ children }: AppShellProps) {
 							</div>
 
 							{/* Collapsible Bottom Live Job Drawer (auto-peeks on mutation Executing) */}
-							<footer className="shrink-0 border-t border-[var(--border-subtle)] bg-[var(--surface-panel)]">
+							{/* biome-ignore lint/a11y/noStaticElementInteractions: bottom job drawer exposes contextual toggle actions */}
+							<footer
+								onContextMenu={(e) =>
+									openContextMenu(
+										e,
+										[
+											{
+												id: "drawer-toggle",
+												label: shell.jobDrawerOpen
+													? "Hide Background Tasks"
+													: "Show Background Tasks",
+												icon: <Terminal className="h-3.5 w-3.5" />,
+												onSelect: shell.toggleJobDrawer,
+											},
+											{
+												id: "drawer-inspector",
+												label: shell.inspectorOpen
+													? "Hide Details & Logs"
+													: "Show Details & Logs",
+												icon: <PanelRight className="h-3.5 w-3.5" />,
+												onSelect: shell.toggleInspector,
+											},
+										],
+										{
+											ariaLabel: "Background tasks menu",
+											includeGlobal: true,
+										},
+									)
+								}
+								className="shrink-0 border-t border-[var(--border-subtle)] bg-[var(--surface-panel)]"
+							>
 								<button
 									type="button"
 									onClick={shell.toggleJobDrawer}
@@ -326,8 +403,65 @@ export function AppShell({ children }: AppShellProps) {
 																job.cancelMode === "commit-guarded" ||
 																job.status === "cancelling";
 															return (
+																// biome-ignore lint/a11y/noStaticElementInteractions: task row exposes inspect/copy/stop context menu
 																<div
 																	key={job.id}
+																	onContextMenu={(e) =>
+																		openContextMenu(
+																			e,
+																			[
+																				{
+																					id: `job-inspect-${job.id}`,
+																					label: "Inspect Task Logs & Details",
+																					icon: (
+																						<Terminal className="h-3.5 w-3.5" />
+																					),
+																					onSelect: () =>
+																						shell.selectJobForInspector(job),
+																				},
+																				...(job.argvPreview.length > 0
+																					? [
+																							{
+																								id: `job-copy-cmd-${job.id}`,
+																								label: "Copy Command Preview",
+																								icon: (
+																									<Copy className="h-3.5 w-3.5" />
+																								),
+																								onSelect: () => {
+																									void navigator.clipboard?.writeText(
+																										job.argvPreview.join(" "),
+																									);
+																								},
+																							},
+																						]
+																					: []),
+																				...(canStop
+																					? [
+																							{
+																								type: "separator" as const,
+																								id: `job-sep-${job.id}`,
+																							},
+																							{
+																								id: `job-stop-${job.id}`,
+																								label:
+																									job.cancelMode ===
+																									"commit-guarded"
+																										? "Protected (Cannot Stop)"
+																										: "Stop Task Safely",
+																								icon: (
+																									<Square className="h-3.5 w-3.5" />
+																								),
+																								tone: "danger" as const,
+																								disabled: guarded,
+																								onSelect: () =>
+																									void shell.cancelJob(job.id),
+																							},
+																						]
+																					: []),
+																			],
+																			{ ariaLabel: "Task actions" },
+																		)
+																	}
 																	className="prune-row flex items-center justify-between gap-3 rounded-[var(--radius-control)] border border-[var(--border-subtle)] bg-[var(--surface-elevated)] px-3 py-1 text-xs"
 																>
 																	<button

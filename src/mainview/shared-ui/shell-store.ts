@@ -201,6 +201,7 @@ export function createShellStore(options: ShellStoreOptions = {}): ShellStore {
 	let state: ShellState = createInitialState();
 	let disposed = false;
 	let subscribed = false;
+	let epoch = 0;
 	let networkStatusSettled = false;
 
 	const listeners = new Set<() => void>();
@@ -385,11 +386,12 @@ export function createShellStore(options: ShellStoreOptions = {}): ShellStore {
 	};
 
 	const bootstrap = async () => {
-		if (disposed) return;
+		disposed = false;
+		const runEpoch = ++epoch;
 		attachSubscriptions();
 		await Promise.all([
 			rpc.request.getSystemCapabilities().then((res) => {
-				if (disposed || !res.ok) return;
+				if (disposed || runEpoch !== epoch || !res.ok) return;
 				setState({
 					capabilities: res.data,
 					...(!networkStatusSettled && res.data.networkOnline !== undefined
@@ -398,18 +400,22 @@ export function createShellStore(options: ShellStoreOptions = {}): ShellStore {
 				});
 			}),
 			rpc.request.getNetworkStatus().then((res) => {
-				if (disposed || !res.ok) return;
+				if (disposed || runEpoch !== epoch || !res.ok) return;
 				networkStatusSettled = true;
 				setState({ networkOnline: res.data.online });
 			}),
 			rpc.request.getSettings().then((res) => {
-				if (!disposed && res.ok) setState({ settings: res.data });
+				if (!disposed && runEpoch === epoch && res.ok) {
+					setState({ settings: res.data });
+				}
 			}),
 			rpc.request.privilegeStatus().then((res) => {
-				if (!disposed && res.ok) setState({ privilegeStatus: res.data });
+				if (!disposed && runEpoch === epoch && res.ok) {
+					setState({ privilegeStatus: res.data });
+				}
 			}),
 			rpc.request.listJobs({ limit: 30 }).then((res) => {
-				if (disposed || !res.ok) return;
+				if (disposed || runEpoch !== epoch || !res.ok) return;
 				for (const job of res.data) {
 					if (job.status === "failed") {
 						markFailedJobReported(job.id);
@@ -418,7 +424,7 @@ export function createShellStore(options: ShellStoreOptions = {}): ShellStore {
 				setState({ jobs: res.data.slice(0, maxJobs) });
 			}),
 			rpc.request.listTrashItems({ includeResolved: false }).then((res) => {
-				if (disposed || !res.ok) return;
+				if (disposed || runEpoch !== epoch || !res.ok) return;
 				setState({
 					trashSummary: {
 						pendingCount: res.data.length,
@@ -427,7 +433,9 @@ export function createShellStore(options: ShellStoreOptions = {}): ShellStore {
 				});
 			}),
 			rpc.request.windowIsMaximized().then((res) => {
-				if (!disposed && res.ok) setState({ isMaximized: res.data.maximized });
+				if (!disposed && runEpoch === epoch && res.ok) {
+					setState({ isMaximized: res.data.maximized });
+				}
 			}),
 		]);
 	};
@@ -435,10 +443,11 @@ export function createShellStore(options: ShellStoreOptions = {}): ShellStore {
 	const dispose = () => {
 		if (disposed) return;
 		disposed = true;
+		subscribed = false;
+		epoch += 1;
 		while (unsubscribers.length > 0) {
 			unsubscribers.pop()?.();
 		}
-		listeners.clear();
 	};
 
 	const inspectTarget = (target: InspectorTarget, openDrawer = true) => {

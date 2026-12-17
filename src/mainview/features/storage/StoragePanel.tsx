@@ -1,10 +1,13 @@
 import {
 	AlertTriangle,
+	ArrowUp,
 	Check,
 	ChevronRight,
 	Copy,
+	FileSearch,
 	FolderOpen,
 	HardDrive,
+	Info,
 	Layers,
 	RefreshCw,
 	ShieldAlert,
@@ -25,6 +28,7 @@ import {
 	subscribeStorageDeltas,
 } from "../../rpc-client";
 import { useAppShell } from "../../shared-ui/AppContext";
+import { useContextMenu } from "../../shared-ui/ContextMenu";
 import { formatAccountingBasis, formatBytes } from "../../shared-ui/format";
 import {
 	Badge,
@@ -72,6 +76,7 @@ function findNodeByPath(
 
 export function StoragePanel() {
 	const shell = useAppShell();
+	const { openContextMenu } = useContextMenu();
 	const homeMount =
 		shell.capabilities?.mounts.find((m) => m.mountPoint === "/home")
 			?.mountPoint ??
@@ -320,8 +325,93 @@ export function StoragePanel() {
 			? (insights?.apparentTotalBytes ?? 0)
 			: (insights?.totalBytes ?? 0));
 
+	const parentBreadcrumbPath =
+		breadcrumbSegments.length > 1
+			? breadcrumbSegments[breadcrumbSegments.length - 2]?.path
+			: undefined;
+
 	return (
-		<div className="space-y-4">
+		// biome-ignore lint/a11y/noStaticElementInteractions: storage page exposes scan, basis, and navigation context menu
+		<div
+			onContextMenu={(e) =>
+				openContextMenu(
+					e,
+					[
+						{
+							id: "st-page-scan",
+							label: activeScanJob
+								? "Scanning Drive..."
+								: `Scan ${selectedRoot}`,
+							icon: <RefreshCw className="h-3.5 w-3.5" />,
+							disabled: Boolean(activeScanJob),
+							onSelect: () => triggerScan(selectedRoot),
+						},
+						...(parentBreadcrumbPath
+							? [
+									{
+										id: "st-page-up",
+										label: "Go Up to Parent Folder",
+										icon: <ArrowUp className="h-3.5 w-3.5" />,
+										onSelect: () => setFocusPath(parentBreadcrumbPath),
+									},
+								]
+							: []),
+						{ type: "separator", id: "st-page-sep-basis" },
+						{
+							id: "st-page-basis-allocated",
+							label: "Size Basis: Disk Used (Allocated)",
+							checked: basis === "allocated",
+							onSelect: () => setBasis("allocated"),
+						},
+						{
+							id: "st-page-basis-apparent",
+							label: "Size Basis: File Size (Apparent)",
+							checked: basis === "apparent",
+							onSelect: () => setBasis("apparent"),
+						},
+						...(treemapTree
+							? [
+									{ type: "separator" as const, id: "st-page-sep-tab" },
+									{
+										id: "st-page-tab-folders",
+										label: "Show Folders Tab",
+										checked: rightTab === "folders",
+										onSelect: () => setRightTab("folders"),
+									},
+									{
+										id: "st-page-tab-large",
+										label: "Show Largest Files Tab",
+										checked: rightTab === "large",
+										onSelect: () => setRightTab("large"),
+									},
+								]
+							: []),
+						{ type: "separator", id: "st-page-sep-tools" },
+						{
+							id: "st-page-excluded",
+							label: `Skipped Drives (${shell.capabilities?.excludedMounts.length ?? 0})`,
+							icon: <HardDrive className="h-3.5 w-3.5" />,
+							onSelect: () => setExcludedOpen(true),
+						},
+						...(isBtrfsMount
+							? [
+									{
+										id: "st-page-btrfs",
+										label: "Inspect Btrfs Subvolumes",
+										icon: <Layers className="h-3.5 w-3.5" />,
+										onSelect: () => void handleInspectSubvolumes(),
+									},
+								]
+							: []),
+					],
+					{
+						ariaLabel: "Storage page menu",
+						includeGlobal: true,
+					},
+				)
+			}
+			className="space-y-4"
+		>
 			{/* Top Root / Basis / Action Bar */}
 			<PanelCard className="flex flex-wrap items-center justify-between gap-3 py-3">
 				<div className="flex flex-wrap items-center gap-2">
@@ -331,6 +421,41 @@ export function StoragePanel() {
 							size="sm"
 							variant={selectedRoot === preset.path ? "primary" : "secondary"}
 							onClick={() => setSelectedRoot(preset.path)}
+							onContextMenu={(e) =>
+								openContextMenu(
+									e,
+									[
+										{
+											id: `st-drive-select-${preset.path}`,
+											label: `Select ${preset.label}`,
+											icon: <HardDrive className="h-3.5 w-3.5" />,
+											checked: selectedRoot === preset.path,
+											onSelect: () => setSelectedRoot(preset.path),
+										},
+										{
+											id: `st-drive-scan-${preset.path}`,
+											label: `Scan ${preset.path}`,
+											icon: <RefreshCw className="h-3.5 w-3.5" />,
+											disabled: Boolean(activeScanJob),
+											onSelect: () => triggerScan(preset.path),
+										},
+										...(preset.fsType === "btrfs"
+											? [
+													{
+														id: `st-drive-btrfs-${preset.path}`,
+														label: "Inspect Btrfs Subvolumes",
+														icon: <Layers className="h-3.5 w-3.5" />,
+														onSelect: () => {
+															setSelectedRoot(preset.path);
+															void handleInspectSubvolumes();
+														},
+													},
+												]
+											: []),
+									],
+									{ ariaLabel: `${preset.label} actions` },
+								)
+							}
 						>
 							<HardDrive className="h-3.5 w-3.5" />
 							<span>{preset.label}</span>
@@ -401,6 +526,32 @@ export function StoragePanel() {
 							<button
 								type="button"
 								onClick={() => setFocusPath(seg.path)}
+								onContextMenu={(e) =>
+									openContextMenu(
+										e,
+										[
+											{
+												id: `st-bc-open-${seg.path}`,
+												label: `Open ${seg.label}`,
+												icon: <FolderOpen className="h-3.5 w-3.5" />,
+												onSelect: () => setFocusPath(seg.path),
+											},
+											{
+												id: `st-bc-copy-${seg.path}`,
+												label: "Copy Path",
+												icon: <Copy className="h-3.5 w-3.5" />,
+												onSelect: () => void handleCopyPath(seg.path),
+											},
+											{
+												id: `st-bc-reveal-${seg.path}`,
+												label: "Reveal in File Manager",
+												icon: <FolderOpen className="h-3.5 w-3.5" />,
+												onSelect: () => handleReveal(seg.path),
+											},
+										],
+										{ ariaLabel: `${seg.label} breadcrumb actions` },
+									)
+								}
 								className="rounded px-1.5 py-0.5 font-mono text-xs hover:bg-[var(--surface-hover)] hover:text-[var(--ink-primary)] cursor-pointer"
 							>
 								{seg.label}
@@ -551,6 +702,8 @@ export function StoragePanel() {
 											setFocusPath(node.path);
 										}
 									};
+									const isSystemPath =
+										selectedRoot === "/" && !node.path.startsWith("/home/");
 									return (
 										// biome-ignore lint/a11y/useSemanticElements: SVG treemap rect requires <g>
 										<g
@@ -561,6 +714,88 @@ export function StoragePanel() {
 											onMouseEnter={() => setHoveredNode(node)}
 											onMouseLeave={() => setHoveredNode(null)}
 											onClick={activateTreemapNode}
+											onContextMenu={(e) => {
+												if (synthetic) {
+													openContextMenu(
+														e,
+														[
+															{
+																id: `tm-other-${node.path}`,
+																label: "View Smaller Items in Folders List",
+																icon: <FileSearch className="h-3.5 w-3.5" />,
+																onSelect: () => setRightTab("folders"),
+															},
+														],
+														{ ariaLabel: "Smaller items actions" },
+													);
+													return;
+												}
+												openContextMenu(
+													e,
+													[
+														...(node.isDir && (node.children?.length ?? 0) > 0
+															? [
+																	{
+																		id: `tm-open-${node.path}`,
+																		label: `Open Folder (${node.name})`,
+																		icon: (
+																			<FolderOpen className="h-3.5 w-3.5" />
+																		),
+																		onSelect: () => setFocusPath(node.path),
+																	},
+																]
+															: []),
+														{
+															id: `tm-inspect-${node.path}`,
+															label: "Inspect Details & Logs",
+															icon: <Info className="h-3.5 w-3.5" />,
+															onSelect: () =>
+																shell.inspectTarget({
+																	title: node.name,
+																	subtitle: node.path,
+																	riskBadge: node.isSubvolume
+																		? "Btrfs Subvolume"
+																		: formatAccountingBasis(basis),
+																	inspector: {
+																		paths: [node.path],
+																		accountingBasis: basis,
+																		timestamp: Date.now(),
+																	},
+																}),
+														},
+														{
+															id: `tm-copy-${node.path}`,
+															label: "Copy Path",
+															icon: <Copy className="h-3.5 w-3.5" />,
+															onSelect: () => void handleCopyPath(node.path),
+														},
+														{
+															id: `tm-reveal-${node.path}`,
+															label: "Reveal in File Manager",
+															icon: <FolderOpen className="h-3.5 w-3.5" />,
+															onSelect: () => handleReveal(node.path),
+														},
+														...(!isSystemPath
+															? [
+																	{
+																		type: "separator" as const,
+																		id: `tm-sep-${node.path}`,
+																	},
+																	{
+																		id: `tm-trash-${node.path}`,
+																		label: "Move to Prune Trash",
+																		icon: <Trash2 className="h-3.5 w-3.5" />,
+																		tone: "danger" as const,
+																		disabled: staging,
+																		onSelect: () =>
+																			void handleStage([node.path]),
+																	},
+																]
+															: []),
+													],
+													{ ariaLabel: `${node.name} treemap actions` },
+												);
+											}}
 											onKeyDown={(e) => {
 												if (e.key === "Enter" || e.key === " ") {
 													e.preventDefault();
@@ -648,8 +883,74 @@ export function StoragePanel() {
 										const isSystemPath =
 											selectedRoot === "/" && !child.path.startsWith("/home/");
 										return (
+											// biome-ignore lint/a11y/noStaticElementInteractions: folder row exposes inspect/copy/reveal/trash context menu
 											<div
 												key={child.path}
+												onContextMenu={(e) => {
+													if (synthetic) return;
+													openContextMenu(
+														e,
+														[
+															...(child.isDir
+																? [
+																		{
+																			id: `fld-open-${child.path}`,
+																			label: `Open ${child.name}`,
+																			icon: (
+																				<FolderOpen className="h-3.5 w-3.5" />
+																			),
+																			onSelect: () => setFocusPath(child.path),
+																		},
+																	]
+																: []),
+															{
+																id: `fld-inspect-${child.path}`,
+																label: "Inspect Details & Logs",
+																icon: <Info className="h-3.5 w-3.5" />,
+																onSelect: () =>
+																	shell.inspectTarget({
+																		title: child.name,
+																		subtitle: child.path,
+																		inspector: {
+																			paths: [child.path],
+																			accountingBasis: basis,
+																			timestamp: Date.now(),
+																		},
+																	}),
+															},
+															{
+																id: `fld-copy-${child.path}`,
+																label: "Copy Path",
+																icon: <Copy className="h-3.5 w-3.5" />,
+																onSelect: () => void handleCopyPath(child.path),
+															},
+															{
+																id: `fld-reveal-${child.path}`,
+																label: "Reveal in File Manager",
+																icon: <FolderOpen className="h-3.5 w-3.5" />,
+																onSelect: () => handleReveal(child.path),
+															},
+															...(!isSystemPath
+																? [
+																		{
+																			type: "separator" as const,
+																			id: `fld-sep-${child.path}`,
+																		},
+																		{
+																			id: `fld-trash-${child.path}`,
+																			label: "Move to Prune Trash",
+																			icon: <Trash2 className="h-3.5 w-3.5" />,
+																			tone: "danger" as const,
+																			disabled: staging,
+																			onSelect: () =>
+																				void handleStage([child.path]),
+																		},
+																	]
+																: []),
+														],
+														{ ariaLabel: `${child.name} folder actions` },
+													);
+												}}
 												className="prune-row flex items-center justify-between gap-2 rounded-[var(--radius-control)] border border-[var(--border-subtle)] bg-[var(--surface-elevated)] px-2.5 py-1.5 text-xs"
 											>
 												<button
@@ -732,8 +1033,61 @@ export function StoragePanel() {
 									</p>
 								) : (
 									(insights?.largeFiles ?? []).map((f: LargeFileEntry) => (
+										// biome-ignore lint/a11y/noStaticElementInteractions: large file row exposes inspect/copy/reveal/trash context menu
 										<div
 											key={f.path}
+											onContextMenu={(e) => {
+												const fileName = f.path.split("/").pop() ?? f.path;
+												openContextMenu(
+													e,
+													[
+														{
+															id: `lf-inspect-${f.path}`,
+															label: "Inspect File Details",
+															icon: <Info className="h-3.5 w-3.5" />,
+															onSelect: () =>
+																shell.inspectTarget({
+																	title: fileName,
+																	subtitle: f.path,
+																	inspector: {
+																		paths: [f.path],
+																		accountingBasis: basis,
+																		timestamp: Date.now(),
+																	},
+																}),
+														},
+														{
+															id: `lf-copy-${f.path}`,
+															label: "Copy File Path",
+															icon: <Copy className="h-3.5 w-3.5" />,
+															onSelect: () => void handleCopyPath(f.path),
+														},
+														{
+															id: `lf-reveal-${f.path}`,
+															label: "Reveal in File Manager",
+															icon: <FolderOpen className="h-3.5 w-3.5" />,
+															onSelect: () => handleReveal(f.path),
+														},
+														...(f.writable
+															? [
+																	{
+																		type: "separator" as const,
+																		id: `lf-sep-${f.path}`,
+																	},
+																	{
+																		id: `lf-trash-${f.path}`,
+																		label: "Move to Prune Trash",
+																		icon: <Trash2 className="h-3.5 w-3.5" />,
+																		tone: "danger" as const,
+																		disabled: staging,
+																		onSelect: () => void handleStage([f.path]),
+																	},
+																]
+															: []),
+													],
+													{ ariaLabel: `${fileName} actions` },
+												);
+											}}
 											className="prune-row flex items-center justify-between gap-2 rounded-[var(--radius-control)] border border-[var(--border-subtle)] bg-[var(--surface-elevated)] px-2.5 py-1.5 text-xs"
 										>
 											<button
@@ -828,7 +1182,7 @@ export function StoragePanel() {
 								key={`${m.mountPoint}-${m.fsType}`}
 								className="prune-row flex items-center justify-between gap-2 rounded-[var(--radius-control)] border border-[var(--border-subtle)] bg-[var(--surface-recessed)] p-2.5 text-xs"
 							>
-								<div className="min-w-0">
+								<div className="min-w-0 select-text">
 									<div className="font-mono font-medium text-[var(--ink-primary)]">
 										{m.mountPoint}
 									</div>
@@ -882,7 +1236,7 @@ export function StoragePanel() {
 								key={sv.id}
 								className="prune-row flex items-center justify-between rounded-[var(--radius-control)] border border-[var(--border-subtle)] bg-[var(--surface-recessed)] px-3 py-1.5 text-xs"
 							>
-								<div className="font-mono text-[var(--ink-primary)]">
+								<div className="font-mono text-[var(--ink-primary)] select-text">
 									ID {sv.id}: {sv.path}
 								</div>
 								<StatusIndicator tone={sv.isSnapshot ? "info" : "neutral"}>

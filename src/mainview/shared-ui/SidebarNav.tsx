@@ -1,19 +1,30 @@
 import {
+	Activity,
 	Lock,
 	PanelLeftClose,
 	PanelLeftOpen,
+	ScanSearch,
 	Search,
 	ShieldAlert,
+	Trash2,
 	Unlock,
+	WifiOff,
 } from "lucide-react";
 import { AnimatePresence, motion } from "motion/react";
 import { type KeyboardEvent, useEffect, useRef, useState } from "react";
 import type {
+	JobRecord,
 	PrivilegeStatusDto,
 	SystemCapabilities,
 } from "#shared/schemas/system.ts";
 import type { NavTabId } from "./AppContext";
-import { cn } from "./format";
+import { useContextMenu } from "./ContextMenu";
+import {
+	cn,
+	formatBytes,
+	formatJobKind,
+	formatRemainingCountdown,
+} from "./format";
 import {
 	ALL_NAV_ITEMS,
 	type NavItem,
@@ -21,6 +32,7 @@ import {
 	SECONDARY_NAV,
 } from "./nav-items";
 import {
+	Kbd,
 	SPRING_TRANSITION,
 	Tooltip,
 	TooltipContent,
@@ -32,12 +44,35 @@ import {
 export const SIDEBAR_STORAGE_KEY = "prune.ui.sidebarCollapsed";
 export const SIDEBAR_AUTO_COLLAPSE_BREAKPOINT_PX = 1080;
 
-export interface PrivilegeCardMeta {
+export type SidebarFooterActionKind =
+	"lock" | "setup" | "jobs" | "trash" | "scan" | "none";
+
+export type SidebarFooterKind =
+	| "commit-guarded"
+	| "in-use"
+	| "unlocked"
+	| "setup"
+	| "active-job"
+	| "trash"
+	| "offline"
+	| "scan";
+
+export interface SidebarFooterInput {
+	privilegeStatus: PrivilegeStatusDto | null;
+	capabilities: SystemCapabilities | null;
+	trashSummary: { pendingCount: number; totalBytes: number };
+	networkOnline: boolean;
+	activeJob?: JobRecord | null;
+}
+
+export interface SidebarFooterMeta {
+	kind: SidebarFooterKind;
 	label: string;
-	dotClass: string;
+	detail: string;
+	dotClass: string | null;
 	textClass: string;
-	actionKind: "lock" | "setup" | "none";
-	actionLabel: "Lock" | "Enable" | null;
+	actionKind: SidebarFooterActionKind;
+	actionLabel: "Lock" | "Enable" | "Tasks" | "Review" | "Run" | null;
 	tooltip: string;
 }
 
@@ -87,12 +122,15 @@ export function getCollapseControlMeta(
 }
 
 /**
- * Derives display metadata and action affordance for the sidebar privilege footer card.
+ * Resolves the highest-priority adaptive footer slot metadata from live shell state.
  */
-export function getPrivilegeCardMeta(
-	privilegeStatus: PrivilegeStatusDto | null,
-	capabilities: SystemCapabilities | null,
-): PrivilegeCardMeta {
+export function getSidebarFooterMeta({
+	privilegeStatus,
+	capabilities,
+	trashSummary,
+	networkOnline,
+	activeJob = null,
+}: SidebarFooterInput): SidebarFooterMeta {
 	const state = privilegeStatus?.state ?? "unavailable";
 	const commitGuarded = Boolean(privilegeStatus?.commitGuardedActive);
 	const inUse = Boolean(privilegeStatus?.inUse);
@@ -100,7 +138,9 @@ export function getPrivilegeCardMeta(
 
 	if (commitGuarded) {
 		return {
+			kind: "commit-guarded",
 			label: "Update In Progress",
+			detail: "Protected session",
 			dotClass: "bg-[var(--signal-warn)]",
 			textClass: "text-[var(--signal-warn)]",
 			actionKind: "none",
@@ -112,7 +152,9 @@ export function getPrivilegeCardMeta(
 
 	if (inUse) {
 		return {
+			kind: "in-use",
 			label: "Admin Task Running",
+			detail: "Auto-locks when done",
 			dotClass: "bg-[var(--accent-prune)]",
 			textClass: "text-[var(--accent-prune)]",
 			actionKind: "none",
@@ -123,8 +165,15 @@ export function getPrivilegeCardMeta(
 	}
 
 	if (state === "unlocked") {
+		const hasRemaining =
+			typeof privilegeStatus?.remainingMs === "number" &&
+			privilegeStatus.remainingMs > 0;
 		return {
+			kind: "unlocked",
 			label: "Admin Unlocked",
+			detail: hasRemaining
+				? `Locks in ${formatRemainingCountdown(privilegeStatus?.remainingMs ?? null)}`
+				: "Temporary session",
 			dotClass: "bg-[var(--signal-ok)]",
 			textClass: "text-[var(--signal-ok)]",
 			actionKind: "lock",
@@ -133,38 +182,76 @@ export function getPrivilegeCardMeta(
 		};
 	}
 
-	if (state === "locked") {
+	if (
+		state === "unavailable" &&
+		capabilities !== null &&
+		!capabilities.hasHelperInstalled &&
+		!isImmutable
+	) {
 		return {
-			label: "Admin Locked",
-			dotClass: "bg-[var(--ink-subtle)]",
-			textClass: "text-[var(--ink-muted)]",
-			actionKind: "none",
-			actionLabel: null,
+			kind: "setup",
+			label: "Permissions Needed",
+			detail: "Enable background helper",
+			dotClass: "bg-[var(--signal-warn)]",
+			textClass: "text-[var(--signal-warn)]",
+			actionKind: "setup",
+			actionLabel: "Enable",
 			tooltip:
-				"Admin access is locked. You will only be asked for a password when needed.",
+				"One-time setup: enable Prune's background helper with one password prompt.",
 		};
 	}
 
-	if (isImmutable) {
+	if (activeJob) {
 		return {
-			label: "Read-Only System",
-			dotClass: "bg-[var(--signal-info)]",
-			textClass: "text-[var(--signal-info)]",
+			kind: "active-job",
+			label: formatJobKind(activeJob.kind),
+			detail: `${activeJob.progressPct}% · View progress`,
+			dotClass: "bg-[var(--accent-prune)]",
+			textClass: "text-[var(--accent-prune)]",
+			actionKind: "jobs",
+			actionLabel: "Tasks",
+			tooltip: `${formatJobKind(activeJob.kind)} is running (${activeJob.progressPct}%). Click to view task output.`,
+		};
+	}
+
+	if (trashSummary.pendingCount > 0) {
+		const unitLabel = trashSummary.pendingCount === 1 ? "item" : "items";
+		const formattedSize = formatBytes(trashSummary.totalBytes);
+		return {
+			kind: "trash",
+			label: "Staging Trash",
+			detail: `${formattedSize} · ${trashSummary.pendingCount} ${unitLabel}`,
+			dotClass: "bg-[var(--accent-prune)]",
+			textClass: "text-[var(--ink-primary)]",
+			actionKind: "trash",
+			actionLabel: "Review",
+			tooltip: `Items in Prune's staging trash can be restored or purged to reclaim ${formattedSize}.`,
+		};
+	}
+
+	if (!networkOnline) {
+		return {
+			kind: "offline",
+			label: "Offline",
+			detail: "Update checks paused",
+			dotClass: "bg-[var(--signal-warn)]",
+			textClass: "text-[var(--signal-warn)]",
 			actionKind: "none",
 			actionLabel: null,
 			tooltip:
-				"Read-only OS: install Prune as a system package to enable admin maintenance.",
+				"No internet connection detected. Local disk analysis and cleanup still work.",
 		};
 	}
 
 	return {
-		label: "Setup Needed",
-		dotClass: "bg-[var(--signal-warn)]",
-		textClass: "text-[var(--signal-warn)]",
-		actionKind: "setup",
-		actionLabel: "Enable",
-		tooltip:
-			"One-time setup: click to install Prune's background helper (/usr/lib/prune/) with one password prompt.",
+		kind: "scan",
+		label: "Smart Scan",
+		detail: "Check reclaimable space",
+		dotClass: null,
+		textClass: "text-[var(--ink-primary)]",
+		actionKind: "scan",
+		actionLabel: "Run",
+		tooltip: "Scan for junk caches, orphans, and updates from any view.",
 	};
 }
 
@@ -217,9 +304,14 @@ export interface SidebarNavProps {
 	onSelectTab: (tab: NavTabId) => void;
 	capabilities: SystemCapabilities | null;
 	privilegeStatus: PrivilegeStatusDto | null;
+	trashSummary: { pendingCount: number; totalBytes: number };
+	networkOnline: boolean;
+	activeJob?: JobRecord | null;
 	onOpenCommandPalette: () => void;
 	onOpenHelperSetup: () => void;
 	onLockPrivilege: () => void;
+	onOpenJobDrawer: () => void;
+	onRunSmartScan: () => void;
 }
 
 export function SidebarNav({
@@ -227,10 +319,16 @@ export function SidebarNav({
 	onSelectTab,
 	capabilities,
 	privilegeStatus,
+	trashSummary,
+	networkOnline,
+	activeJob = null,
 	onOpenCommandPalette,
 	onOpenHelperSetup,
 	onLockPrivilege,
+	onOpenJobDrawer,
+	onRunSmartScan,
 }: SidebarNavProps) {
+	const { openContextMenu } = useContextMenu();
 	const panelDurationSec = useTokenDurationSec("--duration-panel", 0.22);
 	const reducedMotion = useReducedMotionPreference();
 
@@ -299,16 +397,33 @@ export function SidebarNav({
 		}
 	};
 
-	const privMeta = getPrivilegeCardMeta(privilegeStatus, capabilities);
-	const distroLabel = capabilities?.distroName ?? "Detecting system...";
-	const pmLabel =
-		capabilities?.packageManagers.join(", ") || "Detecting software...";
+	const footerMeta = getSidebarFooterMeta({
+		privilegeStatus,
+		capabilities,
+		trashSummary,
+		networkOnline,
+		activeJob,
+	});
 
-	const handlePrivilegeAction = () => {
-		if (privMeta.actionKind === "lock") {
-			onLockPrivilege();
-		} else if (privMeta.actionKind === "setup") {
-			onOpenHelperSetup();
+	const handleFooterAction = () => {
+		switch (footerMeta.actionKind) {
+			case "lock":
+				onLockPrivilege();
+				break;
+			case "setup":
+				onOpenHelperSetup();
+				break;
+			case "jobs":
+				onOpenJobDrawer();
+				break;
+			case "trash":
+				onSelectTab("trash-history");
+				break;
+			case "scan":
+				onRunSmartScan();
+				break;
+			case "none":
+				break;
 		}
 	};
 
@@ -328,6 +443,46 @@ export function SidebarNav({
 				type="button"
 				onClick={() => onSelectTab(item.id)}
 				onKeyDown={(e) => handleNavKeyDown(e, item.id)}
+				onContextMenu={(e) =>
+					openContextMenu(
+						e,
+						[
+							{
+								id: `nav-open-${item.id}`,
+								label: `Open ${item.label}`,
+								icon: <Icon className="h-3.5 w-3.5" />,
+								checked: active,
+								onSelect: () => onSelectTab(item.id),
+							},
+							{
+								id: "nav-search",
+								label: "Quick Search & Actions",
+								icon: <Search className="h-3.5 w-3.5" />,
+								shortcut: "Ctrl+K",
+								onSelect: onOpenCommandPalette,
+							},
+							{
+								id: "nav-scan",
+								label: "Run Smart Scan",
+								icon: <ScanSearch className="h-3.5 w-3.5" />,
+								onSelect: onRunSmartScan,
+							},
+							{ type: "separator", id: `nav-sep-${item.id}` },
+							{
+								id: "nav-toggle-sidebar",
+								label: isCollapsed ? "Expand Sidebar" : "Collapse Sidebar",
+								icon: isCollapsed ? (
+									<PanelLeftOpen className="h-3.5 w-3.5" />
+								) : (
+									<PanelLeftClose className="h-3.5 w-3.5" />
+								),
+								disabled: isNarrowViewport,
+								onSelect: toggleManualCollapsed,
+							},
+						],
+						{ ariaLabel: `${item.label} navigation menu` },
+					)
+				}
 				whileTap={reducedMotion ? undefined : { scale: 0.985 }}
 				transition={{ duration: 0.1 }}
 				aria-current={active ? "page" : undefined}
@@ -388,14 +543,25 @@ export function SidebarNav({
 		return button;
 	};
 
-	const footerStatusIcon =
-		privMeta.actionKind === "setup" ? (
-			<ShieldAlert className="h-3.5 w-3.5 shrink-0 stroke-[1.5]" />
-		) : privilegeStatus?.state === "unlocked" ? (
-			<Unlock className="h-3.5 w-3.5 shrink-0 stroke-[1.5]" />
-		) : (
-			<Lock className="h-3.5 w-3.5 shrink-0 stroke-[1.5]" />
-		);
+	const footerStatusIcon = (() => {
+		switch (footerMeta.kind) {
+			case "commit-guarded":
+				return <Lock className="h-3.5 w-3.5 shrink-0 stroke-[1.5]" />;
+			case "in-use":
+			case "unlocked":
+				return <Unlock className="h-3.5 w-3.5 shrink-0 stroke-[1.5]" />;
+			case "setup":
+				return <ShieldAlert className="h-3.5 w-3.5 shrink-0 stroke-[1.5]" />;
+			case "active-job":
+				return <Activity className="h-3.5 w-3.5 shrink-0 stroke-[1.5]" />;
+			case "trash":
+				return <Trash2 className="h-3.5 w-3.5 shrink-0 stroke-[1.5]" />;
+			case "offline":
+				return <WifiOff className="h-3.5 w-3.5 shrink-0 stroke-[1.5]" />;
+			case "scan":
+				return <ScanSearch className="h-3.5 w-3.5 shrink-0 stroke-[1.5]" />;
+		}
+	})();
 
 	return (
 		<motion.aside
@@ -406,6 +572,35 @@ export function SidebarNav({
 				ease: [0.2, 0.8, 0.2, 1],
 			}}
 			aria-label="Primary navigation"
+			onContextMenu={(e) =>
+				openContextMenu(
+					e,
+					[
+						{
+							id: "sidebar-toggle-collapse",
+							label: isCollapsed ? "Expand Sidebar" : "Collapse Sidebar",
+							icon: isCollapsed ? (
+								<PanelLeftOpen className="h-3.5 w-3.5" />
+							) : (
+								<PanelLeftClose className="h-3.5 w-3.5" />
+							),
+							disabled: isNarrowViewport,
+							onSelect: toggleManualCollapsed,
+						},
+						{
+							id: "sidebar-search",
+							label: "Quick Search & Actions",
+							icon: <Search className="h-3.5 w-3.5" />,
+							shortcut: "Ctrl+K",
+							onSelect: onOpenCommandPalette,
+						},
+					],
+					{
+						ariaLabel: "Sidebar menu",
+						includeGlobal: true,
+					},
+				)
+			}
 			className="flex shrink-0 flex-col overflow-hidden border-r border-[var(--border-subtle)] bg-[var(--surface-panel)] select-none"
 		>
 			{/* Top Quick-Search + Collapse Controls */}
@@ -426,9 +621,7 @@ export function SidebarNav({
 					>
 						<Search className="h-3.5 w-3.5 shrink-0 stroke-[1.5]" />
 						<span className="min-w-0 flex-1 truncate text-left">Search...</span>
-						<kbd className="shrink-0 rounded border border-[var(--border-default)] bg-[var(--surface-panel)] px-1 py-0.5 font-mono text-[10px] leading-none text-[var(--ink-subtle)]">
-							Ctrl+K
-						</kbd>
+						<Kbd className="shrink-0">Ctrl+K</Kbd>
 					</button>
 				)}
 
@@ -475,8 +668,13 @@ export function SidebarNav({
 								<Search className="h-3.5 w-3.5 stroke-[1.5]" />
 							</button>
 						</TooltipTrigger>
-						<TooltipContent side="right" sideOffset={10}>
-							Quick Search &amp; Actions (Ctrl+K)
+						<TooltipContent
+							side="right"
+							sideOffset={10}
+							className="flex items-center gap-2"
+						>
+							<span>Quick Search &amp; Actions</span>
+							<Kbd>Ctrl+K</Kbd>
 						</TooltipContent>
 					</Tooltip>
 				)}
@@ -492,124 +690,175 @@ export function SidebarNav({
 				{SECONDARY_NAV.map(renderNavButton)}
 			</nav>
 
-			{/* Bottom System & Privilege Status Card */}
-			<div className="shrink-0 border-t border-[var(--border-subtle)] p-2">
+			{/* Bottom Adaptive Status & Quick-Action Slot */}
+			{/* biome-ignore lint/a11y/noStaticElementInteractions: sidebar status footer exposes contextual status action */}
+			<div
+				onContextMenu={(e) =>
+					openContextMenu(
+						e,
+						[
+							...(footerMeta.actionKind !== "none" && footerMeta.actionLabel
+								? [
+										{
+											id: "sidebar-footer-action",
+											label: `${footerMeta.actionLabel} — ${footerMeta.label}`,
+											icon: footerStatusIcon,
+											tone: "accent" as const,
+											onSelect: handleFooterAction,
+										},
+									]
+								: []),
+							{
+								id: "sidebar-footer-scan",
+								label: "Run Smart Scan",
+								icon: <ScanSearch className="h-3.5 w-3.5" />,
+								onSelect: onRunSmartScan,
+							},
+						],
+						{ ariaLabel: "Status slot actions", includeGlobal: true },
+					)
+				}
+				className="shrink-0 border-t border-[var(--border-subtle)] p-2"
+			>
 				{isCollapsed ? (
 					<Tooltip>
 						<TooltipTrigger asChild>
-							{privMeta.actionKind !== "none" ? (
+							{footerMeta.actionKind !== "none" ? (
 								<button
 									type="button"
-									onClick={handlePrivilegeAction}
-									aria-label={`${distroLabel} — ${privMeta.label}`}
+									onClick={handleFooterAction}
+									aria-label={`${footerMeta.label} — ${footerMeta.detail}`}
 									className="relative mx-auto flex h-9 w-10 cursor-pointer items-center justify-center rounded-lg border border-[var(--border-subtle)] bg-[var(--surface-recessed)] text-[var(--ink-muted)] transition-colors hover:border-[var(--border-default)] hover:bg-[var(--surface-hover)] hover:text-[var(--ink-primary)]"
 								>
 									{footerStatusIcon}
-									<span
-										aria-hidden="true"
-										className={cn(
-											"absolute right-1.5 top-1.5 h-2 w-2 rounded-full",
-											privMeta.dotClass,
-										)}
-									/>
+									{footerMeta.dotClass && (
+										<span
+											aria-hidden="true"
+											className={cn(
+												"absolute right-1.5 top-1.5 h-2 w-2 rounded-full",
+												footerMeta.dotClass,
+											)}
+										/>
+									)}
 								</button>
 							) : (
 								<output
-									aria-label={`${distroLabel} — ${privMeta.label}`}
+									aria-label={`${footerMeta.label} — ${footerMeta.detail}`}
 									className="relative mx-auto flex h-9 w-10 items-center justify-center rounded-lg border border-[var(--border-subtle)] bg-[var(--surface-recessed)] text-[var(--ink-muted)]"
 								>
 									{footerStatusIcon}
-									<span
-										aria-hidden="true"
-										className={cn(
-											"absolute right-1.5 top-1.5 h-2 w-2 rounded-full",
-											privMeta.dotClass,
-										)}
-									/>
+									{footerMeta.dotClass && (
+										<span
+											aria-hidden="true"
+											className={cn(
+												"absolute right-1.5 top-1.5 h-2 w-2 rounded-full",
+												footerMeta.dotClass,
+											)}
+										/>
+									)}
 								</output>
 							)}
 						</TooltipTrigger>
 						<TooltipContent side="right" sideOffset={10}>
 							<div className="space-y-1">
-								<div className="font-medium text-[var(--ink-primary)]">
-									{distroLabel}
+								<div className={cn("font-medium", footerMeta.textClass)}>
+									{footerMeta.label}
 								</div>
-								<div className="font-mono text-xs text-[var(--ink-muted)]">
-									{pmLabel}
-								</div>
-								<div className={cn("font-medium", privMeta.textClass)}>
-									{privMeta.label}
+								<div className="text-xs text-[var(--ink-primary)] tabular">
+									{footerMeta.detail}
 								</div>
 								<div className="text-xs text-[var(--ink-muted)]">
-									{privMeta.tooltip}
+									{footerMeta.tooltip}
 								</div>
 							</div>
 						</TooltipContent>
 					</Tooltip>
 				) : (
-					<div className="rounded-lg border border-[var(--border-subtle)] bg-[var(--surface-recessed)] p-2.5 text-xs">
-						<div className="truncate font-medium text-[var(--ink-primary)]">
-							{distroLabel}
-						</div>
-						<div className="mt-0.5 truncate font-mono text-xs text-[var(--ink-muted)]">
-							{pmLabel}
-						</div>
-						<div className="mt-2 border-t border-[var(--border-subtle)] pt-1.5">
-							<Tooltip>
-								<TooltipTrigger asChild>
-									{privMeta.actionKind !== "none" ? (
-										<button
-											type="button"
-											onClick={handlePrivilegeAction}
-											className="flex w-full cursor-pointer items-center justify-between gap-2 rounded px-1 py-0.5 text-left transition-colors hover:bg-[var(--surface-hover)]"
+					<Tooltip>
+						<TooltipTrigger asChild>
+							{footerMeta.actionKind !== "none" ? (
+								<button
+									type="button"
+									onClick={handleFooterAction}
+									className="group flex w-full cursor-pointer items-center justify-between gap-2 rounded-lg border border-[var(--border-subtle)] bg-[var(--surface-recessed)] px-2.5 py-2 text-left text-xs transition-colors hover:border-[var(--border-default)] hover:bg-[var(--surface-hover)]"
+								>
+									<span className="flex min-w-0 items-center gap-2">
+										<span
+											className={cn(
+												"relative flex h-6 w-6 shrink-0 items-center justify-center rounded-md bg-[var(--surface-panel)] text-[var(--ink-muted)] transition-colors group-hover:text-[var(--ink-primary)]",
+												footerMeta.textClass,
+											)}
 										>
-											<span className="inline-flex min-w-0 items-center gap-1.5">
+											{footerStatusIcon}
+											{footerMeta.dotClass && (
 												<span
 													aria-hidden="true"
 													className={cn(
-														"h-2 w-2 shrink-0 rounded-full",
-														privMeta.dotClass,
+														"absolute -right-0.5 -top-0.5 h-2 w-2 rounded-full ring-2 ring-[var(--surface-panel)]",
+														footerMeta.dotClass,
 													)}
 												/>
-												<span
-													className={cn(
-														"truncate font-medium",
-														privMeta.textClass,
-													)}
-												>
-													{privMeta.label}
-												</span>
+											)}
+										</span>
+										<span className="min-w-0">
+											<span
+												className={cn(
+													"block truncate font-medium",
+													footerMeta.textClass,
+												)}
+											>
+												{footerMeta.label}
 											</span>
-											<span className="shrink-0 text-xs text-[var(--ink-muted)]">
-												{privMeta.actionLabel}
+											<span className="block truncate text-[11px] text-[var(--ink-muted)] tabular">
+												{footerMeta.detail}
 											</span>
-										</button>
-									) : (
-										<div className="flex items-center gap-1.5 px-1 py-0.5">
+										</span>
+									</span>
+									{footerMeta.actionLabel && (
+										<span className="shrink-0 rounded-md border border-[var(--border-subtle)] bg-[var(--surface-panel)] px-1.5 py-0.5 text-[10px] font-medium text-[var(--ink-muted)] transition-colors group-hover:text-[var(--ink-primary)]">
+											{footerMeta.actionLabel}
+										</span>
+									)}
+								</button>
+							) : (
+								<output className="flex w-full items-center gap-2 rounded-lg border border-[var(--border-subtle)] bg-[var(--surface-recessed)] px-2.5 py-2 text-left text-xs">
+									<span
+										className={cn(
+											"relative flex h-6 w-6 shrink-0 items-center justify-center rounded-md bg-[var(--surface-panel)]",
+											footerMeta.textClass,
+										)}
+									>
+										{footerStatusIcon}
+										{footerMeta.dotClass && (
 											<span
 												aria-hidden="true"
 												className={cn(
-													"h-2 w-2 shrink-0 rounded-full",
-													privMeta.dotClass,
+													"absolute -right-0.5 -top-0.5 h-2 w-2 rounded-full ring-2 ring-[var(--surface-panel)]",
+													footerMeta.dotClass,
 												)}
 											/>
-											<span
-												className={cn(
-													"truncate font-medium",
-													privMeta.textClass,
-												)}
-											>
-												{privMeta.label}
-											</span>
-										</div>
-									)}
-								</TooltipTrigger>
-								<TooltipContent side="right" sideOffset={10}>
-									{privMeta.tooltip}
-								</TooltipContent>
-							</Tooltip>
-						</div>
-					</div>
+										)}
+									</span>
+									<span className="min-w-0 flex-1">
+										<span
+											className={cn(
+												"block truncate font-medium",
+												footerMeta.textClass,
+											)}
+										>
+											{footerMeta.label}
+										</span>
+										<span className="block truncate text-[11px] text-[var(--ink-muted)] tabular">
+											{footerMeta.detail}
+										</span>
+									</span>
+								</output>
+							)}
+						</TooltipTrigger>
+						<TooltipContent side="right" sideOffset={10}>
+							{footerMeta.tooltip}
+						</TooltipContent>
+					</Tooltip>
 				)}
 			</div>
 		</motion.aside>

@@ -2,6 +2,7 @@ import {
 	Copy,
 	Info,
 	Minus,
+	PanelRight,
 	RefreshCw,
 	RotateCw,
 	Square,
@@ -18,6 +19,7 @@ import {
 import type { SystemCapabilities } from "#shared/schemas/system.ts";
 import { rpc } from "../rpc-client";
 import { AboutModal } from "./AboutModal";
+import { useContextMenu } from "./ContextMenu";
 import { cn } from "./format";
 
 const LONG_PRESS_MS = 600;
@@ -34,6 +36,8 @@ export interface TitleBarProps {
 	onMaximizedChange: (maximized: boolean) => void;
 	inspectorOpen: boolean;
 	onToggleInspector: () => void;
+	canToggleInspector?: boolean;
+	onOpenAbout?: () => void;
 }
 
 export function TitleBar({
@@ -43,21 +47,19 @@ export function TitleBar({
 	onMaximizedChange,
 	inspectorOpen,
 	onToggleInspector,
+	canToggleInspector = false,
+	onOpenAbout,
 }: TitleBarProps) {
+	const { openContextMenu } = useContextMenu();
 	const [appVersion, setAppVersion] = useState("");
 	const [isAboutOpen, setIsAboutOpen] = useState(false);
 	const [isReloading, setIsReloading] = useState(false);
 	const [isHolding, setIsHolding] = useState(false);
-	const [contextMenu, setContextMenu] = useState<{
-		x: number;
-		y: number;
-	} | null>(null);
 
 	const reloadTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 	const holdTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 	const longPressTriggeredRef = useRef(false);
 	const isMountedRef = useRef(true);
-	const menuRef = useRef<HTMLDivElement | null>(null);
 
 	useEffect(() => {
 		isMountedRef.current = true;
@@ -74,28 +76,6 @@ export function TitleBar({
 			if (holdTimerRef.current) clearTimeout(holdTimerRef.current);
 		};
 	}, []);
-
-	useEffect(() => {
-		if (!contextMenu) return;
-
-		const handlePointerDown = (ev: MouseEvent) => {
-			if (menuRef.current && !menuRef.current.contains(ev.target as Node)) {
-				setContextMenu(null);
-			}
-		};
-		const handleKeyDown = (ev: KeyboardEvent) => {
-			if (ev.key === "Escape") {
-				setContextMenu(null);
-			}
-		};
-
-		window.addEventListener("mousedown", handlePointerDown);
-		window.addEventListener("keydown", handleKeyDown);
-		return () => {
-			window.removeEventListener("mousedown", handlePointerDown);
-			window.removeEventListener("keydown", handleKeyDown);
-		};
-	}, [contextMenu]);
 
 	const clearHoldTimer = useCallback(() => {
 		if (holdTimerRef.current) {
@@ -170,19 +150,80 @@ export function TitleBar({
 		void rpc.request.windowClose();
 	};
 
+	const openAbout = () => {
+		if (onOpenAbout) {
+			onOpenAbout();
+		} else {
+			setIsAboutOpen(true);
+		}
+	};
+
 	const handleTitleBarContextMenu = (e: React.MouseEvent<HTMLElement>) => {
-		e.preventDefault();
-		const menuWidth = 200;
-		const menuHeight = 250;
-		const x = Math.min(
-			e.clientX,
-			Math.max(8, window.innerWidth - menuWidth - 8),
+		openContextMenu(
+			e,
+			[
+				{
+					id: "titlebar-refresh",
+					label: "Refresh Data",
+					icon: <RefreshCw className="h-3.5 w-3.5" />,
+					onSelect: () => {
+						void handleSoftRefresh();
+					},
+				},
+				{
+					id: "titlebar-reload",
+					label: "Reload Window",
+					icon: <RotateCw className="h-3.5 w-3.5" />,
+					shortcut: "Ctrl+R",
+					onSelect: handleHardReload,
+				},
+				...(canToggleInspector
+					? [
+							{
+								id: "titlebar-inspector",
+								label: inspectorOpen
+									? "Hide Details & Logs"
+									: "Show Details & Logs",
+								icon: <PanelRight className="h-3.5 w-3.5" />,
+								onSelect: onToggleInspector,
+							},
+						]
+					: []),
+				{ type: "separator", id: "titlebar-sep-1" },
+				{
+					id: "titlebar-minimize",
+					label: "Minimize",
+					icon: <Minus className="h-3.5 w-3.5" />,
+					onSelect: handleMinimize,
+				},
+				{
+					id: "titlebar-maximize",
+					label: isMaximized ? "Restore Window" : "Maximize Window",
+					icon: isMaximized ? (
+						<Copy className="h-3.5 w-3.5 rotate-180 scale-90" />
+					) : (
+						<Square className="h-3.5 w-3.5" />
+					),
+					onSelect: handleMaximize,
+				},
+				{ type: "separator", id: "titlebar-sep-2" },
+				{
+					id: "titlebar-about",
+					label: "About Prune",
+					icon: <Info className="h-3.5 w-3.5" />,
+					onSelect: openAbout,
+				},
+				{ type: "separator", id: "titlebar-sep-3" },
+				{
+					id: "titlebar-close",
+					label: "Close Window",
+					icon: <X className="h-3.5 w-3.5" />,
+					tone: "danger",
+					onSelect: handleClose,
+				},
+			],
+			{ ariaLabel: "Window menu", width: 216 },
 		);
-		const y = Math.min(
-			e.clientY,
-			Math.max(8, window.innerHeight - menuHeight - 8),
-		);
-		setContextMenu({ x, y });
 	};
 
 	return (
@@ -196,8 +237,8 @@ export function TitleBar({
 				{/* Brand & App Title */}
 				<div className="flex items-center gap-2">
 					<img
-						src="/icons/prune-mark-transparent-32.png"
-						srcSet="/icons/prune-mark-transparent-32.png 1x, /icons/prune-mark-transparent-64.png 2x"
+						src="/icons/icon-32.png"
+						srcSet="/icons/icon-32.png 1x, /icons/icon-64.png 2x"
 						alt="Prune"
 						className="h-4 w-4 object-contain"
 					/>
@@ -260,7 +301,7 @@ export function TitleBar({
 
 					<button
 						type="button"
-						onClick={() => setIsAboutOpen(true)}
+						onClick={openAbout}
 						className="flex h-9 w-9 cursor-pointer items-center justify-center text-[var(--ink-muted)] transition-colors hover:bg-[var(--surface-hover)] hover:text-[var(--ink-primary)] focus-visible:outline-2 focus-visible:outline-[var(--border-focus)]"
 						title="About Prune"
 						aria-label="About Prune"
@@ -309,107 +350,14 @@ export function TitleBar({
 				</div>
 			</header>
 
-			{contextMenu && (
-				<div
-					ref={menuRef}
-					role="menu"
-					aria-label="Window menu"
-					style={{ left: contextMenu.x, top: contextMenu.y }}
-					className="fixed z-[var(--z-popover)] w-48 rounded-[var(--radius-control)] border border-[var(--border-default)] bg-[var(--surface-elevated)] p-1 text-xs text-[var(--ink-primary)] [box-shadow:var(--shadow-popover)]"
-				>
-					<button
-						type="button"
-						role="menuitem"
-						onClick={() => {
-							setContextMenu(null);
-							void handleSoftRefresh();
-						}}
-						className="flex w-full cursor-pointer items-center gap-2 rounded-[4px] px-2.5 py-1.5 text-left hover:bg-[var(--surface-hover)]"
-					>
-						<RefreshCw className="h-3.5 w-3.5 text-[var(--ink-muted)]" />
-						<span>Refresh Data</span>
-					</button>
-					<button
-						type="button"
-						role="menuitem"
-						onClick={() => {
-							setContextMenu(null);
-							handleHardReload();
-						}}
-						className="flex w-full cursor-pointer items-center justify-between gap-2 rounded-[4px] px-2.5 py-1.5 text-left hover:bg-[var(--surface-hover)]"
-					>
-						<span className="flex items-center gap-2">
-							<RotateCw className="h-3.5 w-3.5 text-[var(--ink-muted)]" />
-							<span>Reload Window</span>
-						</span>
-						<span className="font-mono text-[10px] text-[var(--ink-muted)]">
-							Ctrl+R
-						</span>
-					</button>
-					<div className="my-1 h-px bg-[var(--border-subtle)]" />
-					<button
-						type="button"
-						role="menuitem"
-						onClick={() => {
-							setContextMenu(null);
-							handleMinimize();
-						}}
-						className="flex w-full cursor-pointer items-center gap-2 rounded-[4px] px-2.5 py-1.5 text-left hover:bg-[var(--surface-hover)]"
-					>
-						<Minus className="h-3.5 w-3.5 text-[var(--ink-muted)]" />
-						<span>Minimize</span>
-					</button>
-					<button
-						type="button"
-						role="menuitem"
-						onClick={() => {
-							setContextMenu(null);
-							handleMaximize();
-						}}
-						className="flex w-full cursor-pointer items-center gap-2 rounded-[4px] px-2.5 py-1.5 text-left hover:bg-[var(--surface-hover)]"
-					>
-						{isMaximized ? (
-							<Copy className="h-3.5 w-3.5 rotate-180 scale-90 text-[var(--ink-muted)]" />
-						) : (
-							<Square className="h-3.5 w-3.5 text-[var(--ink-muted)]" />
-						)}
-						<span>{isMaximized ? "Restore Window" : "Maximize Window"}</span>
-					</button>
-					<div className="my-1 h-px bg-[var(--border-subtle)]" />
-					<button
-						type="button"
-						role="menuitem"
-						onClick={() => {
-							setContextMenu(null);
-							setIsAboutOpen(true);
-						}}
-						className="flex w-full cursor-pointer items-center gap-2 rounded-[4px] px-2.5 py-1.5 text-left hover:bg-[var(--surface-hover)]"
-					>
-						<Info className="h-3.5 w-3.5 text-[var(--ink-muted)]" />
-						<span>About Prune</span>
-					</button>
-					<div className="my-1 h-px bg-[var(--border-subtle)]" />
-					<button
-						type="button"
-						role="menuitem"
-						onClick={() => {
-							setContextMenu(null);
-							handleClose();
-						}}
-						className="flex w-full cursor-pointer items-center gap-2 rounded-[4px] px-2.5 py-1.5 text-left text-[var(--signal-danger)] hover:bg-[var(--signal-danger-soft)]"
-					>
-						<X className="h-3.5 w-3.5" />
-						<span>Close Window</span>
-					</button>
-				</div>
+			{!onOpenAbout && (
+				<AboutModal
+					open={isAboutOpen}
+					onOpenChange={setIsAboutOpen}
+					appVersion={appVersion}
+					capabilities={capabilities}
+				/>
 			)}
-
-			<AboutModal
-				open={isAboutOpen}
-				onOpenChange={setIsAboutOpen}
-				appVersion={appVersion}
-				capabilities={capabilities}
-			/>
 		</>
 	);
 }

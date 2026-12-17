@@ -2,8 +2,12 @@ import {
 	AlertTriangle,
 	BatteryWarning,
 	Camera,
+	CheckSquare,
+	Copy,
+	Info,
 	RefreshCw,
 	ShieldCheck,
+	Square,
 	WifiOff,
 } from "lucide-react";
 import { useCallback, useEffect, useMemo, useState } from "react";
@@ -14,6 +18,7 @@ import type {
 } from "#shared/schemas/updates.ts";
 import { rpc, subscribeJobUpdates } from "../../rpc-client";
 import { useAppShell } from "../../shared-ui/AppContext";
+import { useContextMenu } from "../../shared-ui/ContextMenu";
 import { formatBytes, formatTimestamp } from "../../shared-ui/format";
 import { NAV_ICON_BY_ID } from "../../shared-ui/nav-items";
 import {
@@ -34,6 +39,7 @@ type SourceTab = "system" | "flatpak" | "best-effort";
 
 export function UpdatesPanel() {
 	const shell = useAppShell();
+	const { openContextMenu } = useContextMenu();
 	const [summary, setSummary] = useState<UpdateSummary | null>(null);
 	const [sourceTab, setSourceTab] = useState<SourceTab>("system");
 	const [selectedFlatpakRefs, setSelectedFlatpakRefs] = useState<Set<string>>(
@@ -169,9 +175,107 @@ export function UpdatesPanel() {
 			: "sudo zypper update # or sudo snap refresh";
 
 	const UpdatesIcon = NAV_ICON_BY_ID.updates;
+	const CleanerIcon = NAV_ICON_BY_ID.cleaner;
+
+	const copyText = (text: string) => {
+		void navigator.clipboard?.writeText(text).catch(() => {});
+	};
+
+	const canApplyUpdates =
+		filteredItems.length > 0 &&
+		Boolean(activeSource) &&
+		activeItems.length > 0 &&
+		!(sourceTab === "system" && Boolean(shell.capabilities?.isImmutableOs));
 
 	return (
-		<div className="space-y-4">
+		// biome-ignore lint/a11y/noStaticElementInteractions: updates page exposes check, source tab, and apply context menu
+		<div
+			onContextMenu={(e) =>
+				openContextMenu(
+					e,
+					[
+						{
+							id: "upd-page-quick-check",
+							label: checking ? "Checking Updates..." : "Quick Check",
+							icon: <RefreshCw className="h-3.5 w-3.5" />,
+							disabled: checking,
+							onSelect: () => handleCheck(false),
+						},
+						{
+							id: "upd-page-online-check",
+							label: "Check Online",
+							icon: <RefreshCw className="h-3.5 w-3.5" />,
+							disabled: checking || !shell.networkOnline,
+							onSelect: () => handleCheck(true),
+						},
+						...(canApplyUpdates
+							? [
+									{
+										id: "upd-page-apply",
+										label: `Review & Apply (${activeItems.length})`,
+										icon: <ShieldCheck className="h-3.5 w-3.5" />,
+										tone: "accent" as const,
+										onSelect: openPreviewSheet,
+									},
+								]
+							: []),
+						{ type: "separator", id: "upd-page-sep-src" },
+						{
+							id: "upd-page-src-system",
+							label: `Source: System (${nativeMgr ?? "none"})`,
+							checked: sourceTab === "system",
+							onSelect: () => setSourceTab("system"),
+						},
+						{
+							id: "upd-page-src-flatpak",
+							label: "Source: Flatpak Apps",
+							checked: sourceTab === "flatpak",
+							onSelect: () => setSourceTab("flatpak"),
+						},
+						{
+							id: "upd-page-src-best-effort",
+							label: "Source: Other Sources (View Only)",
+							checked: sourceTab === "best-effort",
+							onSelect: () => setSourceTab("best-effort"),
+						},
+						...(sourceTab === "flatpak" && filteredItems.length > 0
+							? [
+									{ type: "separator" as const, id: "upd-page-sep-fp" },
+									{
+										id: "upd-page-fp-select-all",
+										label: "Select All Flatpak Updates",
+										icon: <CheckSquare className="h-3.5 w-3.5" />,
+										onSelect: () =>
+											setSelectedFlatpakRefs(
+												new Set(filteredItems.map((i) => i.name)),
+											),
+									},
+									{
+										id: "upd-page-fp-clear",
+										label: "Deselect All Flatpak Updates",
+										icon: <Square className="h-3.5 w-3.5" />,
+										disabled: selectedFlatpakRefs.size === 0,
+										onSelect: () => setSelectedFlatpakRefs(new Set()),
+									},
+								]
+							: []),
+						...((summary?.orphanCount ?? 0) > 0
+							? [
+									{ type: "separator" as const, id: "upd-page-sep-orphans" },
+									{
+										id: "upd-page-orphans",
+										label: `View ${summary?.orphanCount} Unused Packages in Cleaner`,
+										icon: <CleanerIcon className="h-3.5 w-3.5" />,
+										onSelect: () => shell.navigate("cleaner"),
+									},
+								]
+							: []),
+					],
+					{ ariaLabel: "Updates page menu", includeGlobal: true },
+				)
+			}
+			className="space-y-4"
+		>
 			{/* Top Bar: Source Tabs + Snapshot Pill + Orphan Cross-Link */}
 			<PanelCard
 				scanning={checking}
@@ -267,7 +371,7 @@ export function UpdatesPanel() {
 				</PanelCard>
 			) : sourceTab === "best-effort" ? (
 				<PanelCard className="space-y-3">
-					<div className="text-xs text-[var(--ink-muted)]">
+					<div className="text-xs text-[var(--ink-muted)] select-text">
 						Zypper and Snap updates are view-only here. Copy and run this
 						command in your terminal to update them:
 					</div>
@@ -279,14 +383,38 @@ export function UpdatesPanel() {
 						<div className="max-h-60 overflow-y-auto rounded-[var(--radius-control)] border border-[var(--border-subtle)] bg-[var(--surface-recessed)] p-2">
 							<div className="space-y-1">
 								{filteredItems.map((pkg) => (
+									// biome-ignore lint/a11y/noStaticElementInteractions: best-effort package row exposes copy context menu
 									<div
 										key={`${pkg.source}:${pkg.name}`}
+										onContextMenu={(e) =>
+											openContextMenu(
+												e,
+												[
+													{
+														id: `upd-be-copy-cmd-${pkg.name}`,
+														label: `Copy Command (${bestEffortCli})`,
+														icon: <Copy className="h-3.5 w-3.5" />,
+														onSelect: () => copyText(bestEffortCli),
+													},
+													{
+														id: `upd-be-copy-pkg-${pkg.name}`,
+														label: "Copy Package & Version",
+														icon: <Copy className="h-3.5 w-3.5" />,
+														onSelect: () =>
+															copyText(
+																`${pkg.name}: ${pkg.currentVersion} -> ${pkg.newVersion}`,
+															),
+													},
+												],
+												{ ariaLabel: `${pkg.name} update info` },
+											)
+										}
 										className="flex flex-wrap items-center justify-between gap-2 px-2 py-1 text-xs"
 									>
-										<span className="font-medium text-[var(--ink-primary)]">
+										<span className="font-medium text-[var(--ink-primary)] select-text">
 											{pkg.name}
 										</span>
-										<span className="font-mono text-[var(--ink-muted)]">
+										<span className="font-mono text-[var(--ink-muted)] select-text">
 											{pkg.source}: {pkg.currentVersion} → {pkg.newVersion}
 										</span>
 									</div>
@@ -360,6 +488,70 @@ export function UpdatesPanel() {
 									{filteredItems.map((pkg) => (
 										<tr
 											key={`${pkg.source}:${pkg.name}:${pkg.branch ?? ""}`}
+											onContextMenu={(e) => {
+												const isFlatpakSelected = selectedFlatpakRefs.has(
+													pkg.name,
+												);
+												openContextMenu(
+													e,
+													[
+														{
+															id: `upd-pkg-inspect-${pkg.name}`,
+															label: "Inspect Package Details",
+															icon: <Info className="h-3.5 w-3.5" />,
+															onSelect: () =>
+																shell.inspectTarget({
+																	title: pkg.name,
+																	subtitle: `${pkg.source}: ${pkg.currentVersion} -> ${pkg.newVersion}`,
+																	inspector: {
+																		paths: [pkg.name],
+																		accountingBasis: "repo-reported",
+																		timestamp: summary.lastCheckedAt,
+																	},
+																}),
+														},
+														...(sourceTab === "flatpak"
+															? [
+																	{
+																		id: `upd-pkg-toggle-${pkg.name}`,
+																		label: isFlatpakSelected
+																			? `Deselect ${pkg.name}`
+																			: `Select ${pkg.name}`,
+																		icon: isFlatpakSelected ? (
+																			<Square className="h-3.5 w-3.5" />
+																		) : (
+																			<CheckSquare className="h-3.5 w-3.5" />
+																		),
+																		onSelect: () =>
+																			setSelectedFlatpakRefs((prev) => {
+																				const next = new Set(prev);
+																				if (isFlatpakSelected)
+																					next.delete(pkg.name);
+																				else next.add(pkg.name);
+																				return next;
+																			}),
+																	},
+																]
+															: []),
+														{
+															id: `upd-pkg-copy-name-${pkg.name}`,
+															label: "Copy Package Name",
+															icon: <Copy className="h-3.5 w-3.5" />,
+															onSelect: () => copyText(pkg.name),
+														},
+														{
+															id: `upd-pkg-copy-ver-${pkg.name}`,
+															label: "Copy Version Change",
+															icon: <Copy className="h-3.5 w-3.5" />,
+															onSelect: () =>
+																copyText(
+																	`${pkg.name}: ${pkg.currentVersion} -> ${pkg.newVersion}`,
+																),
+														},
+													],
+													{ ariaLabel: `${pkg.name} actions` },
+												);
+											}}
 											className="prune-row border-b border-[var(--border-subtle)]/60 hover:bg-[var(--surface-hover)]"
 										>
 											{sourceTab === "flatpak" && (
@@ -402,7 +594,7 @@ export function UpdatesPanel() {
 													)}
 												</button>
 											</td>
-											<td className="py-1.5 pr-3 font-mono text-xs text-[var(--ink-muted)]">
+											<td className="py-1.5 pr-3 font-mono text-xs text-[var(--ink-muted)] select-text">
 												{pkg.currentVersion} → {pkg.newVersion}
 											</td>
 											<td className="py-2 pr-3">

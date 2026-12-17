@@ -754,4 +754,33 @@ describe("createShellStore", () => {
 
 		store.dispose();
 	});
+
+	test("recovers cleanly when bootstrap is called again after dispose (StrictMode remount)", async () => {
+		const emitter = createRpcEventEmitter<WebviewMessages>();
+		const rpc = createFakeRpc();
+		const store = createShellStore({ rpc, emitter });
+
+		let notifications = 0;
+		const unsub = store.subscribe(() => {
+			notifications += 1;
+		});
+
+		const firstBootstrap = store.bootstrap();
+		store.dispose();
+		expect(emitter.listenerCount()).toBe(0);
+
+		await store.bootstrap();
+		await firstBootstrap;
+		expect(emitter.listenerCount()).toBeGreaterThan(0);
+
+		const beforeCount = notifications;
+		store.navigate("storage");
+		store.togglePalette();
+		expect(store.getSnapshot().activeTab).toBe("storage");
+		expect(store.getSnapshot().paletteOpen).toBe(true);
+		expect(notifications).toBeGreaterThan(beforeCount);
+
+		unsub();
+		store.dispose();
+	});
 });

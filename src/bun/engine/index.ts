@@ -1,8 +1,4 @@
-export {
-	PruneDatabase,
-	resolvePruneDataDir,
-	resolvePruneDbPath,
-} from "./db";
+export { PruneDatabase, resolvePruneDataDir, resolvePruneDbPath } from "./db";
 export { EngineEventBus, type EventBusSink } from "./event-bus";
 export {
 	acquireInstanceLock,

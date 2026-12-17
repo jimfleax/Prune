@@ -1,4 +1,15 @@
-import { AlertTriangle, Lock, RefreshCw, ShieldCheck } from "lucide-react";
+import {
+	AlertTriangle,
+	ArchiveRestore,
+	CheckSquare,
+	ChevronDown,
+	Copy,
+	Info,
+	Lock,
+	RefreshCw,
+	ShieldCheck,
+	Square,
+} from "lucide-react";
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { resolveApplyErrorOutcome } from "#mainview/shared-ui/error-handling.ts";
 import type {
@@ -8,6 +19,7 @@ import type {
 } from "#shared/schemas/cleaner.ts";
 import { rpc, subscribeJobUpdates } from "../../rpc-client";
 import { useAppShell } from "../../shared-ui/AppContext";
+import { useContextMenu } from "../../shared-ui/ContextMenu";
 import { formatBytes } from "../../shared-ui/format";
 import { NAV_ICON_BY_ID } from "../../shared-ui/nav-items";
 import {
@@ -50,6 +62,7 @@ const TIER_META: Record<
 
 export function CleanerPanel() {
 	const shell = useAppShell();
+	const { openContextMenu } = useContextMenu();
 	const [items, setItems] = useState<CleanupPreviewItem[]>([]);
 	const [previewHash, setPreviewHash] = useState("");
 	const [selectedIds, setSelectedIds] = useState<Set<CleanupTargetId>>(
@@ -124,6 +137,31 @@ export function CleanerPanel() {
 		});
 	};
 
+	const selectSafeDefaults = () => {
+		const defaults = new Set<CleanupTargetId>();
+		for (const item of items) {
+			if (
+				item.defaultChecked &&
+				(item.estimatedBytes > 0 || item.itemCount > 0)
+			) {
+				defaults.add(item.id);
+			}
+		}
+		setSelectedIds(defaults);
+	};
+
+	const setTierSelection = (tier: CleanupRiskTier, selected: boolean) => {
+		const tierIds = items.filter((i) => i.tier === tier).map((i) => i.id);
+		setSelectedIds((prev) => {
+			const next = new Set(prev);
+			for (const id of tierIds) {
+				if (selected) next.add(id);
+				else next.delete(id);
+			}
+			return next;
+		});
+	};
+
 	const executeApply = async (confirmLargeCrossFs = false) => {
 		if (applying) return;
 		setApplying(true);
@@ -193,9 +231,79 @@ export function CleanerPanel() {
 				)}
 				{tierItems.map((item) => {
 					const checked = selectedIds.has(item.id);
+					const copyablePaths =
+						item.candidatePaths && item.candidatePaths.length > 0
+							? item.candidatePaths
+							: (item.inspector.paths ?? []);
 					return (
+						// biome-ignore lint/a11y/noStaticElementInteractions: cleanup row exposes select/inspect/copy context menu
 						<div
 							key={item.id}
+							onContextMenu={(e) =>
+								openContextMenu(
+									e,
+									[
+										{
+											id: `cl-item-toggle-${item.id}`,
+											label: checked
+												? `Deselect ${item.title}`
+												: `Select ${item.title}`,
+											icon: checked ? (
+												<Square className="h-3.5 w-3.5" />
+											) : (
+												<CheckSquare className="h-3.5 w-3.5" />
+											),
+											onSelect: () => toggleTarget(item.id),
+										},
+										{
+											id: `cl-item-only-${item.id}`,
+											label: "Select Only This Item",
+											onSelect: () => setSelectedIds(new Set([item.id])),
+										},
+										{
+											id: `cl-item-inspect-${item.id}`,
+											label: "Inspect Details & Paths",
+											icon: <Info className="h-3.5 w-3.5" />,
+											onSelect: () =>
+												shell.inspectTarget({
+													title: item.title,
+													subtitle: item.description,
+													riskBadge: item.tier,
+													inspector: item.inspector,
+												}),
+										},
+										...(copyablePaths.length > 0
+											? [
+													{
+														id: `cl-item-copy-paths-${item.id}`,
+														label: `Copy Paths (${copyablePaths.length})`,
+														icon: <Copy className="h-3.5 w-3.5" />,
+														onSelect: () => {
+															void navigator.clipboard?.writeText(
+																copyablePaths.join("\n"),
+															);
+														},
+													},
+												]
+											: []),
+										...(item.inspector.argv && item.inspector.argv.length > 0
+											? [
+													{
+														id: `cl-item-copy-argv-${item.id}`,
+														label: "Copy Command",
+														icon: <Copy className="h-3.5 w-3.5" />,
+														onSelect: () => {
+															void navigator.clipboard?.writeText(
+																item.inspector.argv?.join(" ") ?? "",
+															);
+														},
+													},
+												]
+											: []),
+									],
+									{ ariaLabel: `${item.title} actions` },
+								)
+							}
 							className="prune-row flex items-center justify-between gap-3 rounded-[var(--radius-control)] border border-[var(--border-subtle)] bg-[var(--surface-elevated)] px-3 py-1.5 text-xs"
 						>
 							<div className="flex min-w-0 flex-1 items-start gap-2.5">
@@ -257,35 +365,123 @@ export function CleanerPanel() {
 
 	if (items.length === 0) {
 		return (
-			<PanelCard
-				scanning={probing}
-				className="mx-auto mt-10 max-w-xl p-8 text-center"
+			// biome-ignore lint/a11y/noStaticElementInteractions: cleaner empty state exposes scan and navigation menu
+			<div
+				onContextMenu={(e) =>
+					openContextMenu(
+						e,
+						[
+							{
+								id: "cl-empty-scan",
+								label: probing ? "Scanning..." : "Scan for Junk",
+								icon: <RefreshCw className="h-3.5 w-3.5" />,
+								disabled: probing,
+								tone: "accent",
+								onSelect: handleRunPreview,
+							},
+							{
+								id: "cl-empty-trash",
+								label: "Open Trash & History",
+								icon: <ArchiveRestore className="h-3.5 w-3.5" />,
+								onSelect: () => shell.navigate("trash-history"),
+							},
+						],
+						{ ariaLabel: "Cleaner page menu", includeGlobal: true },
+					)
+				}
 			>
-				<CleanerIcon className="mx-auto mb-3 h-7 w-7 text-[var(--accent-prune)] stroke-[1.5]" />
-				<h1 className="text-base font-semibold text-[var(--ink-primary)]">
-					Scan for Cleanable Files
-				</h1>
-				<p className="mt-2 text-xs text-[var(--ink-muted)]">
-					Prune safely calculates how much space you can free and checks if web
-					browsers are open before anything is touched. Personal settings (
-					<code className="font-mono">~/.config</code>), cookies, SSH keys, and
-					active databases are never touched.
-				</p>
-				<Button
-					className="mt-5"
-					variant="primary"
-					disabled={probing}
-					onClick={handleRunPreview}
+				<PanelCard
+					scanning={probing}
+					className="mx-auto mt-10 max-w-xl p-8 text-center"
 				>
-					<RefreshCw className="h-3.5 w-3.5" />
-					{probing ? "Scanning..." : "Scan for Junk"}
-				</Button>
-			</PanelCard>
+					<CleanerIcon className="mx-auto mb-3 h-7 w-7 text-[var(--accent-prune)] stroke-[1.5]" />
+					<h1 className="text-base font-semibold text-[var(--ink-primary)]">
+						Scan for Cleanable Files
+					</h1>
+					<p className="mt-2 text-xs text-[var(--ink-muted)] select-text">
+						Prune safely calculates how much space you can free and checks if
+						web browsers are open before anything is touched. Personal settings
+						(<code className="font-mono">~/.config</code>), cookies, SSH keys,
+						and active databases are never touched.
+					</p>
+					<Button
+						className="mt-5"
+						variant="primary"
+						disabled={probing}
+						onClick={handleRunPreview}
+					>
+						<RefreshCw className="h-3.5 w-3.5" />
+						{probing ? "Scanning..." : "Scan for Junk"}
+					</Button>
+				</PanelCard>
+			</div>
 		);
 	}
 
 	return (
-		<div className="space-y-4">
+		// biome-ignore lint/a11y/noStaticElementInteractions: cleaner page exposes scan, selection, and review context menu
+		<div
+			onContextMenu={(e) =>
+				openContextMenu(
+					e,
+					[
+						{
+							id: "cl-page-scan",
+							label: probing ? "Scanning..." : "Scan Again",
+							icon: <RefreshCw className="h-3.5 w-3.5" />,
+							disabled: probing,
+							onSelect: handleRunPreview,
+						},
+						{
+							id: "cl-page-review",
+							label: `Review & Clean (${selectedItems.length})`,
+							icon: <ShieldCheck className="h-3.5 w-3.5" />,
+							disabled: selectedItems.length === 0 || probing,
+							tone: "accent",
+							onSelect: () => {
+								setExdevConfirmRequired(false);
+								setHighFrictionPhrase("");
+								setSheetOpen(true);
+							},
+						},
+						{ type: "separator", id: "cl-page-sep-sel" },
+						{
+							id: "cl-page-safe-defaults",
+							label: "Select Safe Defaults",
+							icon: <CheckSquare className="h-3.5 w-3.5" />,
+							onSelect: selectSafeDefaults,
+						},
+						{
+							id: "cl-page-deselect-all",
+							label: "Deselect All Items",
+							icon: <Square className="h-3.5 w-3.5" />,
+							disabled: selectedIds.size === 0,
+							onSelect: () => setSelectedIds(new Set()),
+						},
+						{ type: "separator", id: "cl-page-sep-tiers" },
+						{
+							id: "cl-page-expand-all",
+							label: "Expand All Categories",
+							icon: <ChevronDown className="h-3.5 w-3.5" />,
+							onSelect: () => setOpenTiers(["safe", "review", "high-friction"]),
+						},
+						{
+							id: "cl-page-collapse-all",
+							label: "Collapse All Categories",
+							onSelect: () => setOpenTiers([]),
+						},
+						{
+							id: "cl-page-trash",
+							label: "Open Trash & History",
+							icon: <ArchiveRestore className="h-3.5 w-3.5" />,
+							onSelect: () => shell.navigate("trash-history"),
+						},
+					],
+					{ ariaLabel: "Cleaner page menu", includeGlobal: true },
+				)
+			}
+			className="space-y-4"
+		>
 			{/* Sticky Rollup Summary Header */}
 			<PanelCard
 				scanning={probing}
@@ -362,7 +558,43 @@ export function CleanerPanel() {
 								value={tier}
 								className="rounded-[var(--radius-card)] border border-[var(--border-subtle)] bg-[var(--surface-panel)] px-4"
 							>
-								<AccordionTrigger>
+								<AccordionTrigger
+									onContextMenu={(e) => {
+										const isOpen = openTiers.includes(tier);
+										openContextMenu(
+											e,
+											[
+												{
+													id: `cl-tier-toggle-${tier}`,
+													label: isOpen
+														? "Collapse Category"
+														: "Expand Category",
+													onSelect: () =>
+														setOpenTiers((prev) =>
+															isOpen
+																? prev.filter((t) => t !== tier)
+																: [...prev, tier],
+														),
+												},
+												{
+													id: `cl-tier-select-all-${tier}`,
+													label: "Select All in Category",
+													icon: <CheckSquare className="h-3.5 w-3.5" />,
+													disabled: tierItems.length === 0,
+													onSelect: () => setTierSelection(tier, true),
+												},
+												{
+													id: `cl-tier-clear-${tier}`,
+													label: "Deselect All in Category",
+													icon: <Square className="h-3.5 w-3.5" />,
+													disabled: tierItems.length === 0,
+													onSelect: () => setTierSelection(tier, false),
+												},
+											],
+											{ ariaLabel: `${meta.label} category actions` },
+										);
+									}}
+								>
 									<div className="flex min-w-0 flex-wrap items-center gap-x-2.5 gap-y-0.5 pr-3">
 										<StatusIndicator tone={meta.tone} className="font-semibold">
 											{meta.label}
@@ -451,7 +683,7 @@ export function CleanerPanel() {
 					/>
 
 					{exdevConfirmRequired && (
-						<div className="rounded-[var(--radius-control)] border border-[var(--signal-warn)]/50 bg-[var(--signal-warn-soft)] p-3 text-xs">
+						<div className="rounded-[var(--radius-control)] border border-[var(--signal-warn)]/50 bg-[var(--signal-warn-soft)] p-3 text-xs select-text">
 							<strong>Moving Over 1 GB Across Drives:</strong> Old Downloads
 							(&gt;1 GB) are on a different drive/partition than Prune Trash and
 							will be copied safely before removal. Click &ldquo;Confirm Large
@@ -464,7 +696,7 @@ export function CleanerPanel() {
 							<div className="font-semibold text-[var(--signal-danger)]">
 								Permanent Deletion Confirmation
 							</div>
-							<p className="text-xs text-[var(--ink-primary)]">
+							<p className="text-xs text-[var(--ink-primary)] select-text">
 								Type <code className="font-mono font-bold">PURGE</code> below to
 								permanently delete the selected Trash items. This cannot be
 								undone.

@@ -129,7 +129,7 @@ function syncTray(): void {
 	if (!activeTray) {
 		activeTray = new Tray({
 			title: "Prune",
-			image: "views://mainview/icons/prune-32x32.png",
+			image: "views://mainview/icons/icon-32.png",
 		});
 		activeTray.on("tray-clicked", (ev: unknown) => {
 			const action = (ev as { data?: { action?: string } })?.data?.action;

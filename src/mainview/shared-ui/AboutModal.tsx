@@ -29,11 +29,11 @@ export function AboutModal({
 			description="Fast, safe Linux system maintenance app."
 			maxWidthClass="max-w-lg"
 		>
-			<div className="space-y-4 text-xs">
+			<div className="space-y-4 text-xs select-text">
 				<div className="flex items-start gap-3.5 rounded-[var(--radius-card)] border border-[var(--border-subtle)] bg-[var(--surface-recessed)] p-3.5">
 					<div className="flex h-12 w-12 shrink-0 items-center justify-center rounded-xl border border-[var(--border-default)] bg-[var(--surface-panel)] p-1.5">
 						<img
-							src="/icons/prune-192x192.png"
+							src="/icons/icon-192.png"
 							alt="Prune"
 							className="h-full w-full rounded-lg object-contain"
 						/>

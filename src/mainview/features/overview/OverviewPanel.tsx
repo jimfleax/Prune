@@ -4,13 +4,18 @@ import {
 	ArrowUpRight,
 	Check,
 	Circle,
+	Copy,
 	Layers,
 	Loader2,
 	type LucideIcon,
 	Minus,
 	Monitor,
+	PanelRight,
+	RefreshCw,
+	ScanSearch,
 	Terminal,
 	X,
+	Zap,
 } from "lucide-react";
 import { AnimatePresence, motion } from "motion/react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
@@ -29,8 +34,9 @@ import {
 	subscribeOneTapProgress,
 } from "../../rpc-client";
 import { type NavTabId, useAppShell } from "../../shared-ui/AppContext";
+import { useContextMenu } from "../../shared-ui/ContextMenu";
 import { formatBytes, formatTimestamp } from "../../shared-ui/format";
-import { NAV_ICON_BY_ID } from "../../shared-ui/nav-items";
+import { NAV_ICON_BY_ID, TAB_TITLES } from "../../shared-ui/nav-items";
 import {
 	Button,
 	PrecisionTag,
@@ -186,6 +192,7 @@ function formatOneTapSummaryHeadline(report: OneTapOptimizeReport): string {
 
 export function OverviewPanel() {
 	const shell = useAppShell();
+	const { openContextMenu } = useContextMenu();
 	const reduced = useReducedMotionPreference();
 	const panelDurationSec = useTokenDurationSec("--duration-panel", 0.22);
 	const [summary, setSummary] = useState<OverviewSummary | null>(null);
@@ -568,7 +575,69 @@ export function OverviewPanel() {
 	}, [activeOneTapJob?.id, oneTapReport, shell.jobLogsById]);
 
 	return (
-		<div className="flex min-h-full flex-1 flex-col">
+		// biome-ignore lint/a11y/noStaticElementInteractions: overview page exposes page-level optimization and scan context menu
+		<div
+			onContextMenu={(e) =>
+				openContextMenu(
+					e,
+					[
+						...(optimizePhase === "idle" && !activeOneTapJob
+							? [
+									{
+										id: "ov-page-optimize",
+										label: "Start One-Tap Optimization",
+										icon: <Zap className="h-3.5 w-3.5" />,
+										tone: "accent" as const,
+										onSelect: handleOptimizeClick,
+									},
+								]
+							: optimizePhase === "completing"
+								? [
+										{
+											id: "ov-page-dismiss",
+											label: "Dismiss Optimization Summary",
+											icon: <Check className="h-3.5 w-3.5" />,
+											onSelect: handleDismissCompleting,
+										},
+									]
+								: activeOneTapJob
+									? [
+											{
+												id: "ov-page-cancel",
+												label: isCommitGuarded
+													? "Protected Commit Active"
+													: "Cancel Optimization",
+												icon: <X className="h-3.5 w-3.5" />,
+												tone: "danger" as const,
+												disabled: isCommitGuarded || isCancelling,
+												onSelect: handleCancelOneTap,
+											},
+										]
+									: []),
+						{
+							id: "ov-page-smart-scan",
+							label: smartScanActive
+								? "Smart Scan Running..."
+								: "Run Smart Scan",
+							icon: <ScanSearch className="h-3.5 w-3.5" />,
+							disabled: smartScanActive,
+							onSelect: handleRunSmartScan,
+						},
+						{
+							id: "ov-page-refresh",
+							label: "Refresh Overview Data",
+							icon: <RefreshCw className="h-3.5 w-3.5" />,
+							onSelect: () => void loadOverviewData(),
+						},
+					],
+					{
+						ariaLabel: "Overview page menu",
+						includeGlobal: true,
+					},
+				)
+			}
+			className="flex min-h-full flex-1 flex-col"
+		>
 			{/* Top Welcome Header */}
 			<motion.section
 				ref={headerSectionRef}
@@ -657,6 +726,62 @@ export function OverviewPanel() {
 								progressPct={displayedPct}
 								onClick={handleOptimizeClick}
 								onChargePulse={handleChargePulse}
+								onContextMenu={(e) =>
+									openContextMenu(
+										e,
+										[
+											...(optimizePhase === "idle" && !activeOneTapJob
+												? [
+														{
+															id: "ov-btn-start",
+															label: "Start One-Tap Optimization",
+															icon: <Zap className="h-3.5 w-3.5" />,
+															tone: "accent" as const,
+															onSelect: handleOptimizeClick,
+														},
+													]
+												: optimizePhase === "completing"
+													? [
+															{
+																id: "ov-btn-dismiss",
+																label: "Done (Return to Overview)",
+																icon: <Check className="h-3.5 w-3.5" />,
+																onSelect: handleDismissCompleting,
+															},
+														]
+													: activeOneTapJob
+														? [
+																{
+																	id: "ov-btn-cancel",
+																	label: isCommitGuarded
+																		? "Protected (Cannot Cancel)"
+																		: "Cancel Optimization",
+																	icon: <X className="h-3.5 w-3.5" />,
+																	tone: "danger" as const,
+																	disabled: isCommitGuarded || isCancelling,
+																	onSelect: handleCancelOneTap,
+																},
+															]
+														: []),
+											{
+												id: "ov-btn-scan",
+												label: "Run Smart Scan (Read-Only)",
+												icon: <ScanSearch className="h-3.5 w-3.5" />,
+												disabled: smartScanActive,
+												onSelect: handleRunSmartScan,
+											},
+											{
+												id: "ov-btn-inspector",
+												label: shell.inspectorOpen
+													? "Hide Details & Logs"
+													: "Show Details & Logs",
+												icon: <PanelRight className="h-3.5 w-3.5" />,
+												onSelect: shell.toggleInspector,
+											},
+										],
+										{ ariaLabel: "One-tap optimization menu" },
+									)
+								}
 							/>
 
 							<AnimatePresence>
@@ -818,6 +943,43 @@ export function OverviewPanel() {
 													onClick={() =>
 														card.targetTab && shell.navigate(card.targetTab)
 													}
+													onContextMenu={(e) => {
+														const targetTab = card.targetTab;
+														openContextMenu(
+															e,
+															[
+																...(targetTab
+																	? [
+																			{
+																				id: `ov-card-open-${card.id}`,
+																				label: `Open ${TAB_TITLES[targetTab]}`,
+																				icon: <Icon className="h-3.5 w-3.5" />,
+																				onSelect: () =>
+																					shell.navigate(targetTab),
+																			},
+																		]
+																	: []),
+																{
+																	id: `ov-card-copy-${card.id}`,
+																	label: "Copy Metric Details",
+																	icon: <Copy className="h-3.5 w-3.5" />,
+																	onSelect: () => {
+																		void navigator.clipboard?.writeText(
+																			`${card.label}: ${card.value} (${card.meta})`,
+																		);
+																	},
+																},
+																{
+																	id: `ov-card-scan-${card.id}`,
+																	label: "Run Smart Scan",
+																	icon: <ScanSearch className="h-3.5 w-3.5" />,
+																	disabled: smartScanActive,
+																	onSelect: handleRunSmartScan,
+																},
+															],
+															{ ariaLabel: `${card.label} actions` },
+														);
+													}}
 													className="group flex min-h-[112px] cursor-pointer flex-col justify-between rounded-[16px] px-6 py-5 text-left text-[var(--ink-primary)] transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--border-focus)]"
 												>
 													<motion.div
@@ -898,6 +1060,45 @@ export function OverviewPanel() {
 															key={action.id}
 															type="button"
 															onClick={() => shell.navigate(action.targetTab)}
+															onContextMenu={(e) =>
+																openContextMenu(
+																	e,
+																	[
+																		{
+																			id: `ov-act-open-${action.id}`,
+																			label: `Open ${TAB_TITLES[action.targetTab]}`,
+																			icon: <Icon className="h-3.5 w-3.5" />,
+																			onSelect: () =>
+																				shell.navigate(action.targetTab),
+																		},
+																		{
+																			id: `ov-act-copy-${action.id}`,
+																			label: "Copy Recommendation",
+																			icon: <Copy className="h-3.5 w-3.5" />,
+																			onSelect: () => {
+																				void navigator.clipboard?.writeText(
+																					`${action.title} — ${action.description} (${action.badgeText})`,
+																				);
+																			},
+																		},
+																		...(optimizePhase === "idle" &&
+																		!activeOneTapJob
+																			? [
+																					{
+																						id: `ov-act-opt-${action.id}`,
+																						label: "Start One-Tap Optimization",
+																						icon: (
+																							<Zap className="h-3.5 w-3.5" />
+																						),
+																						tone: "accent" as const,
+																						onSelect: handleOptimizeClick,
+																					},
+																				]
+																			: []),
+																	],
+																	{ ariaLabel: `${action.title} actions` },
+																)
+															}
 															initial={{ opacity: 0, x: 8 }}
 															animate={{ opacity: 1, x: 0 }}
 															transition={{

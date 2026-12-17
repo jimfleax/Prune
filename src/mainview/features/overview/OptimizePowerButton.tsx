@@ -16,6 +16,7 @@ export interface OptimizePowerButtonProps {
 	progressPct?: number;
 	onClick: () => void;
 	onChargePulse?: () => void;
+	onContextMenu?: (e: React.MouseEvent<HTMLButtonElement>) => void;
 }
 
 /** Exact Lucide `zap` path (`24x24` viewBox) for crisp outline + masked fill states. */
@@ -54,6 +55,7 @@ export function OptimizePowerButton({
 	progressPct = 0,
 	onClick,
 	onChargePulse,
+	onContextMenu,
 }: OptimizePowerButtonProps) {
 	const reduced = useReducedMotionPreference();
 	const [hovered, setHovered] = useState(false);
@@ -135,6 +137,7 @@ export function OptimizePowerButton({
 						aria-label={tooltipLabel}
 						aria-busy={isScanning || isOptimizing}
 						onClick={onClick}
+						onContextMenu={onContextMenu}
 						onHoverStart={() => setHovered(true)}
 						onHoverEnd={() => setHovered(false)}
 						whileTap={

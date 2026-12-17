@@ -1,4 +1,13 @@
-import { AlertTriangle, Fan, Pause, Play, Thermometer } from "lucide-react";
+import {
+	AlertTriangle,
+	Copy,
+	Fan,
+	Info,
+	Pause,
+	Play,
+	RefreshCw,
+	Thermometer,
+} from "lucide-react";
 import { useCallback, useEffect, useState } from "react";
 import {
 	Area,
@@ -14,6 +23,7 @@ import {
 import type { TelemetrySnapshot } from "#shared/schemas/telemetry.ts";
 import { rpc, subscribeTelemetry } from "../../rpc-client";
 import { useAppShell } from "../../shared-ui/AppContext";
+import { useContextMenu } from "../../shared-ui/ContextMenu";
 import {
 	formatBps,
 	formatBytes,
@@ -51,6 +61,7 @@ function formatClock(ts: number, win: TimeWindow): string {
 
 export function TelemetryPanel() {
 	const shell = useAppShell();
+	const { openContextMenu } = useContextMenu();
 	const [windowRange, setWindowRange] = useState<TimeWindow>("5m");
 	const [paused, setPaused] = useState(false);
 	const [history, setHistory] = useState<TelemetrySnapshot[]>([]);
@@ -129,8 +140,66 @@ export function TelemetryPanel() {
 
 	const TelemetryIcon = NAV_ICON_BY_ID.telemetry;
 
+	const CleanerIcon = NAV_ICON_BY_ID.cleaner;
+
+	const copyText = (text: string) => {
+		void navigator.clipboard?.writeText(text).catch(() => {});
+	};
+
 	return (
-		<div className="space-y-4">
+		// biome-ignore lint/a11y/noStaticElementInteractions: system monitor page exposes sampling and time window context menu
+		<div
+			onContextMenu={(e) =>
+				openContextMenu(
+					e,
+					[
+						{
+							id: "tel-page-pause",
+							label: paused
+								? "Resume Live Monitoring"
+								: "Pause Live Monitoring",
+							icon: paused ? (
+								<Play className="h-3.5 w-3.5" />
+							) : (
+								<Pause className="h-3.5 w-3.5" />
+							),
+							onSelect: () => setPaused((p) => !p),
+						},
+						{
+							id: "tel-page-reload-history",
+							label: `Reload ${windowRange} History`,
+							icon: <RefreshCw className="h-3.5 w-3.5" />,
+							onSelect: () => void loadHistory(windowRange),
+						},
+						{ type: "separator", id: "tel-page-sep-win" },
+						...WINDOWS.map((w) => ({
+							id: `tel-page-win-${w}`,
+							label: `Time Window: ${w}`,
+							checked: windowRange === w,
+							onSelect: () => setWindowRange(w),
+						})),
+						{ type: "separator", id: "tel-page-sep-tab" },
+						{
+							id: "tel-page-tab-proc",
+							label: "Show Running Processes",
+							checked: bottomTab === "processes",
+							onSelect: () => setBottomTab("processes"),
+						},
+						{
+							id: "tel-page-tab-sysd",
+							label: "Show Background Services",
+							checked: bottomTab === "systemd",
+							onSelect: () => setBottomTab("systemd"),
+						},
+					],
+					{
+						ariaLabel: "System Monitor page menu",
+						includeGlobal: true,
+					},
+				)
+			}
+			className="space-y-4"
+		>
 			{/* Window Switcher + Live Pause */}
 			<PanelCard className="flex flex-wrap items-center justify-between gap-3 py-3">
 				<div className="flex items-center gap-2.5">
@@ -175,7 +244,38 @@ export function TelemetryPanel() {
 			{/* Responsive Bento Grid */}
 			<div className="grid grid-cols-1 gap-3.5 lg:grid-cols-2">
 				{/* CPU & Per-Core */}
-				<PanelCard className="space-y-2">
+				<PanelCard
+					onContextMenu={(e) =>
+						openContextMenu(
+							e,
+							[
+								{
+									id: "tel-cpu-copy",
+									label: "Copy CPU Metrics",
+									icon: <Copy className="h-3.5 w-3.5" />,
+									onSelect: () =>
+										copyText(
+											`CPU: ${(latest?.cpuPct ?? 0).toFixed(1)}% · Load avg: ${latest?.loadAvg.map((v) => v.toFixed(2)).join(" ") ?? "—"}`,
+										),
+								},
+								{
+									id: "tel-cpu-pause",
+									label: paused
+										? "Resume Live Monitoring"
+										: "Pause Live Monitoring",
+									icon: paused ? (
+										<Play className="h-3.5 w-3.5" />
+									) : (
+										<Pause className="h-3.5 w-3.5" />
+									),
+									onSelect: () => setPaused((p) => !p),
+								},
+							],
+							{ ariaLabel: "CPU metrics menu" },
+						)
+					}
+					className="space-y-2"
+				>
 					<div className="flex items-center justify-between text-xs">
 						<span className="font-medium text-[var(--ink-primary)]">
 							Processor (CPU)
@@ -268,7 +368,38 @@ export function TelemetryPanel() {
 				</PanelCard>
 
 				{/* RAM, Swap & PSI */}
-				<PanelCard className="space-y-3">
+				<PanelCard
+					onContextMenu={(e) =>
+						openContextMenu(
+							e,
+							[
+								{
+									id: "tel-mem-copy",
+									label: "Copy Memory & Swap Metrics",
+									icon: <Copy className="h-3.5 w-3.5" />,
+									onSelect: () =>
+										copyText(
+											`RAM: ${formatBytes(latest?.memUsedBytes ?? 0)} / ${formatBytes(latest?.memTotalBytes ?? 0)} (${memUsedPct.toFixed(0)}%) · Swap: ${formatBytes(latest?.swapUsedBytes ?? 0)} / ${formatBytes(latest?.swapTotalBytes ?? 0)} (${swapUsedPct.toFixed(0)}%)`,
+										),
+								},
+								{
+									id: "tel-mem-pause",
+									label: paused
+										? "Resume Live Monitoring"
+										: "Pause Live Monitoring",
+									icon: paused ? (
+										<Play className="h-3.5 w-3.5" />
+									) : (
+										<Pause className="h-3.5 w-3.5" />
+									),
+									onSelect: () => setPaused((p) => !p),
+								},
+							],
+							{ ariaLabel: "Memory metrics menu" },
+						)
+					}
+					className="space-y-3"
+				>
 					<div className="flex items-center justify-between text-xs">
 						<span className="font-medium text-[var(--ink-primary)]">
 							Memory, Swap &amp; System Load
@@ -337,7 +468,38 @@ export function TelemetryPanel() {
 				</PanelCard>
 
 				{/* Disk I/O & Net Rx/Tx */}
-				<PanelCard className="space-y-2">
+				<PanelCard
+					onContextMenu={(e) =>
+						openContextMenu(
+							e,
+							[
+								{
+									id: "tel-io-copy",
+									label: "Copy Disk & Network Rates",
+									icon: <Copy className="h-3.5 w-3.5" />,
+									onSelect: () =>
+										copyText(
+											`Disk Read: ${formatBps(latest?.diskReadBps ?? 0)} · Write: ${formatBps(latest?.diskWriteBps ?? 0)} · Net Down: ${formatBps(latest?.netRxBps ?? 0)}`,
+										),
+								},
+								{
+									id: "tel-io-pause",
+									label: paused
+										? "Resume Live Monitoring"
+										: "Pause Live Monitoring",
+									icon: paused ? (
+										<Play className="h-3.5 w-3.5" />
+									) : (
+										<Pause className="h-3.5 w-3.5" />
+									),
+									onSelect: () => setPaused((p) => !p),
+								},
+							],
+							{ ariaLabel: "Disk and network metrics menu" },
+						)
+					}
+					className="space-y-2"
+				>
 					<div className="flex flex-wrap items-center justify-between gap-2 text-xs">
 						<span className="font-medium text-[var(--ink-primary)]">
 							Disk &amp; Network Activity (KB/s)
@@ -413,7 +575,36 @@ export function TelemetryPanel() {
 				</PanelCard>
 
 				{/* hwmon Thermals & Fans Strip */}
-				<PanelCard className="flex flex-col justify-between space-y-3">
+				<PanelCard
+					onContextMenu={(e) =>
+						openContextMenu(
+							e,
+							[
+								{
+									id: "tel-therm-copy",
+									label: "Copy Temperature & Fan Info",
+									icon: <Copy className="h-3.5 w-3.5" />,
+									onSelect: () => {
+										const fans = (latest?.fans ?? [])
+											.map((f) => `${f.label}: ${f.rpm} RPM`)
+											.join(", ");
+										copyText(
+											`Peak Temp: ${tempC}°C · Journal: ${formatBytes(latest?.journalUsageBytes ?? 0)}${fans ? ` · Fans: ${fans}` : ""}`,
+										);
+									},
+								},
+								{
+									id: "tel-therm-cleaner",
+									label: "Clean Up System Logs in Cleaner",
+									icon: <CleanerIcon className="h-3.5 w-3.5" />,
+									onSelect: () => shell.navigate("cleaner"),
+								},
+							],
+							{ ariaLabel: "Thermals and fans menu" },
+						)
+					}
+					className="flex flex-col justify-between space-y-3"
+				>
 					<div className="flex items-center justify-between text-xs">
 						<span className="font-medium text-[var(--ink-primary)]">
 							Temperatures &amp; Fans
@@ -517,12 +708,49 @@ export function TelemetryPanel() {
 									latest?.topProcesses.map((p) => (
 										<tr
 											key={p.pid}
-											className="prune-row border-b border-[var(--border-subtle)]/60"
+											onContextMenu={(e) =>
+												openContextMenu(
+													e,
+													[
+														{
+															id: `tel-proc-inspect-${p.pid}`,
+															label: `Inspect ${p.name}`,
+															icon: <Info className="h-3.5 w-3.5" />,
+															onSelect: () =>
+																shell.inspectTarget({
+																	title: `${p.name} (PID ${p.pid})`,
+																	subtitle: `CPU ${p.cpuPct.toFixed(1)}% · Mem ${(p.memPct ?? 0).toFixed(1)}% · RSS ${formatBytes(p.rssBytes)}`,
+																	inspector: {
+																		paths: [`/proc/${p.pid}`],
+																		timestamp: Date.now(),
+																	},
+																}),
+														},
+														{
+															id: `tel-proc-copy-${p.pid}`,
+															label: "Copy Process & PID",
+															icon: <Copy className="h-3.5 w-3.5" />,
+															onSelect: () =>
+																copyText(`${p.name} (PID ${p.pid})`),
+														},
+														{
+															id: `tel-proc-pid-${p.pid}`,
+															label: `Copy PID (${p.pid})`,
+															icon: <Copy className="h-3.5 w-3.5" />,
+															onSelect: () => copyText(String(p.pid)),
+														},
+													],
+													{ ariaLabel: `${p.name} process actions` },
+												)
+											}
+											className="prune-row border-b border-[var(--border-subtle)]/60 hover:bg-[var(--surface-hover)]"
 										>
-											<td className="py-1.5 pr-3 font-mono text-[var(--ink-muted)]">
+											<td className="py-1.5 pr-3 font-mono text-[var(--ink-muted)] select-text">
 												{p.pid}
 											</td>
-											<td className="py-1.5 pr-3 font-medium">{p.name}</td>
+											<td className="py-1.5 pr-3 font-medium select-text">
+												{p.name}
+											</td>
 											<td className="py-1.5 pr-3 text-right font-mono">
 												{p.cpuPct.toFixed(1)}%
 											</td>
@@ -560,14 +788,47 @@ export function TelemetryPanel() {
 										{latest?.failedUnits.length} failed
 									</Badge>
 									{latest?.failedUnits.map((unit) => (
-										<StatusIndicator
+										// biome-ignore lint/a11y/noStaticElementInteractions: failed unit badge exposes copy/inspect menu
+										<span
 											key={unit}
-											tone="danger"
-											icon={<AlertTriangle />}
-											textClassName="font-mono"
+											onContextMenu={(e) =>
+												openContextMenu(
+													e,
+													[
+														{
+															id: `tel-fail-inspect-${unit}`,
+															label: "Inspect Failed Service",
+															icon: <Info className="h-3.5 w-3.5" />,
+															onSelect: () =>
+																shell.inspectTarget({
+																	title: unit,
+																	subtitle: "Failed systemd unit",
+																	riskBadge: "Failed",
+																	inspector: {
+																		argv: ["systemctl", "status", unit],
+																		timestamp: Date.now(),
+																	},
+																}),
+														},
+														{
+															id: `tel-fail-copy-${unit}`,
+															label: "Copy Unit Name",
+															icon: <Copy className="h-3.5 w-3.5" />,
+															onSelect: () => copyText(unit),
+														},
+													],
+													{ ariaLabel: `${unit} service actions` },
+												)
+											}
 										>
-											{unit}
-										</StatusIndicator>
+											<StatusIndicator
+												tone="danger"
+												icon={<AlertTriangle />}
+												textClassName="font-mono select-text"
+											>
+												{unit}
+											</StatusIndicator>
+										</span>
 									))}
 								</>
 							)}
@@ -581,8 +842,40 @@ export function TelemetryPanel() {
 								{latest?.slowUnits?.map((u) => {
 									const maxMs = Math.max(1, latest.slowUnits?.[0]?.ms ?? u.ms);
 									return (
-										<div key={u.unit} className="space-y-0.5 tabular">
-											<div className="flex justify-between font-mono text-xs">
+										// biome-ignore lint/a11y/noStaticElementInteractions: slow unit bar exposes copy/inspect menu
+										<div
+											key={u.unit}
+											onContextMenu={(e) =>
+												openContextMenu(
+													e,
+													[
+														{
+															id: `tel-slow-inspect-${u.unit}`,
+															label: "Inspect Startup Service",
+															icon: <Info className="h-3.5 w-3.5" />,
+															onSelect: () =>
+																shell.inspectTarget({
+																	title: u.unit,
+																	subtitle: `Startup time: ${formatDurationMs(u.ms)}`,
+																	inspector: {
+																		argv: ["systemd-analyze", "blame"],
+																		timestamp: Date.now(),
+																	},
+																}),
+														},
+														{
+															id: `tel-slow-copy-${u.unit}`,
+															label: "Copy Unit Name",
+															icon: <Copy className="h-3.5 w-3.5" />,
+															onSelect: () => copyText(u.unit),
+														},
+													],
+													{ ariaLabel: `${u.unit} startup actions` },
+												)
+											}
+											className="space-y-0.5 tabular"
+										>
+											<div className="flex justify-between font-mono text-xs select-text">
 												<span>{u.unit}</span>
 												<span className="text-[var(--ink-muted)]">
 													{formatDurationMs(u.ms)}

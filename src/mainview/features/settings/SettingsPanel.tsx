@@ -1,4 +1,13 @@
-import { Database, Download, Moon, Palette, Shield, Sun } from "lucide-react";
+import {
+	Copy,
+	Database,
+	Download,
+	Moon,
+	Palette,
+	RefreshCw,
+	Shield,
+	Sun,
+} from "lucide-react";
 import { useCallback, useEffect, useState } from "react";
 import type {
 	DatabaseMaintenanceStats,
@@ -6,6 +15,7 @@ import type {
 } from "#shared/schemas/system.ts";
 import { rpc } from "../../rpc-client";
 import { useAppShell } from "../../shared-ui/AppContext";
+import { useContextMenu } from "../../shared-ui/ContextMenu";
 import { formatBytes } from "../../shared-ui/format";
 import { NAV_ICON_BY_ID } from "../../shared-ui/nav-items";
 import {
@@ -44,6 +54,7 @@ const TAB_ICONS: Record<SettingsTabId, React.ReactNode> = {
 
 export function SettingsPanel() {
 	const shell = useAppShell();
+	const { openContextMenu } = useContextMenu();
 	const s = shell.settings;
 	const [activeTab, setActiveTab] = useState<SettingsTabId>("appearance");
 	const [dbStats, setDbStats] = useState<DatabaseMaintenanceStats | null>(null);
@@ -99,7 +110,90 @@ export function SettingsPanel() {
 	});
 
 	return (
-		<div className="mx-auto max-w-3xl space-y-5">
+		// biome-ignore lint/a11y/noStaticElementInteractions: settings page exposes category, theme, density, and diagnostics context menu
+		<div
+			onContextMenu={(e) =>
+				openContextMenu(
+					e,
+					[
+						...SETTINGS_TABS.map((tab) => ({
+							id: `set-tab-${tab.id}`,
+							label: `Section: ${tab.label}`,
+							icon: TAB_ICONS[tab.id],
+							checked: activeTab === tab.id,
+							onSelect: () => setActiveTab(tab.id),
+						})),
+						{ type: "separator", id: "set-sep-theme" },
+						{
+							id: "set-theme-toggle",
+							label:
+								s.theme === "dark"
+									? "Switch to Light Theme"
+									: "Switch to Dark Theme",
+							icon:
+								s.theme === "dark" ? (
+									<Sun className="h-3.5 w-3.5" />
+								) : (
+									<Moon className="h-3.5 w-3.5" />
+								),
+							onSelect: () =>
+								void shell.updateSettings({
+									theme: s.theme === "dark" ? "light" : "dark",
+								}),
+						},
+						{
+							id: "set-density-toggle",
+							label:
+								s.density === "comfortable"
+									? "Row Spacing: Switch to Compact"
+									: "Row Spacing: Switch to Comfortable",
+							onSelect: () =>
+								void shell.updateSettings({
+									density:
+										s.density === "comfortable" ? "compact" : "comfortable",
+								}),
+						},
+						{ type: "separator", id: "set-sep-data" },
+						{
+							id: "set-refresh-db",
+							label: "Refresh Database Stats",
+							icon: <RefreshCw className="h-3.5 w-3.5" />,
+							onSelect: () => void loadDbStats(),
+						},
+						{
+							id: "set-compact-db",
+							label: dbUi.compactAction.label,
+							icon: <Database className="h-3.5 w-3.5" />,
+							disabled: dbUi.compactAction.disabled,
+							onSelect: () => void handleCompact(),
+						},
+						{
+							id: "set-export-diag",
+							label: dbUi.exportAction.label,
+							icon: <Download className="h-3.5 w-3.5" />,
+							disabled: dbUi.exportAction.disabled,
+							onSelect: () => void handleExportDiagnostics(),
+						},
+						...(exportResult
+							? [
+									{
+										id: "set-copy-diag-path",
+										label: "Copy Diagnostics Export Path",
+										icon: <Copy className="h-3.5 w-3.5" />,
+										onSelect: () => {
+											void navigator.clipboard?.writeText(
+												exportResult.exportPath,
+											);
+										},
+									},
+								]
+							: []),
+					],
+					{ ariaLabel: "Settings page menu", includeGlobal: true },
+				)
+			}
+			className="mx-auto max-w-3xl space-y-5"
+		>
 			{/* Page Header + Category Tab Strip */}
 			<Tabs
 				value={activeTab}
@@ -345,7 +439,7 @@ export function SettingsPanel() {
 								</div>
 							) : dbUi.status === "error" ? (
 								<div className="flex flex-wrap items-center justify-between gap-2 rounded-[var(--radius-control)] border border-[var(--signal-danger)]/40 bg-[var(--signal-danger-soft)] p-3 text-xs text-[var(--ink-primary)]">
-									<span>
+									<span className="select-text">
 										Unable to load database stats: {dbUi.errorMessage}
 									</span>
 									<Button
@@ -383,7 +477,7 @@ export function SettingsPanel() {
 							</div>
 
 							{exportResult && (
-								<div className="rounded-[var(--radius-control)] border border-[var(--signal-ok)]/40 bg-[var(--signal-ok-soft)] p-3 text-xs leading-relaxed text-[var(--ink-primary)]">
+								<div className="rounded-[var(--radius-control)] border border-[var(--signal-ok)]/40 bg-[var(--signal-ok-soft)] p-3 text-xs leading-relaxed text-[var(--ink-primary)] select-text">
 									Diagnostics report saved (
 									{formatBytes(exportResult.bytesWritten)}) to{" "}
 									<code className="font-mono break-all">

@@ -1,10 +1,11 @@
-import { Info, Layers, Terminal, X } from "lucide-react";
+import { Copy, Info, Layers, Terminal, X } from "lucide-react";
 import type {
 	JobLogEntry,
 	JobRecord,
 	SystemCapabilities,
 } from "#shared/schemas/system.ts";
 import type { InspectorTarget } from "./AppContext";
+import { useContextMenu } from "./ContextMenu";
 import {
 	formatAccountingBasis,
 	formatJobKind,
@@ -32,13 +33,80 @@ export function TechnicalInspector({
 	jobLogsById: Record<string, JobLogEntry[]>;
 	onClose: () => void;
 }) {
+	const { openContextMenu } = useContextMenu();
 	const activeJob = target?.inspector.jobId
 		? jobs.find((j) => j.id === target.inspector.jobId)
 		: jobs[0];
 	const logs = activeJob ? (jobLogsById[activeJob.id] ?? []) : [];
 
+	const copyText = (text: string) => {
+		void navigator.clipboard?.writeText(text).catch(() => {});
+	};
+
+	const handleInspectorContextMenu = (e: React.MouseEvent<HTMLElement>) => {
+		const targetPaths = target?.inspector.paths ?? [];
+		const argv =
+			target?.inspector.argv && target.inspector.argv.length > 0
+				? target.inspector.argv
+				: (activeJob?.argvPreview ?? []);
+		openContextMenu(
+			e,
+			[
+				...(targetPaths.length > 0
+					? [
+							{
+								id: "insp-copy-paths",
+								label: `Copy Paths (${targetPaths.length})`,
+								icon: <Copy className="h-3.5 w-3.5" />,
+								onSelect: () => copyText(targetPaths.join("\n")),
+							},
+						]
+					: []),
+				...(argv.length > 0
+					? [
+							{
+								id: "insp-copy-argv",
+								label: "Copy Exact Command",
+								icon: <Terminal className="h-3.5 w-3.5" />,
+								onSelect: () => copyText(argv.join(" ")),
+							},
+						]
+					: []),
+				...(logs.length > 0
+					? [
+							{
+								id: "insp-copy-logs",
+								label: "Copy Recent Task Logs",
+								icon: <Copy className="h-3.5 w-3.5" />,
+								onSelect: () =>
+									copyText(
+										logs
+											.slice(-50)
+											.map((l) => `[${l.stream}] ${l.line}`)
+											.join("\n"),
+									),
+							},
+						]
+					: []),
+				{
+					id: "insp-close",
+					label: "Close Details & Logs",
+					icon: <X className="h-3.5 w-3.5" />,
+					onSelect: onClose,
+				},
+			],
+			{
+				ariaLabel: "Details and logs menu",
+				includeGlobal: true,
+			},
+		);
+	};
+
 	return (
-		<aside className="flex w-72 shrink-0 flex-col border-l border-[var(--border-subtle)] bg-[var(--surface-panel)] lg:w-[var(--inspector-width)]">
+		<aside
+			onContextMenu={handleInspectorContextMenu}
+			className="flex w-72 shrink-0 flex-col border-l border-[var(--border-subtle)] bg-[var(--surface-panel)] lg:w-[var(--inspector-width)]"
+		>
 			<div className="flex h-[var(--topbar-height)] shrink-0 items-center justify-between border-b border-[var(--border-subtle)] px-4">
 				<div className="flex items-center gap-2">
 					<Terminal className="h-3.5 w-3.5 text-[var(--accent-prune)] stroke-[1.5]" />
@@ -62,7 +130,7 @@ export function TechnicalInspector({
 						<div className="space-y-3">
 							<div>
 								<div className="flex items-center justify-between gap-2">
-									<div className="font-semibold text-[var(--ink-primary)]">
+									<div className="font-semibold text-[var(--ink-primary)] select-text">
 										{target.title}
 									</div>
 									{target.riskBadge && (
@@ -72,7 +140,7 @@ export function TechnicalInspector({
 									)}
 								</div>
 								{target.subtitle && (
-									<p className="mt-1 text-xs text-[var(--ink-muted)]">
+									<p className="mt-1 text-xs text-[var(--ink-muted)] select-text">
 										{target.subtitle}
 									</p>
 								)}
@@ -89,7 +157,7 @@ export function TechnicalInspector({
 							</div>
 
 							{target.inspector.notes && (
-								<div className="rounded-[var(--radius-control)] border border-[var(--border-subtle)] bg-[var(--surface-recessed)] p-2.5 text-xs text-[var(--ink-muted)]">
+								<div className="rounded-[var(--radius-control)] border border-[var(--border-subtle)] bg-[var(--surface-recessed)] p-2.5 text-xs text-[var(--ink-muted)] select-text">
 									<div className="mb-1 flex items-center gap-1 font-medium text-[var(--ink-primary)]">
 										<Info className="h-3 w-3 text-[var(--signal-info)]" />
 										Notes
@@ -163,7 +231,7 @@ export function TechnicalInspector({
 							<Layers className="h-3 w-3" />
 							System Summary
 						</div>
-						<div className="rounded-[var(--radius-control)] border border-[var(--border-subtle)] bg-[var(--surface-recessed)] p-2.5 font-mono text-xs text-[var(--ink-muted)] space-y-1">
+						<div className="rounded-[var(--radius-control)] border border-[var(--border-subtle)] bg-[var(--surface-recessed)] p-2.5 font-mono text-xs text-[var(--ink-muted)] space-y-1 select-text">
 							<div>
 								OS: {capabilities?.distroName ?? "Detecting..."} (
 								{capabilities?.distroFamily ?? "unknown"})
