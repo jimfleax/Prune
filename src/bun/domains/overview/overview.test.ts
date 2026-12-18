@@ -1699,5 +1699,288 @@ describe("OverviewService", () => {
 			expect(saved?.freedBytes).toBeGreaterThan(0);
 			expect(saved?.noOp).toBe(false);
 		});
+
+		test("cancelling OneTapOptimize right after clean_safe_priv (journal_vacuum) invalidates cleaner preview & DB snapshot", async () => {
+			db.updateSettings({ privilegeLeaseTimeout: "after-task" });
+			const thumbDir = join(sandboxDir, "home", ".cache", "thumbnails");
+			mkdirSync(thumbDir, { recursive: true });
+			writeFileSync(join(thumbDir, "keep-me.png"), "thumb-bytes");
+
+			let upgraded = false;
+			const { transport } = createRecordingTransport((action) => {
+				if (action === "pkg_upgrade") {
+					upgraded = true;
+				}
+				return { ok: true, data: {} };
+			});
+
+			const runner: CommandRunner = {
+				hasBinary: (bin) => bin === "dnf5" || bin === "flatpak",
+				async run(argv) {
+					if (argv[0] === "dnf5" && argv[1] === "needs-restarting") {
+						return { exitCode: 0, stdout: "", stderr: "" };
+					}
+					if (argv[0] === "dnf5" && argv[1] === "check-upgrade") {
+						return upgraded
+							? { exitCode: 0, stdout: "", stderr: "" }
+							: {
+									exitCode: 100,
+									stdout: "bash.x86_64 5.2.37-1.fc44 updates\n",
+									stderr: "",
+								};
+					}
+					if (argv[0] === "flatpak" && argv[1] === "remote-ls") {
+						return { exitCode: 0, stdout: "", stderr: "" };
+					}
+					if (argv[0] === "journalctl" && argv[1] === "--disk-usage") {
+						return {
+							exitCode: 0,
+							stdout:
+								"Archived and active journals take up 128.0M in the file system.\n",
+							stderr: "",
+						};
+					}
+					return { exitCode: 1, stdout: "", stderr: "" };
+				},
+				async stream() {
+					return { exitCode: 1, stdout: "", stderr: "" };
+				},
+			};
+
+			const caps = createCaps({ hasJournalctl: true });
+			const priv = new PrivilegeSessionManager(bus, transport);
+			priv.configure({
+				helperInstalled: caps.hasHelperInstalled,
+				helperPath: caps.helperPath,
+				polkitAgentDetected: caps.hasPolkitAgent,
+				leaseTimeout: db.getSettings().privilegeLeaseTimeout,
+			});
+			const trashService = new TrashService(db, bus);
+			const cleaner = createCleanerSlice({
+				supervisor,
+				db,
+				runner,
+				privilegeSession: priv,
+				trashService,
+				getCapabilities: () => caps,
+				env: {
+					homeDir: join(sandboxDir, "home"),
+					xdgCacheHome: join(sandboxDir, "home", ".cache"),
+					xdgDataHome: join(sandboxDir, "home", ".local", "share"),
+					procRoot: join(sandboxDir, "empty-proc"),
+					coredumpDir: join(sandboxDir, "empty-core"),
+				},
+			});
+			const updates = new UpdatesService({
+				supervisor,
+				db,
+				runner,
+				privilegeSession: priv,
+				getCapabilities: () => caps,
+				env: {
+					sysPowerPath: join(sandboxDir, "empty-power"),
+					rebootRequiredPath: join(sandboxDir, "no-reboot-required"),
+				},
+			});
+			const ports = createStubPorts();
+			const overview = createOverviewSlice({
+				supervisor,
+				db,
+				bus,
+				privilegeSession: priv,
+				storage: ports.storage,
+				cleaner,
+				telemetry: ports.telemetry,
+				updates,
+				firmware: ports.firmware,
+				env: {
+					homeDir: join(sandboxDir, "home"),
+					measureDiskSpace: () => ({
+						freeBytes: 50 * GB,
+						totalBytes: 100 * GB,
+					}),
+					checkNetworkOnline: async () => true,
+				},
+			});
+
+			let capturedHash = "";
+			let cancelledTriggered = false;
+			bus.attachSink({
+				jobUpdated: () => {},
+				jobLogBatch: () => {},
+				storageTreeDelta: () => {},
+				telemetryTick: () => {},
+				privilegeStateChanged: () => {},
+				trashUpdated: () => {},
+				oneTapProgress: (r) => {
+					const privStep = r.steps.find((s) => s.id === "clean_safe_priv");
+					if (privStep?.status === "running" && !capturedHash) {
+						capturedHash = cleaner.getLatestPreview().previewHash;
+					}
+					if (privStep?.status === "succeeded" && !cancelledTriggered) {
+						cancelledTriggered = true;
+						void supervisor.cancelJob(r.jobId);
+					}
+				},
+			});
+
+			const job = overview.startOneTapOptimize(caps, { networkOnline: true });
+			const rec = await waitForJobTerminal(db, job.jobId);
+
+			expect(rec.status).toBe("cancelled");
+			expect(capturedHash).not.toBe("");
+			expect(cleaner.getLatestPreview()).toEqual({
+				items: [],
+				previewHash: "",
+			});
+			expect(db.countScanSnapshots("cleaner-preview", "system")).toBe(0);
+			let caught: unknown;
+			try {
+				cleaner.startApply(["thumbnails"], { expectedHash: capturedHash });
+			} catch (err) {
+				caught = err;
+			}
+			expect(caught).toBeInstanceOf(AppError);
+			expect((caught as AppError).code).toBe("PreviewDrifted");
+		});
+
+		test("cancelling OneTapOptimize right after clean_safe_unpriv (thumbnails) invalidates cleaner preview & DB snapshot", async () => {
+			db.updateSettings({ privilegeLeaseTimeout: "after-task" });
+			const thumbDir = join(sandboxDir, "home", ".cache", "thumbnails");
+			mkdirSync(thumbDir, { recursive: true });
+			const thumbFile = join(thumbDir, "sample-unpriv.png");
+			writeFileSync(thumbFile, "thumb-bytes");
+
+			let upgraded = false;
+			const { transport } = createRecordingTransport((action) => {
+				if (action === "pkg_upgrade") {
+					upgraded = true;
+				}
+				return { ok: true, data: {} };
+			});
+
+			const runner: CommandRunner = {
+				hasBinary: (bin) => bin === "dnf5" || bin === "flatpak",
+				async run(argv) {
+					if (argv[0] === "dnf5" && argv[1] === "needs-restarting") {
+						return { exitCode: 0, stdout: "", stderr: "" };
+					}
+					if (argv[0] === "dnf5" && argv[1] === "check-upgrade") {
+						return upgraded
+							? { exitCode: 0, stdout: "", stderr: "" }
+							: {
+									exitCode: 100,
+									stdout: "bash.x86_64 5.2.37-1.fc44 updates\n",
+									stderr: "",
+								};
+					}
+					if (argv[0] === "flatpak" && argv[1] === "remote-ls") {
+						return { exitCode: 0, stdout: "", stderr: "" };
+					}
+					return { exitCode: 1, stdout: "", stderr: "" };
+				},
+				async stream() {
+					return { exitCode: 1, stdout: "", stderr: "" };
+				},
+			};
+
+			const caps = createCaps({ hasJournalctl: false });
+			const priv = new PrivilegeSessionManager(bus, transport);
+			priv.configure({
+				helperInstalled: caps.hasHelperInstalled,
+				helperPath: caps.helperPath,
+				polkitAgentDetected: caps.hasPolkitAgent,
+				leaseTimeout: db.getSettings().privilegeLeaseTimeout,
+			});
+			const trashService = new TrashService(db, bus);
+			const cleaner = createCleanerSlice({
+				supervisor,
+				db,
+				runner,
+				privilegeSession: priv,
+				trashService,
+				getCapabilities: () => caps,
+				env: {
+					homeDir: join(sandboxDir, "home"),
+					xdgCacheHome: join(sandboxDir, "home", ".cache"),
+					xdgDataHome: join(sandboxDir, "home", ".local", "share"),
+					procRoot: join(sandboxDir, "empty-proc"),
+					coredumpDir: join(sandboxDir, "empty-core"),
+				},
+			});
+			const updates = new UpdatesService({
+				supervisor,
+				db,
+				runner,
+				privilegeSession: priv,
+				getCapabilities: () => caps,
+				env: {
+					sysPowerPath: join(sandboxDir, "empty-power"),
+					rebootRequiredPath: join(sandboxDir, "no-reboot-required"),
+				},
+			});
+			const ports = createStubPorts();
+			const overview = createOverviewSlice({
+				supervisor,
+				db,
+				bus,
+				privilegeSession: priv,
+				storage: ports.storage,
+				cleaner,
+				telemetry: ports.telemetry,
+				updates,
+				firmware: ports.firmware,
+				env: {
+					homeDir: join(sandboxDir, "home"),
+					measureDiskSpace: () => ({
+						freeBytes: 50 * GB,
+						totalBytes: 100 * GB,
+					}),
+					checkNetworkOnline: async () => true,
+				},
+			});
+
+			let capturedHash = "";
+			let cancelledTriggered = false;
+			bus.attachSink({
+				jobUpdated: () => {},
+				jobLogBatch: () => {},
+				storageTreeDelta: () => {},
+				telemetryTick: () => {},
+				privilegeStateChanged: () => {},
+				trashUpdated: () => {},
+				oneTapProgress: (r) => {
+					const unprivStep = r.steps.find((s) => s.id === "clean_safe_unpriv");
+					if (unprivStep?.status !== "succeeded") {
+						const latestHash = cleaner.getLatestPreview().previewHash;
+						if (latestHash) capturedHash = latestHash;
+					}
+					if (unprivStep?.status === "succeeded" && !cancelledTriggered) {
+						cancelledTriggered = true;
+						void supervisor.cancelJob(r.jobId);
+					}
+				},
+			});
+
+			const job = overview.startOneTapOptimize(caps, { networkOnline: true });
+			const rec = await waitForJobTerminal(db, job.jobId);
+
+			expect(rec.status).toBe("cancelled");
+			expect(capturedHash).not.toBe("");
+			expect(existsSync(thumbFile)).toBe(false);
+			expect(cleaner.getLatestPreview()).toEqual({
+				items: [],
+				previewHash: "",
+			});
+			expect(db.countScanSnapshots("cleaner-preview", "system")).toBe(0);
+			let caught: unknown;
+			try {
+				cleaner.startApply(["thumbnails"], { expectedHash: capturedHash });
+			} catch (err) {
+				caught = err;
+			}
+			expect(caught).toBeInstanceOf(AppError);
+			expect((caught as AppError).code).toBe("PreviewDrifted");
+		});
 	});
 });

@@ -910,7 +910,7 @@ describe("CleanerService (sandboxed)", () => {
 
 		// Re-seed thumbnails and re-run preview for direct seam checks.
 		writeFileSync(thumbFile, "T".repeat(4096));
-		await cleaner.runPreviewNow();
+		const directPreview = await cleaner.runPreviewNow();
 
 		// 2. applyPrivilegedTargetsWithSession & applyUnprivilegedTargets & applyTargets directly.
 		let privRes:
@@ -932,22 +932,24 @@ describe("CleanerService (sandboxed)", () => {
 			argvPreview: ["cleaner-test-direct-dedupe"],
 			run: async (ctx) => {
 				await privMgr.runJobTask("session", ctx, async (priv) => {
-					privRes = await cleaner.applyPrivilegedTargetsWithSession(ctx, priv, [
-						"journal_vacuum",
-						"journal_vacuum",
-					]);
+					privRes = await cleaner.applyPrivilegedTargetsWithSession(
+						ctx,
+						priv,
+						["journal_vacuum", "journal_vacuum"],
+						{ previewItems: directPreview.items },
+					);
 				});
-				unprivRes = cleaner.applyUnprivilegedTargets(ctx, [
-					"thumbnails",
-					"thumbnails",
-				]);
+				unprivRes = cleaner.applyUnprivilegedTargets(
+					ctx,
+					["thumbnails", "thumbnails"],
+					{ previewItems: directPreview.items },
+				);
 				writeFileSync(thumbFile, "T".repeat(4096));
-				combinedRes = await cleaner.applyTargets(ctx, [
-					"thumbnails",
-					"journal_vacuum",
-					"thumbnails",
-					"journal_vacuum",
-				]);
+				combinedRes = await cleaner.applyTargets(
+					ctx,
+					["thumbnails", "journal_vacuum", "thumbnails", "journal_vacuum"],
+					{ previewItems: directPreview.items },
+				);
 			},
 		});
 		const directJob = await waitForCleanerJob(db, directSub.jobId);
@@ -2713,6 +2715,678 @@ describe("CleanerService (sandboxed)", () => {
 			previewHash: "",
 		});
 		expect(db.countScanSnapshots("cleaner-preview", "system")).toBe(0);
+	});
+
+	test("applyPrivilegedTargetsWithSession invalidates preview on applied > 0 (success, continueOnError partial, mid-loop cancel) and preserves on applied === 0 (PolkitDenied, empty)", async () => {
+		const assertInvalidated = (
+			cleaner: CleanerService,
+			caps: SystemCapabilities,
+			runner: CommandRunner,
+			staleHash: string,
+		) => {
+			expect(cleaner.getLatestPreview()).toEqual({
+				items: [],
+				previewHash: "",
+			});
+			expect(db.countScanSnapshots("cleaner-preview", "system")).toBe(0);
+			const freshCleaner = new CleanerService({
+				supervisor,
+				db,
+				runner,
+				privilegeSession: new PrivilegeSessionManager(bus),
+				trashService,
+				getCapabilities: () => caps,
+				env,
+			});
+			expect(freshCleaner.getLatestPreview()).toEqual({
+				items: [],
+				previewHash: "",
+			});
+			expectPreviewDrifted(() =>
+				cleaner.startApply(["journal_vacuum"], { expectedHash: staleHash }),
+			);
+		};
+
+		const makePrivEnv = (opts: {
+			failCoredump?: boolean;
+			polkitDenied?: boolean;
+			onJournalSuccess?: () => void;
+		}) => {
+			const caps: SystemCapabilities = {
+				...makeEmptyCaps(),
+				hasJournalctl: true,
+				hasHelperInstalled: true,
+				helperPath: "/usr/lib/prune/prune-helper-session",
+				hasPolkitAgent: true,
+				hasPkexec: true,
+			};
+			const coredumpFile = join(env.coredumpDir, "core.123");
+			writeFileSync(coredumpFile, "C".repeat(4096));
+
+			const runner: CommandRunner = {
+				hasBinary: (bin) => bin === "journalctl",
+				async run(argv) {
+					if (argv[0] === "journalctl" && argv[1] === "--disk-usage") {
+						return {
+							exitCode: 0,
+							stdout:
+								"Archived and active journals take up 32.0M in the file system.\n",
+							stderr: "",
+						};
+					}
+					return { exitCode: 1, stdout: "", stderr: "" };
+				},
+				async stream() {
+					return { exitCode: 1, stdout: "", stderr: "" };
+				},
+			};
+
+			const transport: HelperTransport = {
+				async spawn(): Promise<HelperProcessHandle> {
+					if (opts.polkitDenied) {
+						throw new AppError("PolkitDenied", "User cancelled authentication");
+					}
+					let frameCb: ((f: Record<string, unknown>) => void) | undefined;
+					setTimeout(() => {
+						frameCb?.({
+							type: "ready",
+							protocol: 1,
+							mode: "session",
+							pid: 7100,
+						});
+					}, 5);
+					return {
+						sendLine: (line) => {
+							const req = JSON.parse(line) as { id: string; action: string };
+							if (req.action === "shutdown") return;
+							setTimeout(() => {
+								if (req.action === "journal_vacuum") {
+									frameCb?.({
+										type: "result",
+										id: req.id,
+										ok: true,
+										data: { freedBytes: 32 * 1024 * 1024 },
+									});
+									opts.onJournalSuccess?.();
+								} else if (req.action === "coredump_clean") {
+									if (opts.failCoredump) {
+										frameCb?.({
+											type: "error",
+											id: req.id,
+											code: "CommandFailed",
+											message: "coredump clean failed",
+										});
+									} else {
+										frameCb?.({
+											type: "result",
+											id: req.id,
+											ok: true,
+											data: { freedBytes: 4096 },
+										});
+									}
+								}
+							}, 2);
+						},
+						onFrame: (cb) => {
+							frameCb = cb;
+						},
+						onExit: () => {},
+						close: () => {},
+					};
+				},
+			};
+
+			const privMgr = new PrivilegeSessionManager(bus, transport);
+			privMgr.configure({
+				helperInstalled: true,
+				helperPath: caps.helperPath,
+				polkitAgentDetected: true,
+				leaseTimeout: "after-task",
+			});
+			const cleaner = new CleanerService({
+				supervisor,
+				db,
+				runner,
+				privilegeSession: privMgr,
+				trashService,
+				getCapabilities: () => caps,
+				env,
+			});
+			return { caps, runner, privMgr, cleaner };
+		};
+
+		// 1. Success -> invalidates preview
+		{
+			const { caps, runner, privMgr, cleaner } = makePrivEnv({});
+			const preview = await cleaner.runPreviewNow();
+			expect(db.countScanSnapshots("cleaner-preview", "system")).toBe(1);
+			const sub = supervisor.submit({
+				domain: "cleaner",
+				kind: "cleanup_apply",
+				lane: "mutation",
+				lockScope: "pkg-db",
+				dedupeKey: "cleaner:test:priv-success",
+				argvPreview: ["priv-success"],
+				run: async (ctx) => {
+					await privMgr.runJobTask("session", ctx, async (priv) => {
+						await cleaner.applyPrivilegedTargetsWithSession(
+							ctx,
+							priv,
+							["journal_vacuum"],
+							{ previewItems: preview.items },
+						);
+					});
+				},
+			});
+			expect((await waitForCleanerJob(db, sub.jobId)).status).toBe("succeeded");
+			assertInvalidated(cleaner, caps, runner, preview.previewHash);
+		}
+
+		// 2. continueOnError partial error -> invalidates preview
+		{
+			const { caps, runner, privMgr, cleaner } = makePrivEnv({
+				failCoredump: true,
+			});
+			const preview = await cleaner.runPreviewNow();
+			let res:
+				| Awaited<
+						ReturnType<CleanerService["applyPrivilegedTargetsWithSession"]>
+				  >
+				| undefined;
+			const sub = supervisor.submit({
+				domain: "cleaner",
+				kind: "cleanup_apply",
+				lane: "mutation",
+				lockScope: "pkg-db",
+				dedupeKey: "cleaner:test:priv-partial",
+				argvPreview: ["priv-partial"],
+				run: async (ctx) => {
+					await privMgr.runJobTask("session", ctx, async (priv) => {
+						res = await cleaner.applyPrivilegedTargetsWithSession(
+							ctx,
+							priv,
+							["journal_vacuum", "coredumps"],
+							{ continueOnError: true, previewItems: preview.items },
+						);
+					});
+				},
+			});
+			expect((await waitForCleanerJob(db, sub.jobId)).status).toBe("succeeded");
+			expect(res?.applied).toEqual(["journal_vacuum"]);
+			expect(res?.errors).toHaveLength(1);
+			assertInvalidated(cleaner, caps, runner, preview.previewHash);
+		}
+
+		// 3. Mid-loop Cancelled -> invalidates preview
+		{
+			let jobIdToCancel = "";
+			const { caps, runner, privMgr, cleaner } = makePrivEnv({
+				onJournalSuccess: () => {
+					void supervisor.cancelJob(jobIdToCancel);
+				},
+			});
+			const preview = await cleaner.runPreviewNow();
+			const sub = supervisor.submit({
+				domain: "cleaner",
+				kind: "cleanup_apply",
+				lane: "mutation",
+				lockScope: "pkg-db",
+				dedupeKey: "cleaner:test:priv-cancel",
+				argvPreview: ["priv-cancel"],
+				run: async (ctx) => {
+					await privMgr.runJobTask("session", ctx, async (priv) => {
+						await cleaner.applyPrivilegedTargetsWithSession(
+							ctx,
+							priv,
+							["journal_vacuum", "coredumps"],
+							{ previewItems: preview.items },
+						);
+					});
+				},
+			});
+			jobIdToCancel = sub.jobId;
+			expect((await waitForCleanerJob(db, sub.jobId)).status).toBe("cancelled");
+			assertInvalidated(cleaner, caps, runner, preview.previewHash);
+		}
+
+		// 4. PolkitDenied (applied === 0) -> preserves preview
+		{
+			const { privMgr, cleaner } = makePrivEnv({ polkitDenied: true });
+			const preview = await cleaner.runPreviewNow();
+			const snapshotsBefore = db.countScanSnapshots(
+				"cleaner-preview",
+				"system",
+			);
+			const sub = supervisor.submit({
+				domain: "cleaner",
+				kind: "cleanup_apply",
+				lane: "mutation",
+				lockScope: "pkg-db",
+				dedupeKey: "cleaner:test:priv-polkit-denied",
+				argvPreview: ["priv-polkit-denied"],
+				run: async (ctx) => {
+					await privMgr.runJobTask("session", ctx, async (priv) => {
+						await cleaner.applyPrivilegedTargetsWithSession(
+							ctx,
+							priv,
+							["journal_vacuum"],
+							{ previewItems: preview.items },
+						);
+					});
+				},
+			});
+			expect((await waitForCleanerJob(db, sub.jobId)).status).toBe("failed");
+			expect(cleaner.getLatestPreview().previewHash).toBe(preview.previewHash);
+			expect(db.countScanSnapshots("cleaner-preview", "system")).toBe(
+				snapshotsBefore,
+			);
+		}
+
+		// 5. Empty targets [] (applied === 0) -> preserves preview
+		{
+			const { privMgr, cleaner } = makePrivEnv({});
+			const preview = await cleaner.runPreviewNow();
+			const snapshotsBefore = db.countScanSnapshots(
+				"cleaner-preview",
+				"system",
+			);
+			const sub = supervisor.submit({
+				domain: "cleaner",
+				kind: "cleanup_apply",
+				lane: "mutation",
+				lockScope: "pkg-db",
+				dedupeKey: "cleaner:test:priv-empty",
+				argvPreview: ["priv-empty"],
+				run: async (ctx) => {
+					await privMgr.runJobTask("session", ctx, async (priv) => {
+						await cleaner.applyPrivilegedTargetsWithSession(ctx, priv, [], {
+							previewItems: preview.items,
+						});
+					});
+				},
+			});
+			expect((await waitForCleanerJob(db, sub.jobId)).status).toBe("succeeded");
+			expect(cleaner.getLatestPreview().previewHash).toBe(preview.previewHash);
+			expect(db.countScanSnapshots("cleaner-preview", "system")).toBe(
+				snapshotsBefore,
+			);
+		}
+	});
+
+	test("applyUnprivilegedTargets invalidates preview on applied > 0 (success, mid-loop cancel, downloads_old/prune_staging_trash mid-run EACCES) and preserves on applied === 0 (item-1 EACCES, full TOCTOU skip, empty)", async () => {
+		const assertInvalidated = (
+			cleaner: CleanerService,
+			customTrash: TrashService,
+			customEnv: CleanerEnvironment,
+			staleHash: string,
+		) => {
+			expect(cleaner.getLatestPreview()).toEqual({
+				items: [],
+				previewHash: "",
+			});
+			expect(db.countScanSnapshots("cleaner-preview", "system")).toBe(0);
+			const freshCleaner = new CleanerService({
+				supervisor,
+				db,
+				runner: createMockRunner(),
+				privilegeSession: new PrivilegeSessionManager(bus),
+				trashService: customTrash,
+				getCapabilities: makeEmptyCaps,
+				env: customEnv,
+			});
+			expect(freshCleaner.getLatestPreview()).toEqual({
+				items: [],
+				previewHash: "",
+			});
+			expectPreviewDrifted(() =>
+				cleaner.startApply(["thumbnails"], { expectedHash: staleHash }),
+			);
+		};
+
+		// 1. Success -> invalidates preview
+		{
+			const thumbDir = join(env.xdgCacheHome, "thumbnails");
+			mkdirSync(thumbDir, { recursive: true });
+			writeFileSync(join(thumbDir, "u1.png"), "T".repeat(4096));
+			const cleaner = new CleanerService({
+				supervisor,
+				db,
+				runner: createMockRunner(),
+				privilegeSession: new PrivilegeSessionManager(bus),
+				trashService,
+				getCapabilities: makeEmptyCaps,
+				env,
+			});
+			const preview = await cleaner.runPreviewNow();
+			const sub = supervisor.submit({
+				domain: "cleaner",
+				kind: "cleanup_apply",
+				lane: "mutation",
+				lockScope: "pkg-db",
+				dedupeKey: "cleaner:test:unpriv-success",
+				argvPreview: ["unpriv-success"],
+				run: async (ctx) => {
+					cleaner.applyUnprivilegedTargets(ctx, ["thumbnails"], {
+						previewItems: preview.items,
+					});
+				},
+			});
+			expect((await waitForCleanerJob(db, sub.jobId)).status).toBe("succeeded");
+			assertInvalidated(cleaner, trashService, env, preview.previewHash);
+		}
+
+		// 2. Single-call applyUnprivilegedTargets mid-loop Cancelled -> invalidates preview
+		{
+			const thumbDir = join(env.xdgCacheHome, "thumbnails");
+			mkdirSync(thumbDir, { recursive: true });
+			writeFileSync(join(thumbDir, "u2b.png"), "T".repeat(4096));
+			const downloadsDir = join(env.homeDir, "Downloads");
+			mkdirSync(downloadsDir, { recursive: true });
+			writeFileSync(join(downloadsDir, "old-u2b.iso"), "D".repeat(4096));
+
+			const ac = new AbortController();
+			const futureEnv: CleanerEnvironment = {
+				...env,
+				nowMs: () => Date.now() + 95 * 24 * 60 * 60 * 1000,
+			};
+			const abortTrash = new TrashService(db, bus, {
+				rename: (oldPath, newPath) => {
+					renameSync(oldPath, newPath);
+					ac.abort();
+				},
+			});
+			const cleaner = new CleanerService({
+				supervisor,
+				db,
+				runner: createMockRunner(),
+				privilegeSession: new PrivilegeSessionManager(bus),
+				trashService: abortTrash,
+				getCapabilities: makeEmptyCaps,
+				env: futureEnv,
+			});
+			const preview = await cleaner.runPreviewNow();
+			const sub = supervisor.submit({
+				domain: "cleaner",
+				kind: "cleanup_apply",
+				lane: "mutation",
+				lockScope: "pkg-db",
+				dedupeKey: "cleaner:test:unpriv-mid-cancel",
+				argvPreview: ["unpriv-mid-cancel"],
+				run: async (ctx) => {
+					const wrappedCtx: JobExecutionContext = {
+						...ctx,
+						signal: ac.signal,
+					};
+					cleaner.applyUnprivilegedTargets(
+						wrappedCtx,
+						["downloads_old", "thumbnails"],
+						{ previewItems: preview.items },
+					);
+				},
+			});
+			expect((await waitForCleanerJob(db, sub.jobId)).status).toBe("cancelled");
+			assertInvalidated(cleaner, abortTrash, futureEnv, preview.previewHash);
+		}
+
+		// 3. downloads_old mid-run EACCES (acc.applied > 0 while acc.historyApplied empty) -> invalidates preview
+		{
+			const downloadsDir = join(env.homeDir, "Downloads");
+			mkdirSync(downloadsDir, { recursive: true });
+			writeFileSync(join(downloadsDir, "dl-e1.iso"), "A".repeat(4096));
+			writeFileSync(join(downloadsDir, "dl-e2.iso"), "B".repeat(4096));
+			let renameCalls = 0;
+			const midErrTrash = new TrashService(db, bus, {
+				rename: (oldPath, newPath) => {
+					renameCalls += 1;
+					if (renameCalls === 2) {
+						const err = new Error(
+							"EACCES: permission denied",
+						) as NodeJS.ErrnoException;
+						err.code = "EACCES";
+						throw err;
+					}
+					renameSync(oldPath, newPath);
+				},
+			});
+			const futureEnv: CleanerEnvironment = {
+				...env,
+				nowMs: () => Date.now() + 95 * 24 * 60 * 60 * 1000,
+			};
+			const cleaner = new CleanerService({
+				supervisor,
+				db,
+				runner: createMockRunner(),
+				privilegeSession: new PrivilegeSessionManager(bus),
+				trashService: midErrTrash,
+				getCapabilities: makeEmptyCaps,
+				env: futureEnv,
+			});
+			const preview = await cleaner.runPreviewNow();
+			const sub = supervisor.submit({
+				domain: "cleaner",
+				kind: "cleanup_apply",
+				lane: "mutation",
+				lockScope: "pkg-db",
+				dedupeKey: "cleaner:test:unpriv-dl-eacces",
+				argvPreview: ["unpriv-dl-eacces"],
+				run: async (ctx) => {
+					cleaner.applyUnprivilegedTargets(ctx, ["downloads_old"], {
+						previewItems: preview.items,
+						recordHistory: true,
+					});
+				},
+			});
+			expect((await waitForCleanerJob(db, sub.jobId)).status).toBe("failed");
+			expect(
+				db
+					.getActionHistory(10)
+					.filter(
+						(h) => h.jobId === sub.jobId && h.actionType === "cleanup_apply",
+					),
+			).toHaveLength(0);
+			assertInvalidated(cleaner, midErrTrash, futureEnv, preview.previewHash);
+		}
+
+		// 4. prune_staging_trash mid-run EACCES (acc.applied > 0 while acc.historyApplied empty) -> invalidates preview
+		{
+			const seedDir = join(env.homeDir, "seed-unpriv");
+			mkdirSync(seedDir, { recursive: true });
+			const s1 = join(seedDir, "s1.bin");
+			const s2 = join(seedDir, "s2.bin");
+			writeFileSync(s1, "A".repeat(4096));
+			writeFileSync(s2, "B".repeat(4096));
+			seedTestJob("seed-unpriv-job");
+			trashService.stagePaths("seed-unpriv-job", "cleaner", [s1, s2]);
+
+			let rmCalls = 0;
+			const midPurgeErrTrash = new TrashService(db, bus, {
+				rm: (path, options) => {
+					rmCalls += 1;
+					if (rmCalls === 2) {
+						const err = new Error(
+							"EACCES: permission denied",
+						) as NodeJS.ErrnoException;
+						err.code = "EACCES";
+						throw err;
+					}
+					rmSync(path, options);
+				},
+			});
+			const futureEnv: CleanerEnvironment = {
+				...env,
+				nowMs: () => Date.now() + 95 * 24 * 60 * 60 * 1000,
+			};
+			const cleaner = new CleanerService({
+				supervisor,
+				db,
+				runner: createMockRunner(),
+				privilegeSession: new PrivilegeSessionManager(bus),
+				trashService: midPurgeErrTrash,
+				getCapabilities: makeEmptyCaps,
+				env: futureEnv,
+			});
+			const preview = await cleaner.runPreviewNow();
+			const sub = supervisor.submit({
+				domain: "cleaner",
+				kind: "cleanup_apply",
+				lane: "mutation",
+				lockScope: "pkg-db",
+				dedupeKey: "cleaner:test:unpriv-purge-eacces",
+				argvPreview: ["unpriv-purge-eacces"],
+				run: async (ctx) => {
+					cleaner.applyUnprivilegedTargets(ctx, ["prune_staging_trash"], {
+						previewItems: preview.items,
+						recordHistory: true,
+					});
+				},
+			});
+			expect((await waitForCleanerJob(db, sub.jobId)).status).toBe("failed");
+			expect(
+				db
+					.getActionHistory(10)
+					.filter(
+						(h) => h.jobId === sub.jobId && h.actionType === "cleanup_apply",
+					),
+			).toHaveLength(0);
+			assertInvalidated(
+				cleaner,
+				midPurgeErrTrash,
+				futureEnv,
+				preview.previewHash,
+			);
+		}
+
+		// 5. Item-1 EACCES (applied === 0) -> preserves preview
+		{
+			const downloadsDir = join(env.homeDir, "Downloads");
+			mkdirSync(downloadsDir, { recursive: true });
+			writeFileSync(join(downloadsDir, "dl-fail1.iso"), "F".repeat(4096));
+			const failFirstTrash = new TrashService(db, bus, {
+				rename: () => {
+					const err = new Error(
+						"EACCES: permission denied",
+					) as NodeJS.ErrnoException;
+					err.code = "EACCES";
+					throw err;
+				},
+			});
+			const futureEnv: CleanerEnvironment = {
+				...env,
+				nowMs: () => Date.now() + 95 * 24 * 60 * 60 * 1000,
+			};
+			const cleaner = new CleanerService({
+				supervisor,
+				db,
+				runner: createMockRunner(),
+				privilegeSession: new PrivilegeSessionManager(bus),
+				trashService: failFirstTrash,
+				getCapabilities: makeEmptyCaps,
+				env: futureEnv,
+			});
+			const preview = await cleaner.runPreviewNow();
+			const snapshotsBefore = db.countScanSnapshots(
+				"cleaner-preview",
+				"system",
+			);
+			const sub = supervisor.submit({
+				domain: "cleaner",
+				kind: "cleanup_apply",
+				lane: "mutation",
+				lockScope: "pkg-db",
+				dedupeKey: "cleaner:test:unpriv-item1-eacces",
+				argvPreview: ["unpriv-item1-eacces"],
+				run: async (ctx) => {
+					cleaner.applyUnprivilegedTargets(ctx, ["downloads_old"], {
+						previewItems: preview.items,
+					});
+				},
+			});
+			expect((await waitForCleanerJob(db, sub.jobId)).status).toBe("failed");
+			expect(cleaner.getLatestPreview().previewHash).toBe(preview.previewHash);
+			expect(db.countScanSnapshots("cleaner-preview", "system")).toBe(
+				snapshotsBefore,
+			);
+		}
+
+		// 6. Full TOCTOU browser skip (applied === 0) -> preserves preview
+		{
+			const chromConfig = join(env.homeDir, ".config", "chromium");
+			mkdirSync(chromConfig, { recursive: true });
+			const chromCache = join(env.xdgCacheHome, "chromium");
+			mkdirSync(chromCache, { recursive: true });
+			writeFileSync(join(chromCache, "cache.bin"), "C".repeat(4096));
+
+			const cleaner = new CleanerService({
+				supervisor,
+				db,
+				runner: createMockRunner(),
+				privilegeSession: new PrivilegeSessionManager(bus),
+				trashService,
+				getCapabilities: makeEmptyCaps,
+				env,
+			});
+			const preview = await cleaner.runPreviewNow();
+			const snapshotsBefore = db.countScanSnapshots(
+				"cleaner-preview",
+				"system",
+			);
+			symlinkSync("127.0.0.1-99999", join(chromConfig, "SingletonLock"));
+
+			const sub = supervisor.submit({
+				domain: "cleaner",
+				kind: "cleanup_apply",
+				lane: "mutation",
+				lockScope: "pkg-db",
+				dedupeKey: "cleaner:test:unpriv-toctou-skip",
+				argvPreview: ["unpriv-toctou-skip"],
+				run: async (ctx) => {
+					cleaner.applyUnprivilegedTargets(ctx, ["browser_caches"], {
+						previewItems: preview.items,
+					});
+				},
+			});
+			expect((await waitForCleanerJob(db, sub.jobId)).status).toBe("succeeded");
+			expect(cleaner.getLatestPreview().previewHash).toBe(preview.previewHash);
+			expect(db.countScanSnapshots("cleaner-preview", "system")).toBe(
+				snapshotsBefore,
+			);
+		}
+
+		// 7. Empty targets [] (applied === 0) -> preserves preview
+		{
+			const cleaner = new CleanerService({
+				supervisor,
+				db,
+				runner: createMockRunner(),
+				privilegeSession: new PrivilegeSessionManager(bus),
+				trashService,
+				getCapabilities: makeEmptyCaps,
+				env,
+			});
+			const preview = await cleaner.runPreviewNow();
+			const snapshotsBefore = db.countScanSnapshots(
+				"cleaner-preview",
+				"system",
+			);
+			const sub = supervisor.submit({
+				domain: "cleaner",
+				kind: "cleanup_apply",
+				lane: "mutation",
+				lockScope: "pkg-db",
+				dedupeKey: "cleaner:test:unpriv-empty",
+				argvPreview: ["unpriv-empty"],
+				run: async (ctx) => {
+					cleaner.applyUnprivilegedTargets(ctx, [], {
+						previewItems: preview.items,
+					});
+				},
+			});
+			expect((await waitForCleanerJob(db, sub.jobId)).status).toBe("succeeded");
+			expect(cleaner.getLatestPreview().previewHash).toBe(preview.previewHash);
+			expect(db.countScanSnapshots("cleaner-preview", "system")).toBe(
+				snapshotsBefore,
+			);
+		}
 	});
 });
 
