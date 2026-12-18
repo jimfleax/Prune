@@ -1,5 +1,5 @@
 <div align="center">
-  <img src="dist/icons/icon-128.png" alt="Prune Logo" width="112" height="112" />
+  <img src="src/mainview/public/icons/icon-152.png" alt="Prune Logo" width="112" height="112" />
   <h1>Prune</h1>
   <p><strong>A sleek Linux system maintenance desktop utility.</strong></p>
 
