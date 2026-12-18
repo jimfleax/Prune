@@ -1,14 +1,49 @@
+/**
+ * @file index.ts
+ * @description Public barrel and RPC handler factory for the cleaner domain slice.
+ * @architecture Domain entry point wiring `CleanerService` to `#shared/rpc.ts` handlers while hiding internal adapters.
+ * @agent_note Sibling domains (except `overview`) must never import this file; only export public service/type/handler symbols here.
+ */
+
 import type {
 	JobSupervisor,
 	PrivilegeSessionManager,
 	PruneDatabase,
 	TrashService,
 } from "#bun/engine/index.ts";
+/**
+ * @file index.ts
+ * @description Public barrel and RPC handler factory for the cleaner domain slice.
+ * @architecture Domain entry point wiring `CleanerService` to `#shared/rpc.ts` handlers while hiding internal adapters.
+ * @agent_note Sibling domains (except `overview`) must never import this file; only export public service/type/handler symbols here.
+ */
+
 import type { CommandRunner } from "#bun/platform/exec.ts";
 import { ok, toRpcError } from "#shared/errors.ts";
+/**
+ * @file index.ts
+ * @description Public barrel and RPC handler factory for the cleaner domain slice.
+ * @architecture Domain entry point wiring `CleanerService` to `#shared/rpc.ts` handlers while hiding internal adapters.
+ * @agent_note Sibling domains (except `overview`) must never import this file; only export public service/type/handler symbols here.
+ */
+
 import type { PruneRequestHandlers } from "#shared/rpc.ts";
+/**
+ * @file index.ts
+ * @description Public barrel and RPC handler factory for the cleaner domain slice.
+ * @architecture Domain entry point wiring `CleanerService` to `#shared/rpc.ts` handlers while hiding internal adapters.
+ * @agent_note Sibling domains (except `overview`) must never import this file; only export public service/type/handler symbols here.
+ */
+
 import type { SystemCapabilities } from "#shared/schemas/system.ts";
 import { CleanerService } from "./service";
+/**
+ * @file index.ts
+ * @description Public barrel and RPC handler factory for the cleaner domain slice.
+ * @architecture Domain entry point wiring `CleanerService` to `#shared/rpc.ts` handlers while hiding internal adapters.
+ * @agent_note Sibling domains (except `overview`) must never import this file; only export public service/type/handler symbols here.
+ */
+
 import type { CleanerEnvironment } from "./types";
 
 export { CleanerService, planSafeTargets } from "./service";

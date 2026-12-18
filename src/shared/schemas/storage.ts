@@ -1,5 +1,13 @@
+/**
+ * @file storage.ts
+ * @description Shared DTOs for storage usage trees, large-file listings, Btrfs subvolumes, and live scan delta events.
+ * @architecture Shared schema in `src/shared/schemas/` consumed by `src/bun/domains/storage/` and `src/mainview/features/storage/`.
+ * @agent_note `StorageTreeDeltaEvent` is pushed over RPC during active scans to stream partial trees to the UI.
+ */
+
 import type { AccountingBasis, InspectorMetadata } from "./system";
 
+/** Metadata for a single Btrfs subvolume or snapshot. */
 export interface BtrfsSubvolumeEntry {
 	id: number;
 	path: string;
@@ -8,6 +16,7 @@ export interface BtrfsSubvolumeEntry {
 	exclusiveBytes?: number | null;
 }
 
+/** Recursive directory/file node in a scanned storage treemap. */
 export interface StorageNode {
 	name: string;
 	path: string;
@@ -28,6 +37,7 @@ export interface LargeFileEntry {
 	writable: boolean;
 }
 
+/** Completed storage scan report including tree, large files, and Btrfs status. */
 export interface StorageInsights {
 	rootPath: string;
 	basis: AccountingBasis;
@@ -41,6 +51,7 @@ export interface StorageInsights {
 	inspector: InspectorMetadata;
 }
 
+/** Incremental progress event emitted during a running storage scan. */
 export interface StorageTreeDeltaEvent {
 	jobId: string;
 	rootPath: string;

@@ -1,3 +1,10 @@
+/**
+ * @file primitives.test.ts
+ * @description Unit tests for CSS duration parsing, reduced-motion resolution, and tab/motion token helpers.
+ * @architecture Tests pure helpers exported from `./index` using `bun:test` with mocked `document` and `getComputedStyle`.
+ * @agent_note Restores global `document` and `getComputedStyle` in `afterEach` to avoid leaking DOM mocks across tests.
+ */
+
 import { afterEach, describe, expect, test } from "bun:test";
 import {
 	getTabsListVariantClasses,

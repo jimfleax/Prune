@@ -1,3 +1,10 @@
+/**
+ * @file types.ts
+ * @description Internal TypeScript interfaces for CPU tick samples, injectable filesystem probes, and systemd health summaries.
+ * @architecture Domain-local type definitions shared between `probes.ts` and `service.ts`.
+ * @agent_note Keep RPC-facing telemetry DTOs in `src/shared/schemas/telemetry.ts`; this file is for backend-internal types only.
+ */
+
 export interface CpuTicksSample {
 	total: number;
 	idle: number;

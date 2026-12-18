@@ -1,3 +1,10 @@
+/**
+ * @file service.ts
+ * @description Runs adaptive-cadence telemetry sampling loops, persists snapshots, and emits live telemetry events.
+ * @architecture Core service of the telemetry domain slice, coordinating `PruneDatabase`, `EngineEventBus`, and `probes.ts`.
+ * @agent_note Cadence switches (`active`, `background`, `hidden`) abort in-flight samples via `loopEpoch` to prevent stale writes.
+ */
+
 import type { EngineEventBus, PruneDatabase } from "#bun/engine/index.ts";
 import { type CommandRunner, throwIfAborted } from "#bun/platform/exec.ts";
 import type { SystemCapabilities } from "#shared/schemas/system.ts";
@@ -25,6 +32,9 @@ import type {
 
 export type TelemetryCadence = "active" | "background" | "hidden";
 
+/**
+ * Manages periodic system telemetry collection, history queries, and cadence control.
+ */
 export class TelemetryService {
 	private readonly db: PruneDatabase;
 	private readonly bus: EngineEventBus;

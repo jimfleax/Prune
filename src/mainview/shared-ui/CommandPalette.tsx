@@ -1,3 +1,10 @@
+/**
+ * @file CommandPalette.tsx
+ * @description Keyboard-driven command palette dialog (`Ctrl+K`) for navigating between views and triggering shell quick actions.
+ * @architecture Wraps `CommandDialog` primitives from `@/components/ui/command` and reads navigation metadata from `./nav-items`.
+ * @agent_note Resets search query whenever `open` transitions to `false`; `runAndClose` ensures the dialog closes before executing an action.
+ */
+
 import {
 	Lock,
 	PanelRight,
@@ -33,6 +40,12 @@ interface CommandPaletteProps {
 	canInstallHelper: boolean;
 }
 
+/**
+ * Renders the searchable command palette modal for navigation and shell actions.
+ * @component
+ * @param props - Visibility state and action callbacks for navigation, scans, panels, and privilege controls.
+ * @returns The rendered command palette dialog.
+ */
 export function CommandPalette(props: CommandPaletteProps) {
 	const [query, setQuery] = useState("");
 	const SmartScanIcon = NAV_ICON_BY_ID.overview;

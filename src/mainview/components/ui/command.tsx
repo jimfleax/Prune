@@ -1,3 +1,9 @@
+/**
+ * @file command.tsx
+ * @description Styled `cmdk` command palette primitives wrapped with Prune's dialog and theme tokens.
+ * @architecture UI primitive layer in `src/mainview/components/ui/` consumed by `CommandPalette` in `shared-ui/`.
+ * @agent_note Built on `cmdk` and `@/components/ui/dialog`; keep keyboard navigation and ARIA roles intact.
+ */
 import type { DialogProps } from "@radix-ui/react-dialog";
 import { Command as CommandPrimitive } from "cmdk";
 import { Search } from "lucide-react";

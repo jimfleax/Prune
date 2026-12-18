@@ -1,3 +1,9 @@
+/**
+ * @file settings-meta.ts
+ * @description Pure metadata, option lists, patch validation, and motion-preview helpers for the settings feature.
+ * @architecture Shared logic module in `src/mainview/features/settings/` consumed by `SettingsPanel`, `SettingsPreviews`, and `SettingsPanel.test.ts`.
+ * @agent_note Keep free of React/DOM imports so `SettingsPanel.test.ts` can run in pure Bun.
+ */
 import type {
 	DatabaseMaintenanceStats,
 	DiagnosticsExportResult,

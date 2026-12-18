@@ -1,3 +1,10 @@
+/**
+ * @file format.ts
+ * @description Pure UI formatting utilities for class names, byte sizes, transfer rates, durations, timestamps, and domain/job/error labels.
+ * @architecture Consumed across `shared-ui` and `features/*` to keep human-readable labels and metric formatting consistent.
+ * @agent_note Keep all formatters pure and side-effect-free; update `ERROR_TITLES` or `JOB_KIND_LABELS` when adding new backend codes.
+ */
+
 import { type ClassValue, clsx } from "clsx";
 import { twMerge } from "tailwind-merge";
 import type { PruneErrorCode } from "#shared/errors.ts";
@@ -11,10 +18,20 @@ import type {
 	SettingsDto,
 } from "#shared/schemas/system.ts";
 
+/**
+ * Merges conditional class names using `clsx` and resolves Tailwind CSS conflicts via `tailwind-merge`.
+ * @param inputs - Class values, arrays, or conditional objects.
+ * @returns Merged class string.
+ */
 export function cn(...inputs: ClassValue[]): string {
 	return twMerge(clsx(inputs));
 }
 
+/**
+ * Formats a byte count into a human-readable binary unit string (`B` through `TB`).
+ * @param bytes - Non-negative byte count.
+ * @returns Formatted size string, or `"0 B"` for non-positive/non-finite values.
+ */
 export function formatBytes(bytes: number): string {
 	if (!Number.isFinite(bytes) || bytes <= 0) return "0 B";
 	const units = ["B", "KB", "MB", "GB", "TB"];
@@ -86,6 +103,8 @@ const ERROR_TITLES: Record<PruneErrorCode, string> = {
 
 /**
  * Translates an internal RPC error code into a clear, human-readable alert title.
+ * @param code - Error code from `#shared/errors.ts` or fallback string.
+ * @returns Human-readable alert title.
  */
 export function formatErrorTitle(code: PruneErrorCode | string): string {
 	return ERROR_TITLES[code as PruneErrorCode] ?? "Something Went Wrong";

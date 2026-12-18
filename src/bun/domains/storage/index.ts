@@ -1,3 +1,10 @@
+/**
+ * @file index.ts
+ * @description Public barrel and RPC handler factory for the storage domain slice.
+ * @architecture Canonical domain entry point wiring `StorageService` to `#shared/rpc.ts` handlers.
+ * @agent_note Sibling domains (except `overview`) must never import this file; keep `scanner.ts` and `types.ts` internal.
+ */
+
 import type {
 	EngineEventBus,
 	JobSupervisor,
@@ -5,9 +12,30 @@ import type {
 	PruneDatabase,
 	TrashService,
 } from "#bun/engine/index.ts";
+/**
+ * @file index.ts
+ * @description Public barrel and RPC handler factory for the storage domain slice.
+ * @architecture Canonical domain entry point wiring `StorageService` to `#shared/rpc.ts` handlers.
+ * @agent_note Sibling domains (except `overview`) must never import this file; keep `scanner.ts` and `types.ts` internal.
+ */
+
 import type { CommandRunner } from "#bun/platform/exec.ts";
 import { ok, toRpcError } from "#shared/errors.ts";
+/**
+ * @file index.ts
+ * @description Public barrel and RPC handler factory for the storage domain slice.
+ * @architecture Canonical domain entry point wiring `StorageService` to `#shared/rpc.ts` handlers.
+ * @agent_note Sibling domains (except `overview`) must never import this file; keep `scanner.ts` and `types.ts` internal.
+ */
+
 import type { PruneRequestHandlers } from "#shared/rpc.ts";
+/**
+ * @file index.ts
+ * @description Public barrel and RPC handler factory for the storage domain slice.
+ * @architecture Canonical domain entry point wiring `StorageService` to `#shared/rpc.ts` handlers.
+ * @agent_note Sibling domains (except `overview`) must never import this file; keep `scanner.ts` and `types.ts` internal.
+ */
+
 import type { SystemCapabilities } from "#shared/schemas/system.ts";
 import { StorageService } from "./service";
 

@@ -1,3 +1,11 @@
+/**
+ * @file squarify.ts
+ * @description Squarified treemap layout algorithm for proportional disk-usage visualization.
+ * @architecture Pure geometry utility consumed by storage treemap views and tested by `squarify.test.ts`.
+ * @agent_note Filters out non-positive or non-finite values and sorts descending before tiling; returns `[]` for empty or zero-area inputs.
+ */
+
+/** Input node for treemap layout. */
 export interface SquarifyInput {
 	id: string;
 	value: number;
@@ -22,6 +30,13 @@ function worstAspect(row: number[], shortSide: number): number {
 	return Math.max((s2 * maxVal) / sum2, sum2 / (s2 * minVal));
 }
 
+/**
+ * Computes a squarified treemap layout for weighted items within a bounding rectangle.
+ * @param items - Input items with positive numeric weights.
+ * @param width - Container width in pixels.
+ * @param height - Container height in pixels.
+ * @returns Positioned {@link SquarifyRect} entries filling the container proportionally.
+ */
 export function computeSquarifiedTreemap<T extends SquarifyInput>(
 	items: T[],
 	width: number,

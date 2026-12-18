@@ -1,3 +1,10 @@
+/**
+ * @file jobs.test.ts
+ * @description Unit tests for `JobSupervisor` lane concurrency, `lockScope` gating, and `markCommitted` cancellation guards.
+ * @architecture Tests `src/bun/engine/jobs.ts` with `PruneDatabase` and `EngineEventBus` in an isolated sandbox.
+ * @agent_note Run via `bun run test`; verifies bidirectional `pkg-db` / `fwupd` lock-scope serialization across lanes.
+ */
+
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";

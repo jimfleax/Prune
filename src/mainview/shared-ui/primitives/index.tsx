@@ -1,3 +1,10 @@
+/**
+ * @file primitives/index.tsx
+ * @description Reusable UI primitive components, Radix wrappers, motion helpers, and reduced-motion hooks for Prune.
+ * @architecture Built on Radix UI primitives, `motion/react`, `@number-flow/react`, and `./format` (`cn`), consumed by `shared-ui` and `features/*`.
+ * @agent_note Motion helpers respect `SettingsDto["reducedMotion"]` precedence (`explicit > DOM dataset > OS preference`).
+ */
+
 import NumberFlow, { type NumberFlowProps } from "@number-flow/react";
 import * as AccordionPrimitive from "@radix-ui/react-accordion";
 import * as CheckboxPrimitive from "@radix-ui/react-checkbox";
@@ -49,7 +56,12 @@ function parseNonNegativeCssNumber(value: string): number | null {
 	return Number.isFinite(parsed) && parsed >= 0 ? parsed : null;
 }
 
-/** Reads a CSS `<time>` custom property in milliseconds, falling back on missing or invalid values. */
+/**
+ * Reads a CSS `<time>` custom property in milliseconds, falling back on missing or invalid values.
+ * @param tokenName - CSS custom property name (e.g. `"--duration-panel"`).
+ * @param fallbackMs - Fallback duration in milliseconds when unavailable.
+ * @returns Duration in milliseconds.
+ */
 export function readCssDurationMs(
 	tokenName: string,
 	fallbackMs: number,
@@ -74,7 +86,11 @@ export function readCssDurationMs(
 	return parseNonNegativeCssNumber(raw) ?? fallbackMs;
 }
 
-/** Validates a raw reduced-motion setting string from DOM dataset or storage. */
+/**
+ * Validates a raw reduced-motion setting string from DOM dataset or storage.
+ * @param value - Unknown raw value to validate.
+ * @returns Validated `SettingsDto["reducedMotion"]` value, or `undefined`.
+ */
 export function parseReducedMotionSetting(
 	value: unknown,
 ): SettingsDto["reducedMotion"] | undefined {

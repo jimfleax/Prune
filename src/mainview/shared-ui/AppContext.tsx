@@ -1,3 +1,10 @@
+/**
+ * @file AppContext.tsx
+ * @description React context and hook exposing the application shell state and store actions to feature views.
+ * @architecture Bridges `ShellStore` from `./shell-store` into React's context tree via `AppShellContext` and `useAppShell`.
+ * @agent_note All feature slices should read shell state and dispatch shell actions through `useAppShell` rather than importing `shell-store` directly.
+ */
+
 import { createContext, useContext } from "react";
 import type {
 	InspectorTarget,
@@ -35,7 +42,12 @@ export interface AppShellContextValue
 			| "dismissAlert"
 		> {}
 
-/** Builds the unified context snapshot backed by a `ShellStore`. */
+/**
+ * Builds the unified context snapshot backed by a `ShellStore`.
+ * @param state - Current immutable snapshot of shell state.
+ * @param store - The `ShellStore` instance providing action methods.
+ * @returns Combined state and action object for `AppShellContext.Provider`.
+ */
 export function buildAppShellContextValue(
 	state: ShellState,
 	store: ShellStore,
@@ -66,8 +78,18 @@ export function buildAppShellContextValue(
 	};
 }
 
+/**
+ * React context holding the current {@link AppShellContextValue} or `null` outside a provider.
+ * @context
+ */
 export const AppShellContext = createContext<AppShellContextValue | null>(null);
 
+/**
+ * Accesses the application shell state and actions from `AppShellContext`.
+ * @hook
+ * @returns The active {@link AppShellContextValue}.
+ * @throws {Error} When called outside `AppShellContext.Provider`.
+ */
 export function useAppShell(): AppShellContextValue {
 	const ctx = useContext(AppShellContext);
 	if (!ctx) {

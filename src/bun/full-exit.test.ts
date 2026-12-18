@@ -1,3 +1,10 @@
+/**
+ * @file full-exit.test.ts
+ * @description Unit tests for `createFullExitHandler` single-flight shutdown, reopen-abort recovery, and exit latching.
+ * @architecture Tests `src/bun/full-exit.ts` with `BackendRuntime` in an isolated `/tmp/prune-sandbox-full-exit-*` directory.
+ * @agent_note Run via `bun run test`; verifies tray/lock cleanup order and commit-guarded shutdown deferral.
+ */
+
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";

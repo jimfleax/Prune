@@ -1,3 +1,9 @@
+/**
+ * @file mosaic-grid-engine.ts
+ * @description Pure-math geometry builder, value-noise sampler, ripple solver, and color LUT engine for the mosaic background.
+ * @architecture Headless computation engine in `src/mainview/components/ui/` consumed by `MosaicShaderBackground`.
+ * @agent_note Zero DOM or React dependencies so it can be unit-tested in Bun; typed arrays are reused for 60fps canvas rendering.
+ */
 export type Rgb = readonly [number, number, number];
 export type RgbTriplet = readonly [Rgb, Rgb, Rgb];
 export type MosaicTheme = "dark" | "light";

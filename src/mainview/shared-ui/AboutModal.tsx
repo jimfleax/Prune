@@ -1,3 +1,10 @@
+/**
+ * @file AboutModal.tsx
+ * @description Modal dialog displaying Prune's version, core feature highlights, and detected OS/package-manager capabilities.
+ * @architecture Uses `ModalSheet` from `./primitives` and consumes `SystemCapabilities` from `#shared/schemas/system.ts` to render read-only application metadata.
+ * @agent_note Keep `APP_HIGHLIGHTS` concise and user-facing; `appVersion` or `capabilities` may be empty/null during early boot.
+ */
+
 import type { SystemCapabilities } from "#shared/schemas/system.ts";
 import { ModalSheet } from "./primitives";
 
@@ -8,6 +15,7 @@ const APP_HIGHLIGHTS = [
 	"System and app updates with automatic restore snapshots and hardware firmware checks",
 ];
 
+/** Props for the {@link AboutModal} component. */
 export interface AboutModalProps {
 	open: boolean;
 	onOpenChange: (open: boolean) => void;
@@ -15,6 +23,12 @@ export interface AboutModalProps {
 	capabilities: SystemCapabilities | null;
 }
 
+/**
+ * Displays application version, feature summary, and detected system capabilities in a modal sheet.
+ * @component
+ * @param props - Component props controlling modal visibility and displayed metadata.
+ * @returns The rendered About modal dialog.
+ */
 export function AboutModal({
 	open,
 	onOpenChange,

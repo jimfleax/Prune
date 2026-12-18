@@ -1,3 +1,11 @@
+/**
+ * @file system.ts
+ * @description Shared system-wide DTOs for distro capabilities, mount classification, jobs, logs, trash, and settings.
+ * @architecture Core schema in `src/shared/schemas/` referenced by almost every backend engine/domain and frontend feature.
+ * @agent_note Changes to `JobRecord`, `SystemCapabilities`, or `SettingsDto` must stay backward-compatible with SQLite migrations and RPC callers.
+ */
+
+/** Normalized Linux distribution family identifier. */
 export type DistroFamily = "fedora" | "debian" | "arch" | "suse" | "unknown";
 
 export type PackageManagerId =
@@ -22,6 +30,7 @@ export interface MountInfoEntry {
 	subvolume?: string;
 }
 
+/** Detected host OS capabilities, package managers, privilege helper state, and mount inventory. */
 export interface SystemCapabilities {
 	distroId: string;
 	distroName: string;
@@ -49,6 +58,7 @@ export interface SystemCapabilities {
 export type AccountingBasis =
 	"allocated" | "apparent" | "repo-reported" | "procfs";
 
+/** Provenance metadata attached to domain reports for the UI Inspector drawer. */
 export interface InspectorMetadata {
 	paths?: string[];
 	argv?: string[];
@@ -84,6 +94,7 @@ export type CancelMode = "immediate" | "commit-guarded";
 
 export type JobPhase = "preparing" | "committing" | "verifying";
 
+/** Persistent background job record tracked in SQLite and streamed to the UI. */
 export interface JobRecord {
 	id: string;
 	domain: DomainId;

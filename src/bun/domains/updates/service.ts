@@ -1,3 +1,10 @@
+/**
+ * @file service.ts
+ * @description Checks for system and Flatpak updates, evaluates One-Tap eligibility, and applies updates via the privileged helper.
+ * @architecture Core service of the updates domain slice, coordinating `JobSupervisor`, `PruneDatabase`, `PrivilegeSessionManager`, and `parsers.ts`.
+ * @agent_note Enforces immutable-OS guards, AC power and free-space checks, snapshot policy, and `previewDigest` matching before applying updates.
+ */
+
 import { randomUUID } from "node:crypto";
 import { existsSync, statfsSync } from "node:fs";
 import type {
@@ -84,6 +91,9 @@ type SourcePolicyResult =
 			skipReason: string;
 	  };
 
+/**
+ * Manages package update discovery, One-Tap eligibility evaluation, and privileged update application.
+ */
 export class UpdatesService {
 	private readonly supervisor: JobSupervisor;
 	private readonly db: PruneDatabase;

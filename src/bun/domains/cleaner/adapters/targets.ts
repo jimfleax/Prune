@@ -1,3 +1,10 @@
+/**
+ * @file targets.ts
+ * @description Measures and cleans unprivileged cleanup targets and collects cleaner preview items.
+ * @architecture Cleaner domain adapter that inspects filesystem trees, journal usage, and orphan packages to produce `CleanupPreviewItem` records.
+ * @agent_note Hardlinked files (`nlink > 1`) are excluded from reclaimable byte totals; privileged targets are only measured here and mutated via the Python helper.
+ */
+
 import { createHash } from "node:crypto";
 import {
 	existsSync,
@@ -20,6 +27,10 @@ import { detectRunningBrowsers, getBrowserDefinitions } from "./browser-locks";
 
 const NINETY_DAYS_MS = 90 * 24 * 60 * 60 * 1000;
 
+/**
+ * Creates the default `CleanerEnvironment` from process environment variables and standard Linux paths.
+ * @returns Default cleaner environment configuration.
+ */
 export function createDefaultCleanerEnv(): CleanerEnvironment {
 	const homeDir = process.env.HOME?.trim() || homedir();
 	const xdgCacheHome =
@@ -56,6 +67,12 @@ function measureStatAllocatedBytes(
 	return Number(st.blocks) * 512 || Number(st.size);
 }
 
+/**
+ * Recursively measures allocated bytes and item count for a directory tree, excluding hardlinked files.
+ * @param dirPath - Root directory path to measure.
+ * @param signal - Optional abort signal to cancel traversal.
+ * @returns Allocated reclaimable bytes, excluded hardlinked bytes, and total item count.
+ */
 export function measureDirTree(
 	dirPath: string,
 	signal?: AbortSignal,
@@ -113,6 +130,11 @@ function sha256Lines(items: string[]): string {
 		.digest("hex");
 }
 
+/**
+ * Scans all cleaner targets and builds preview items with reclaimable byte estimates.
+ * @param deps - Cleaner preview dependencies including environment, runner, capabilities, and trash state.
+ * @returns Array of cleanup preview items across safe and high-friction tiers.
+ */
 export async function collectCleanerPreview(
 	deps: CleanerPreviewDeps,
 ): Promise<CleanupPreviewItem[]> {
@@ -529,6 +551,12 @@ function isEnoentError(error: unknown): boolean {
 	);
 }
 
+/**
+ * Removes contents of a directory without privilege escalation, optionally pruning only old files or staging to trash.
+ * @param dirPath - Target directory whose contents should be cleaned.
+ * @param options - Cleaning options including age threshold, trash staging, and abort signal.
+ * @returns Summary of freed bytes and removed or staged item counts.
+ */
 export function cleanDirectoryContentsUnprivileged(
 	dirPath: string,
 	opts?: CleanDirectoryOptions,

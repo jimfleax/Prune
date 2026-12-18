@@ -1,3 +1,10 @@
+/**
+ * @file index.ts
+ * @description Public barrel and RPC handler factory for the overview domain slice.
+ * @architecture Domain entry point wiring `OverviewService` to `#shared/rpc.ts` handlers; `overview` is the only domain permitted to import sibling public barrels.
+ * @agent_note Keep sibling coupling strictly through narrow port interfaces defined in `service.ts`.
+ */
+
 import { ok, toRpcError } from "#shared/errors.ts";
 import type { PruneRequestHandlers } from "#shared/rpc.ts";
 import type { SystemCapabilities } from "#shared/schemas/system.ts";

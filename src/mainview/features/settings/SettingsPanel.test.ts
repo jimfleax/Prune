@@ -1,3 +1,9 @@
+/**
+ * @file SettingsPanel.test.ts
+ * @description Unit tests for settings metadata, patch validation, tab resolution, and motion preview helpers.
+ * @architecture Tests `settings-meta.ts` pure functions in Bun without rendering `SettingsPanel.tsx`.
+ * @agent_note Run with `bun run test`; update expected option counts here if `settings-meta.ts` options change.
+ */
 import { describe, expect, test } from "bun:test";
 import type {
 	DatabaseMaintenanceStats,

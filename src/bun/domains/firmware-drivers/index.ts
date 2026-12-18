@@ -1,11 +1,39 @@
+/**
+ * @file index.ts
+ * @description Public barrel and RPC handler factory for the firmware-drivers domain slice.
+ * @architecture Domain entry point wiring `FirmwareDriversService` to `#shared/rpc.ts` handlers.
+ * @agent_note Sibling domains (except `overview`) must never import this file; only expose public service, probe, and handler symbols here.
+ */
+
 import type {
 	JobSupervisor,
 	PrivilegeSessionManager,
 	PruneDatabase,
 } from "#bun/engine/index.ts";
+/**
+ * @file index.ts
+ * @description Public barrel and RPC handler factory for the firmware-drivers domain slice.
+ * @architecture Domain entry point wiring `FirmwareDriversService` to `#shared/rpc.ts` handlers.
+ * @agent_note Sibling domains (except `overview`) must never import this file; only expose public service, probe, and handler symbols here.
+ */
+
 import type { CommandRunner } from "#bun/platform/exec.ts";
 import { ok, toRpcError } from "#shared/errors.ts";
+/**
+ * @file index.ts
+ * @description Public barrel and RPC handler factory for the firmware-drivers domain slice.
+ * @architecture Domain entry point wiring `FirmwareDriversService` to `#shared/rpc.ts` handlers.
+ * @agent_note Sibling domains (except `overview`) must never import this file; only expose public service, probe, and handler symbols here.
+ */
+
 import type { PruneRequestHandlers } from "#shared/rpc.ts";
+/**
+ * @file index.ts
+ * @description Public barrel and RPC handler factory for the firmware-drivers domain slice.
+ * @architecture Domain entry point wiring `FirmwareDriversService` to `#shared/rpc.ts` handlers.
+ * @agent_note Sibling domains (except `overview`) must never import this file; only expose public service, probe, and handler symbols here.
+ */
+
 import type { SystemCapabilities } from "#shared/schemas/system.ts";
 import {
 	computeFirmwarePreviewDigest,

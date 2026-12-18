@@ -1,7 +1,19 @@
+/**
+ * @file browser-locks.ts
+ * @description Detects running Linux browsers and defines their safe cache directory paths.
+ * @architecture Adapter within the cleaner domain slice consumed by `targets.ts` and `service.ts` to prevent cleaning active browser caches.
+ * @agent_note Never include `~/.config` or `~/.mozilla` profile roots in `cacheDirs`; only dedicated cache paths are safe to clean.
+ */
+
 import { existsSync, lstatSync, readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import type { BrowserCacheDefinition, CleanerEnvironment } from "../types";
 
+/**
+ * Builds cache, lockfile, and process-matching definitions for supported browsers.
+ * @param env - Cleaner environment paths for home, XDG cache, and `/proc`.
+ * @returns List of browser cache definitions for Firefox, Chromium, Chrome, and Brave.
+ */
 export function getBrowserDefinitions(
 	env: CleanerEnvironment,
 ): BrowserCacheDefinition[] {
@@ -227,6 +239,12 @@ function isBrowserRunning(
 	return false;
 }
 
+/**
+ * Identifies which configured browsers are currently running via lockfiles, `/proc` names, or cgroups.
+ * @param defs - Browser definitions to check.
+ * @param env - Cleaner environment paths.
+ * @returns Set of browser IDs currently detected as running.
+ */
 export function detectRunningBrowsers(
 	defs: BrowserCacheDefinition[],
 	env: CleanerEnvironment,

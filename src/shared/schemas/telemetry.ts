@@ -1,5 +1,13 @@
+/**
+ * @file telemetry.ts
+ * @description Shared DTOs for real-time and historical host telemetry snapshots (CPU, memory, PSI, I/O, thermals, systemd).
+ * @architecture Shared schema in `src/shared/schemas/` consumed by `src/bun/domains/telemetry/` and `src/mainview/features/telemetry/`.
+ * @agent_note Temperatures are represented in millidegrees Celsius (`tempMaxMc`, `tempLimitMc`) to match Linux sysfs hwmon units.
+ */
+
 import type { InspectorMetadata } from "./system";
 
+/** Single process resource usage sample. */
 export interface ProcessMetric {
 	pid: number;
 	name: string;
@@ -18,6 +26,7 @@ interface SlowBootUnit {
 	ms: number;
 }
 
+/** Point-in-time host telemetry snapshot sampled from `/proc`, `/sys`, and `systemd`. */
 export interface TelemetrySnapshot {
 	ts: number;
 	cpuPct: number;

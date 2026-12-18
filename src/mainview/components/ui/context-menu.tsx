@@ -1,3 +1,9 @@
+/**
+ * @file context-menu.tsx
+ * @description Radix UI context menu primitives with scroll-indicator viewport and Prune styling.
+ * @architecture UI primitive layer in `src/mainview/components/ui/` used by `ContextMenuProvider` in `shared-ui/`.
+ * @agent_note Preserves `ResizeObserver` and `MutationObserver` scroll-indicator sync in `ContextMenuScrollViewport`.
+ */
 import * as ContextMenuPrimitive from "@radix-ui/react-context-menu";
 import { ChevronDown, ChevronUp } from "lucide-react";
 import * as React from "react";

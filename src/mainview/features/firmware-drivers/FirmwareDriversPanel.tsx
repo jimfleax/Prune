@@ -1,3 +1,9 @@
+/**
+ * @file FirmwareDriversPanel.tsx
+ * @description Firmware and driver status panel displaying `fwupd` updates, NVIDIA/kernel driver info, and update confirmation.
+ * @architecture Feature slice in `src/mainview/features/firmware-drivers/` communicating with the backend via `rpc.request` and `subscribeJobUpdates`.
+ * @agent_note Handles AC power warnings and `ModalSheet` confirmation before triggering `applyFirmwareUpdate`.
+ */
 import {
 	AlertTriangle,
 	BatteryCharging,

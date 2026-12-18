@@ -1,3 +1,10 @@
+/**
+ * @file service.ts
+ * @description Aggregates system health status and orchestrates Smart Scan and One-Tap Optimize workflows.
+ * @architecture Overview domain service coordinating storage, cleaner, telemetry, updates, and firmware ports via `JobSupervisor`.
+ * @agent_note One-Tap Optimize acquires a single `PrivilegeSessionManager` session for privileged steps and records per-step outcomes even on partial failure.
+ */
+
 import { statfsSync } from "node:fs";
 import { homedir } from "node:os";
 import { classifyDiskFreeSeverity } from "#bun/domains/telemetry/index.ts";
@@ -328,6 +335,9 @@ function classifyOverviewHealth(input: {
 }
 
 /** Coordinates Smart Scan diagnostics and One-Tap Optimization across sibling domain ports. */
+/**
+ * Coordinates cross-domain overview summaries, Smart Scan previews, and One-Tap Optimization jobs.
+ */
 export class OverviewService {
 	private readonly supervisor: JobSupervisor;
 	private readonly db: PruneDatabase;

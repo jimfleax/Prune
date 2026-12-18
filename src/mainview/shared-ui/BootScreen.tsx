@@ -1,3 +1,10 @@
+/**
+ * @file BootScreen.tsx
+ * @description Animated startup splash screen that forms the Prune logo mark while waiting for system capabilities to load.
+ * @architecture Renders a frameless/framed window shell with `TitleBar` and coordinates timed motion phases before invoking `onBootComplete`.
+ * @agent_note Respects `useReducedMotionPreference`; `canCompleteBoot` requires both `holdElapsed` and non-null `capabilities`.
+ */
+
 import { Cog } from "lucide-react";
 import { AnimatePresence, motion } from "motion/react";
 import { useEffect, useRef, useState } from "react";
@@ -34,7 +41,12 @@ export const BOOT_FORMED_POSITIONS = {
 
 const BOOT_EASE = [0.22, 1, 0.36, 1] as const;
 
-/** Determines whether the boot sequence has finished both its post-form hold and capability check. */
+/**
+ * Determines whether the boot sequence has finished both its post-form hold and capability check.
+ * @param holdElapsed - Whether the post-formation hold timer has completed.
+ * @param capabilitiesLoaded - Whether `SystemCapabilities` has been received from the backend.
+ * @returns `true` when the boot screen may transition to the main application.
+ */
 export function canCompleteBoot(
 	holdElapsed: boolean,
 	capabilitiesLoaded: boolean,
@@ -42,6 +54,7 @@ export function canCompleteBoot(
 	return holdElapsed && capabilitiesLoaded;
 }
 
+/** Props for the {@link BootScreen} component. */
 export interface BootScreenProps {
 	capabilities: SystemCapabilities | null;
 	isMaximized: boolean;
@@ -50,6 +63,12 @@ export interface BootScreenProps {
 	onOpenAbout?: () => void;
 }
 
+/**
+ * Displays the animated Prune boot sequence and transitions once capabilities are ready.
+ * @component
+ * @param props - Capabilities state, window maximization handlers, and boot-completion callback.
+ * @returns The rendered boot screen.
+ */
 export function BootScreen({
 	capabilities,
 	isMaximized,

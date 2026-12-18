@@ -1,3 +1,10 @@
+/**
+ * @file storage.test.ts
+ * @description Sandboxed unit tests for `runStorageScan`, `StorageService`, mount exclusions, and `TrashService` staging.
+ * @architecture Colocated domain test suite exercising storage scanning and trash staging against temporary `/tmp` sandboxes.
+ * @agent_note All test fixtures must live under `mkdtempSync("/tmp/prune-sandbox-storage-")` with `XDG_DATA_HOME` redirected to the sandbox.
+ */
+
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import {
 	chmodSync,

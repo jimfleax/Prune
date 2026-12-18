@@ -1,3 +1,10 @@
+/**
+ * @file shell-store.ts
+ * @description Framework-agnostic state store managing navigation, system capabilities, privilege status, jobs, logs, and alerts.
+ * @architecture Subscribes to `RpcEventEmitter` events and calls `ShellRpcClient` requests; consumed by React via `AppContext.tsx`.
+ * @agent_note Keep this module free of React imports so it remains unit-testable in `shell-store.test.ts`; cap jobs/logs/alerts to bounded limits.
+ */
+
 import type { PruneErrorCode, PruneErrorShape } from "#shared/errors.ts";
 import type { PruneRequestHandlers, PruneRPCSchema } from "#shared/rpc.ts";
 import type {
@@ -140,6 +147,11 @@ function describePolkitHint(): string {
 }
 
 /** Returns whether manual privilege locking is permitted for the current lease state. */
+/**
+ * Determines whether the user can manually lock the active privilege session.
+ * @param privilegeStatus - Current privilege session status, or `null` if not yet loaded.
+ * @returns `true` when the session is unlocked and not currently commit-guarded.
+ */
 export function canLockPrivilege(
 	privilegeStatus: PrivilegeStatusDto | null,
 ): boolean {
@@ -187,6 +199,11 @@ function createInitialState(): ShellState {
 }
 
 /** Creates a headless, `useSyncExternalStore`-compatible shell state store. */
+/**
+ * Creates a reactive shell store instance wired to RPC requests and event streams.
+ * @param options - Optional injected RPC client and event emitter for testing.
+ * @returns A {@link ShellStore} instance with state subscription and action methods.
+ */
 export function createShellStore(options: ShellStoreOptions = {}): ShellStore {
 	const rpc: ShellRpcClient = options.rpc ?? defaultRpc;
 	const emitter: ShellEventEmitter = options.emitter ?? defaultEmitter;

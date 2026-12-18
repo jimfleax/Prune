@@ -1,3 +1,10 @@
+/**
+ * @file index.ts
+ * @description Electrobun main-process entrypoint wiring single-instance lock, `BackendRuntime`, `BrowserWindow`, system tray, and RPC handlers.
+ * @architecture Top-level composition root in `src/bun/` connecting `PruneRPCSchema` to `BackendRuntime` and `createFullExitHandler`.
+ * @agent_note Uses `electrobun/main` APIs only; never import `electrobun/view` or `src/mainview/` here.
+ */
+
 import { BrowserView, BrowserWindow, Tray, Updater } from "electrobun/main";
 import type { EventBusSink } from "#bun/engine/index.ts";
 import { acquireInstanceLock } from "#bun/engine/index.ts";

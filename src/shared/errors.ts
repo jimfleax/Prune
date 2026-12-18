@@ -1,3 +1,11 @@
+/**
+ * @file errors.ts
+ * @description Shared typed error codes, `AppError` class, `RpcResult` envelope helpers, and confirmation metadata extractors.
+ * @architecture Process-neutral error contract in `src/shared/` imported by both `src/bun/` backend services and `src/mainview/` UI.
+ * @agent_note Keep zero Bun/Node/DOM imports here; update `FATAL_PRIVILEGE_OR_CANCEL_CODES` if new privilege or cancellation codes are added.
+ */
+
+/** Canonical error codes returned across Prune RPC boundaries. */
 export type PruneErrorCode =
 	| "ValidationError"
 	| "PolkitDenied"
@@ -23,6 +31,7 @@ export type PruneErrorMeta = {
 	crossFsBytes: number;
 };
 
+/** Serializable error payload inside an `RpcResult` failure envelope. */
 export interface PruneErrorShape {
 	code: PruneErrorCode;
 	message: string;
@@ -31,13 +40,28 @@ export interface PruneErrorShape {
 	meta?: PruneErrorMeta;
 }
 
+/** Discriminated result envelope returned by all Prune RPC handlers. */
 export type RpcResult<T> =
 	{ ok: true; data: T } | { ok: false; error: PruneErrorShape };
 
+/**
+ * Wraps a successful payload in an `RpcResult` envelope.
+ * @param data - The success value to return.
+ * @returns An `ok: true` result envelope.
+ */
 export function ok<T>(data: T): RpcResult<T> {
 	return { ok: true, data };
 }
 
+/**
+ * Constructs a failed `RpcResult` envelope.
+ * @param code - Canonical `PruneErrorCode`.
+ * @param message - Human-readable error summary.
+ * @param details - Optional technical details or stderr output.
+ * @param recoverable - Whether the user can retry or recover from this error.
+ * @param meta - Optional structured metadata for interactive confirmation flows.
+ * @returns An `ok: false` result envelope.
+ */
 export function err<T = never>(
 	code: PruneErrorCode,
 	message: string,
@@ -57,6 +81,7 @@ export function err<T = never>(
 	};
 }
 
+/** Structured application error that maps cleanly to `PruneErrorShape` across RPC. */
 export class AppError extends Error {
 	readonly code: PruneErrorCode;
 	readonly details?: string;

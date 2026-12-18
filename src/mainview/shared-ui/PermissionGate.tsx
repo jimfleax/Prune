@@ -1,3 +1,10 @@
+/**
+ * @file PermissionGate.tsx
+ * @description Startup permission gate screen that prompts the user to install or update Prune's privileged helper before unlocking the workspace.
+ * @architecture Renders a framed window with `TitleBar` and evaluates `SystemCapabilities` via `resolvePermissionGateState`.
+ * @agent_note Immutable OSes bypass the helper requirement (`"ready"`); `PermissionPromptBody` is also reused in helper-setup modals.
+ */
+
 import {
 	AlertTriangle,
 	Loader2,
@@ -18,6 +25,8 @@ export type PermissionGateState = "checking" | "required" | "ready";
 /**
  * Determines whether the app should wait, block on the permission screen,
  * or unlock and render the full workspace.
+ * @param capabilities - Detected system capabilities, or `null` while loading.
+ * @returns `"checking"`, `"required"`, or `"ready"`.
  */
 export function resolvePermissionGateState(
 	capabilities: SystemCapabilities | null,
@@ -33,6 +42,12 @@ export function resolvePermissionGateState(
 	return "ready";
 }
 
+/**
+ * Renders the explanatory body copy and privilege-safety assurances for helper installation or update prompts.
+ * @component
+ * @param props - Whether the prompt is for updating an existing helper (`isUpdate`).
+ * @returns The rendered prompt body content.
+ */
 export function PermissionPromptBody({ isUpdate }: { isUpdate: boolean }) {
 	return (
 		<div className="space-y-3 text-xs text-[var(--ink-muted)] select-text">
@@ -67,6 +82,7 @@ export function PermissionPromptBody({ isUpdate }: { isUpdate: boolean }) {
 	);
 }
 
+/** Props for the {@link PermissionGate} component. */
 export interface PermissionGateProps {
 	gateState: Exclude<PermissionGateState, "ready">;
 	capabilities: SystemCapabilities | null;
@@ -79,6 +95,12 @@ export interface PermissionGateProps {
 	onOpenAbout?: () => void;
 }
 
+/**
+ * Displays the capability-check loading state or the admin-helper setup gate before the main workspace unlocks.
+ * @component
+ * @param props - Gate state, capabilities, alert banners, and action callbacks.
+ * @returns The rendered permission gate screen.
+ */
 export function PermissionGate({
 	gateState,
 	capabilities,

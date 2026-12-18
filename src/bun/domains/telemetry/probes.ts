@@ -1,3 +1,10 @@
+/**
+ * @file probes.ts
+ * @description Linux `/proc`, `/sys/class/hwmon`, and `systemd` parsers and async hardware probes.
+ * @architecture Telemetry domain adapter consumed by `TelemetryService` using an injectable `TelemetryFs` abstraction.
+ * @agent_note All file reads must go through `TelemetryFs` with `AbortSignal` propagation so cancelled ticks abort cleanly.
+ */
+
 import { readdir, readFile } from "node:fs/promises";
 import { join } from "node:path";
 import { type CommandRunner, throwIfAborted } from "#bun/platform/exec.ts";
@@ -21,6 +28,10 @@ const VIRTUAL_NET_PREFIXES = [
 ];
 const PHYSICAL_DISK_RE = /^(sd[a-z]+|vd[a-z]+|hd[a-z]+|nvme\d+n\d+|mmcblk\d+)$/;
 
+/**
+ * Creates the default Node/Bun filesystem adapter for telemetry probes.
+ * @returns A `TelemetryFs` implementation backed by `node:fs/promises`.
+ */
 export function createNodeTelemetryFs(): TelemetryFs {
 	return {
 		async readText(path: string, signal?: AbortSignal): Promise<string | null> {

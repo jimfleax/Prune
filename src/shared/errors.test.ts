@@ -1,3 +1,10 @@
+/**
+ * @file errors.test.ts
+ * @description Unit tests for shared typed error constructors, RPC error normalization, and confirmation metadata extraction.
+ * @architecture Validates `src/shared/errors.ts` contracts used across both main and webview processes.
+ * @agent_note Run via `bun run test`; keep tests aligned with any new `PruneErrorCode` or `PruneErrorMeta` variants.
+ */
+
 import { describe, expect, test } from "bun:test";
 import {
 	AppError,

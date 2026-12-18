@@ -1,3 +1,10 @@
+/**
+ * @file AppShell.tsx
+ * @description Top-level desktop application frame composing the title bar, sidebar navigation, main workspace, job drawer, and technical inspector.
+ * @architecture Consumes `useAppShell` and `useContextMenu` to coordinate layout chrome, degraded-mode banners, and animated drawer/inspector panels.
+ * @agent_note Keep layout chrome responsive to `shell.isMaximized` and `shell.activeTab`; overview tab removes outer main padding for full-bleed rendering.
+ */
+
 import {
 	AlertTriangle,
 	CheckCircle2,
@@ -38,11 +45,18 @@ import { SidebarNav } from "./SidebarNav";
 import { TechnicalInspector } from "./TechnicalInspector";
 import { TitleBar } from "./TitleBar";
 
+/** Props for the {@link AppShell} layout component. */
 export interface AppShellProps {
 	children: ReactNode;
 	onOpenAbout?: () => void;
 }
 
+/**
+ * Renders the primary application window chrome, navigation rail, main content area, job drawer, and inspector.
+ * @component
+ * @param props - Shell children and optional About modal trigger.
+ * @returns The complete desktop shell layout.
+ */
 export function AppShell({ children, onOpenAbout }: AppShellProps) {
 	const shell = useAppShell();
 	const { openContextMenu } = useContextMenu();

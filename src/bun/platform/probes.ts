@@ -1,7 +1,15 @@
+/**
+ * @file probes.ts
+ * @description Read-only Linux sysfs and CLI probes for power supply status, systemd journal disk usage, and orphan packages.
+ * @architecture Platform-layer probe helpers in `src/bun/platform/` used by `updates`, `cleaner`, and `firmware-drivers` domains.
+ * @agent_note Keep probes side-effect free and tolerant of missing sysfs paths or absent package managers.
+ */
+
 import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import type { CommandRunner } from "./exec";
 
+/** Aggregated battery and AC power state read from `/sys/class/power_supply`. */
 export interface PowerSupplyStatus {
 	hasBattery: boolean;
 	acOnline: boolean;

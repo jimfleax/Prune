@@ -1,3 +1,9 @@
+/**
+ * @file mosaic-shader-background.tsx
+ * @description Interactive Canvas 2D mosaic background component with pointer hover, click ripples, and cutout hollows.
+ * @architecture React wrapper around `mosaic-grid-engine.ts` used by `OverviewPanel` to render the hero backdrop.
+ * @agent_note Respects `prefers-reduced-motion` and `data-reduced-motion`; exposes `emitRipple` via `MosaicShaderHandle`.
+ */
 "use client";
 
 import * as React from "react";

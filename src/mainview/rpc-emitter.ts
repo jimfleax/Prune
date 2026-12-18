@@ -1,3 +1,9 @@
+/**
+ * @file rpc-emitter.ts
+ * @description Lightweight, snapshot-safe typed publish-subscribe event emitter for webview RPC events.
+ * @architecture Core event bus primitive used by `rpc-client.ts` to fan out backend push messages to UI subscribers.
+ * @agent_note Zero DOM or Electrobun imports so it can be unit-tested in pure Bun.
+ */
 export type RpcEventListener<T> = (payload: T) => void;
 
 /** Typed publish-subscribe emitter keyed by event channel name. */

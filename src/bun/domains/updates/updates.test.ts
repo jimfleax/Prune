@@ -1,3 +1,10 @@
+/**
+ * @file updates.test.ts
+ * @description Unit tests for package manager output parsers, canonical digest computation, and `UpdatesService` apply guards.
+ * @architecture Colocated domain test suite exercising `parsers.ts` and `UpdatesService` with mocked `CommandRunner`, `statfs`, and helper transports.
+ * @agent_note Use `UpdatesEnvironment` overrides for sysfs power and `statfs` checks instead of probing the host.
+ */
+
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { createHash } from "node:crypto";
 import {

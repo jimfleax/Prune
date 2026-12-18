@@ -1,3 +1,10 @@
+/**
+ * @file parsers.ts
+ * @description Parses package manager CLI output (`dnf`, `apt`, `pacman`, `flatpak`, `zypper`, `snap`) and computes canonical update digests.
+ * @architecture Updates domain adapter consumed by `UpdatesService` to normalize heterogeneous package manager outputs into `UpdatePackageItem[]`.
+ * @agent_note `computeUpdatesDigest` must stay byte-for-byte compatible with `_compute_canonical_digest` in `ops/helper/prune_helper_core.py`.
+ */
+
 import { createHash } from "node:crypto";
 import type { UpdatePackageItem, UpdateTag } from "#shared/schemas/updates.ts";
 

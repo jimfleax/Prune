@@ -1,3 +1,10 @@
+/**
+ * @file service.ts
+ * @description Manages storage scan jobs, cached insights, Btrfs subvolume inspection, file-manager reveal, and trash staging.
+ * @architecture Core service of the storage domain slice, coordinating `JobSupervisor`, `PruneDatabase`, `TrashService`, and `scanner.ts`.
+ * @agent_note Validates root paths against excluded/manual-FUSE mounts before canonicalizing with `realpathSync`.
+ */
+
 import { existsSync, lstatSync, realpathSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, resolve } from "node:path";
@@ -52,6 +59,9 @@ function normalizeRootPath(
 	}
 }
 
+/**
+ * Coordinates storage usage scans, Btrfs subvolume queries, and safe trash staging.
+ */
 export class StorageService {
 	private readonly supervisor: JobSupervisor;
 	private readonly db: PruneDatabase;

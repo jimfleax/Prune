@@ -1,3 +1,10 @@
+/**
+ * @file nav-items.ts
+ * @description Central registry of primary and secondary navigation tabs, icons, titles, and command-palette keywords.
+ * @architecture Consumed by `SidebarNav.tsx`, `CommandPalette.tsx`, `ContextMenu.tsx`, and `shell-store.ts` as the single source of truth for routes.
+ * @agent_note Keep `PRIMARY_NAV` and `SECONDARY_NAV` aligned with `NavTabId` in `shell-store.ts`.
+ */
+
 import {
 	ArchiveRestore,
 	BrushCleaning,
@@ -11,6 +18,7 @@ import {
 } from "lucide-react";
 import type { NavTabId } from "./AppContext";
 
+/** Metadata describing a single navigation destination in the shell and command palette. */
 export interface NavItem {
 	id: NavTabId;
 	label: string;

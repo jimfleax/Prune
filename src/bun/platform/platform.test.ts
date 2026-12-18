@@ -1,3 +1,10 @@
+/**
+ * @file platform.test.ts
+ * @description Unit tests for `src/bun/platform/` primitives including mount classification, capability probing, log redaction, and test sandboxes.
+ * @architecture Tests `mounts.ts`, `distro.ts`, `probes.ts`, `logger.ts`, `exec.ts`, and `test-shim.ts` using mocked runners and sandboxes.
+ * @agent_note Run via `bun run test`; never touch real `/usr/lib/prune` or system mounts in unit tests.
+ */
+
 import { describe, expect, test } from "bun:test";
 import {
 	existsSync,

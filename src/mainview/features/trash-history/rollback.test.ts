@@ -1,3 +1,9 @@
+/**
+ * @file rollback.test.ts
+ * @description Unit tests for `buildRollbackCommand` across Snapper, Timeshift, and persisted note hints.
+ * @architecture Verifies rollback CLI synthesis in pure Bun without DOM or backend dependencies.
+ * @agent_note Run with `bun run test`; keep `makeHistoryItem` and `makeCaps` fixtures aligned with `#shared/schemas/system.ts`.
+ */
 import { describe, expect, test } from "bun:test";
 import type {
 	ActionHistoryDto,

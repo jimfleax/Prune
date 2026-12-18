@@ -1,3 +1,10 @@
+/**
+ * @file trash.ts
+ * @description Safe XDG/Prune staging trash service (`TrashService`) with canonical path guards, OSTree `/var/home` support, and cross-FS confirmation.
+ * @architecture Engine-layer filesystem service in `src/bun/engine/` persisting metadata in `PruneDatabase` and notifying `EngineEventBus`.
+ * @agent_note Never allow staging protected system paths or symlinks; cross-filesystem moves over 1 GB require `confirmLargeCrossFs`.
+ */
+
 import { randomUUID } from "node:crypto";
 import {
 	type CopySyncOptions,

@@ -1,3 +1,10 @@
+/**
+ * @file TitleBar.tsx
+ * @description Custom desktop window title bar with drag region, refresh/hard-reload button, inspector toggle, About trigger, and window controls.
+ * @architecture Uses `rpc.request.getAppVersion()` and window control RPCs from `../rpc-client`, plus `useContextMenu` for right-click window actions.
+ * @agent_note Short-press on the refresh button triggers `onRefreshData`; holding for `LONG_PRESS_MS` triggers a full `window.location.reload()`.
+ */
+
 import {
 	Copy,
 	Info,
@@ -28,6 +35,7 @@ const HARD_RELOAD_FALLBACK_MS = 2000;
 const DRAG_STYLE = { "--electrobun-app-region": "drag" } as CSSProperties;
 const NO_DRAG_STYLE = { "--electrobun-app-region": "no-drag" } as CSSProperties;
 
+/** Props for the {@link TitleBar} component. */
 export interface TitleBarProps {
 	onRefreshData?: () => void | Promise<void>;
 	capabilities: SystemCapabilities | null;
@@ -39,6 +47,12 @@ export interface TitleBarProps {
 	onOpenAbout?: () => void;
 }
 
+/**
+ * Renders the custom draggable window title bar and window management controls.
+ * @component
+ * @param props - Capabilities, window maximization state, inspector toggle, and refresh/about callbacks.
+ * @returns The rendered title bar header.
+ */
 export function TitleBar({
 	onRefreshData,
 	capabilities,

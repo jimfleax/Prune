@@ -1,7 +1,16 @@
+/**
+ * @file overview.ts
+ * @description Shared DTOs for the system health overview summary and One-Tap Optimize workflow progress.
+ * @architecture Shared schema in `src/shared/schemas/` consumed by `src/bun/domains/overview/` and `src/mainview/features/overview/`.
+ * @agent_note `OneTapStepId` order and status values are mirrored by the overview UI stepper.
+ */
+
 import type { InspectorMetadata } from "./system";
 
+/** High-level system health classification displayed on the overview dashboard. */
 export type SystemHealthStatus = "Healthy" | "Attention" | "Action Needed";
 
+/** Aggregated system health snapshot combining storage, updates, firmware, and systemd status. */
 export interface OverviewSummary {
 	status: SystemHealthStatus;
 	statusReason: string;
@@ -17,6 +26,7 @@ export interface OverviewSummary {
 	inspector: InspectorMetadata;
 }
 
+/** Ordered step identifiers for the One-Tap Optimize pipeline. */
 export type OneTapStepId =
 	| "scan_diagnose"
 	| "update_native"
@@ -28,6 +38,7 @@ export type OneTapStepId =
 type OneTapStepStatus =
 	"pending" | "running" | "succeeded" | "skipped" | "failed" | "cancelled";
 
+/** Execution state of an individual One-Tap Optimize step. */
 export interface OneTapStepRecord {
 	id: OneTapStepId;
 	label: string;
@@ -40,6 +51,7 @@ export interface OneTapStepRecord {
 type OneTapRunPhase =
 	"scanning" | "optimizing" | "completed" | "cancelled" | "failed";
 
+/** Live or completed report for a One-Tap Optimize run. */
 export interface OneTapOptimizeReport {
 	jobId: string;
 	phase: OneTapRunPhase;

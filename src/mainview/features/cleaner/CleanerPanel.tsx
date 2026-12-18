@@ -1,3 +1,9 @@
+/**
+ * @file CleanerPanel.tsx
+ * @description System cleaner feature panel displaying tiered cleanup targets, dry-run previews, and confirmation sheets.
+ * @architecture Feature slice in `src/mainview/features/cleaner/` communicating with the backend via `rpc.request` and `subscribeJobUpdates`.
+ * @agent_note Enforces `previewHash` verification, `high-friction` phrase confirmation, and `EXDEV` cross-device fallback prompts.
+ */
 import {
 	AlertTriangle,
 	CheckSquare,

@@ -1,3 +1,10 @@
+/**
+ * @file overview.test.ts
+ * @description Unit tests for `OverviewService` Smart Scan, One-Tap Optimize orchestration, and partial-failure handling.
+ * @architecture Colocated domain test suite exercising `OverviewService` with mocked sibling ports, `PruneDatabase`, and `PrivilegeSessionManager`.
+ * @agent_note Use `OverviewServiceDeps` port mocks to test orchestration logic without invoking real OS commands.
+ */
+
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import {
 	existsSync,

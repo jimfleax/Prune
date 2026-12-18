@@ -1,11 +1,39 @@
+/**
+ * @file index.ts
+ * @description Public barrel and RPC handler factory for the updates domain slice.
+ * @architecture Domain entry point wiring `UpdatesService` to `#shared/rpc.ts` handlers.
+ * @agent_note Sibling domains (except `overview`) must never import this file; keep `parsers.ts` internal.
+ */
+
 import type {
 	JobSupervisor,
 	PrivilegeSessionManager,
 	PruneDatabase,
 } from "#bun/engine/index.ts";
+/**
+ * @file index.ts
+ * @description Public barrel and RPC handler factory for the updates domain slice.
+ * @architecture Domain entry point wiring `UpdatesService` to `#shared/rpc.ts` handlers.
+ * @agent_note Sibling domains (except `overview`) must never import this file; keep `parsers.ts` internal.
+ */
+
 import type { CommandRunner } from "#bun/platform/exec.ts";
 import { ok, toRpcError } from "#shared/errors.ts";
+/**
+ * @file index.ts
+ * @description Public barrel and RPC handler factory for the updates domain slice.
+ * @architecture Domain entry point wiring `UpdatesService` to `#shared/rpc.ts` handlers.
+ * @agent_note Sibling domains (except `overview`) must never import this file; keep `parsers.ts` internal.
+ */
+
 import type { PruneRequestHandlers } from "#shared/rpc.ts";
+/**
+ * @file index.ts
+ * @description Public barrel and RPC handler factory for the updates domain slice.
+ * @architecture Domain entry point wiring `UpdatesService` to `#shared/rpc.ts` handlers.
+ * @agent_note Sibling domains (except `overview`) must never import this file; keep `parsers.ts` internal.
+ */
+
 import type { SystemCapabilities } from "#shared/schemas/system.ts";
 import { type UpdatesEnvironment, UpdatesService } from "./service";
 

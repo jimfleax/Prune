@@ -1,3 +1,10 @@
+/**
+ * @file firmware-drivers.test.ts
+ * @description Unit tests for `FirmwareDriversService`, `fwupd` JSON parsing, PCI driver probing, and AC power checks.
+ * @architecture Colocated domain test suite exercising `FirmwareDriversService` with mocked `CommandRunner`, fake sysfs trees, and stubbed privilege sessions.
+ * @agent_note Keep sysfs fixtures inside temporary `/tmp` directories and pass `env` overrides rather than reading host `/sys`.
+ */
+
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";

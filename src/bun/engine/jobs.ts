@@ -1,3 +1,10 @@
+/**
+ * @file jobs.ts
+ * @description Lane-based background job scheduler (`JobSupervisor`) with `lockScope` mutual exclusion, deduplication, and commit-guarded cancellation.
+ * @architecture Core engine component in `src/bun/engine/` persisting job state/logs to `PruneDatabase` and streaming updates via `EngineEventBus`.
+ * @agent_note Never import `domains/` here; jobs must check `isJobCancelled(ctx)` and call `ctx.markCommitted()` before irreversible commits.
+ */
+
 import { randomUUID } from "node:crypto";
 import { AppError } from "#shared/errors.ts";
 import type {
@@ -21,6 +28,7 @@ const LANE_CONCURRENCY: Record<JobLane, number> = {
 const MAX_QUEUE_PER_LANE = 10;
 const MAX_LOG_LINES_PER_JOB = 2000;
 
+/** Execution context passed to each running job's `run` callback. */
 export interface JobExecutionContext {
 	jobId: string;
 	signal: AbortSignal;
@@ -47,6 +55,7 @@ export function isJobCancelled(
 	);
 }
 
+/** Submission descriptor for queuing a new background job on `JobSupervisor`. */
 export interface SubmitJobRequest {
 	domain: DomainId;
 	kind: string;
@@ -77,6 +86,7 @@ interface ActiveEntry {
 	commitGuardWaiters: Set<() => void>;
 }
 
+/** Schedules, deduplicates, and supervises background jobs across concurrency-bounded lanes. */
 export class JobSupervisor {
 	private readonly db: PruneDatabase;
 	private readonly bus: EngineEventBus;

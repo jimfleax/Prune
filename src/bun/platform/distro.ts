@@ -1,3 +1,10 @@
+/**
+ * @file distro.ts
+ * @description Probes Linux distribution identity, package managers, snapshot tools, Polkit agent, and privileged helper installation state.
+ * @architecture Platform-layer probe in `src/bun/platform/` using `CommandRunner`, `mounts.ts`, and `helper-assets.ts`; injected with `CapabilityProbeDeps` for testing.
+ * @agent_note Never import `engine/` or `domains/` here; helper verification enforces strict root ownership (`uid=0`, `gid=0`, no group/world write bits).
+ */
+
 import { createHash } from "node:crypto";
 import { constants } from "node:fs";
 import { access, readdir, readFile, stat } from "node:fs/promises";
@@ -32,6 +39,7 @@ export interface FileStatResult {
 	mode: number;
 }
 
+/** Injectable filesystem and probe dependencies for unit-testing capability detection. */
 export interface CapabilityProbeDeps {
 	readOsRelease?: () => Promise<string>;
 	readMountInfo?: () => Promise<string>;

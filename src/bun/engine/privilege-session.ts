@@ -1,3 +1,10 @@
+/**
+ * @file privilege-session.ts
+ * @description Manages `pkexec` privileged helper sessions, NDJSON IPC framing, lease timeouts, and job-scoped cancellation/progress bridging.
+ * @architecture Engine-layer privilege broker in `src/bun/engine/` communicating with `/usr/lib/prune/prune-helper-*` over stdin/stdout NDJSON.
+ * @agent_note Never construct shell strings for `pkexec`; all privileged actions must be typed in `HelperActionMap`.
+ */
+
 import { randomUUID } from "node:crypto";
 import { AppError, type PruneErrorCode } from "#shared/errors.ts";
 import {
@@ -18,6 +25,7 @@ import type { JobExecutionContext } from "./jobs";
 export const MAX_NDJSON_FRAME_BYTES = 65_536;
 export const TERMINATE_SIGKILL_GRACE_MS = 500;
 
+/** Privilege helper execution scope (`session` for leased maintenance, `firmware` for fwupd). */
 export type HelperScope = "session" | "firmware";
 
 type HelperCommandResult = {

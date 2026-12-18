@@ -1,3 +1,10 @@
+/**
+ * @file SidebarNav.test.ts
+ * @description Unit tests for navigation registry, keyboard traversal, sidebar collapse rules, and footer status metadata.
+ * @architecture Tests pure helpers from `./nav-items` and `./SidebarNav` using `bun:test` with synthetic capability and job fixtures.
+ * @agent_note Update expected tab counts or breakpoint values here if navigation items or `SIDEBAR_AUTO_COLLAPSE_BREAKPOINT_PX` change.
+ */
+
 import { describe, expect, test } from "bun:test";
 import type {
 	JobRecord,

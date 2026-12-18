@@ -1,3 +1,9 @@
+/**
+ * @file rpc-client.ts
+ * @description Electrobun webview RPC client, Electroview bridge initializer, and typed event subscription helpers.
+ * @architecture Bridges `PruneRPCSchema` webview messages into `rpcEvents` (`createRpcEventEmitter`) for consumption by React stores and hooks.
+ * @agent_note Safe to import in headless/test environments without `window`; `initElectroview` is a no-op when `window` or `ElectroviewCtor` is absent.
+ */
 import { defineElectrobunRPC } from "electrobun/rpc";
 import type { Electroview } from "electrobun/view";
 import type { PruneRPCSchema } from "#shared/rpc.ts";

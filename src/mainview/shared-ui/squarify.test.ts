@@ -1,3 +1,10 @@
+/**
+ * @file squarify.test.ts
+ * @description Unit tests for `computeSquarifiedTreemap` layout performance/area conservation and basic formatters.
+ * @architecture Tests `./squarify` and `./format` using `bun:test`.
+ * @agent_note Verifies that treemap tiling completes well within a 16ms frame budget and preserves total container area.
+ */
+
 import { describe, expect, test } from "bun:test";
 import { formatBytes, mapReducedMotion } from "./format";
 import { computeSquarifiedTreemap } from "./squarify";

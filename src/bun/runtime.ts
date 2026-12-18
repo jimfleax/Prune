@@ -1,3 +1,10 @@
+/**
+ * @file runtime.ts
+ * @description Composition root (`BackendRuntime`) instantiating engine services, all six domain slices, and unified `PruneRequestHandlers`.
+ * @architecture Central backend orchestrator in `src/bun/` bridging `src/bun/engine/`, `src/bun/domains/*`, and `src/bun/index.ts`.
+ * @agent_note All domain slices are wired here; keep `shutdown()` commit-guard-aware so active mutations are not aborted mid-commit.
+ */
+
 import { chmodSync, mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import {

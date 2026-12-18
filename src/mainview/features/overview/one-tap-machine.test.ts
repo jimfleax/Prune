@@ -1,3 +1,9 @@
+/**
+ * @file one-tap-machine.test.ts
+ * @description Unit tests for the `one-tap-machine` state machine transitions, timers, and reduced-motion timings.
+ * @architecture Verifies pure state transitions for `idle -> scanning -> optimizing -> completing -> idle` in Bun.
+ * @agent_note Run with `bun run test`; keep all assertions pure without React or DOM timers.
+ */
 import { describe, expect, test } from "bun:test";
 import type { OneTapOptimizeReport } from "#shared/schemas/overview.ts";
 import {

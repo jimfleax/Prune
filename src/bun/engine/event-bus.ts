@@ -1,3 +1,10 @@
+/**
+ * @file event-bus.ts
+ * @description Coalescing event bus (`EngineEventBus`) that batches high-frequency job logs and storage tree deltas before pushing to the webview.
+ * @architecture Engine-layer pub/sub bridge in `src/bun/engine/` decoupling backend domains from `src/bun/index.ts` RPC push sinks.
+ * @agent_note Call `flushNow()` on shutdown or test teardown to drain pending timers.
+ */
+
 import type { OneTapOptimizeReport } from "#shared/schemas/overview.ts";
 import type { StorageTreeDeltaEvent } from "#shared/schemas/storage.ts";
 import type {
@@ -8,6 +15,7 @@ import type {
 } from "#shared/schemas/system.ts";
 import type { TelemetrySnapshot } from "#shared/schemas/telemetry.ts";
 
+/** Sink interface implemented by the RPC layer to forward coalesced engine events to the webview. */
 export interface EventBusSink {
 	jobUpdated(job: JobRecord): void;
 	jobLogBatch(batch: JobLogBatchEvent): void;

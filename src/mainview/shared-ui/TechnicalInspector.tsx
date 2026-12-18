@@ -1,3 +1,10 @@
+/**
+ * @file TechnicalInspector.tsx
+ * @description Right-hand details and logs drawer displaying target metadata, exact command `argv`, and live task log output.
+ * @architecture Renders inside `AppShell` and reads `JobRecord` and `JobLogEntry` data passed from the shell store.
+ * @agent_note Provides right-click context menu actions to copy the exact `argv` command or the last 50 log lines.
+ */
+
 import { Copy, Info, Layers, Terminal, X } from "lucide-react";
 import type {
 	JobLogEntry,
@@ -20,6 +27,12 @@ import {
 	StatusIndicator,
 } from "./primitives";
 
+/**
+ * Renders the technical details and task-log inspector panel.
+ * @component
+ * @param props - Current capabilities, selected inspector target, job list, log map, and close callback.
+ * @returns The rendered inspector aside panel.
+ */
 export function TechnicalInspector({
 	capabilities,
 	target,

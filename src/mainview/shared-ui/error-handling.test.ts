@@ -1,3 +1,10 @@
+/**
+ * @file error-handling.test.ts
+ * @description Unit tests for `resolveApplyErrorOutcome` mapping RPC error shapes to UI outcomes.
+ * @architecture Tests pure error-classification logic in `./error-handling` using `PruneErrorShape` fixtures.
+ * @agent_note Keep both typed `meta` and legacy JSON `details` confirmation error cases covered.
+ */
+
 import { describe, expect, test } from "bun:test";
 import type { PruneErrorShape } from "#shared/errors.ts";
 import { resolveApplyErrorOutcome } from "./error-handling";

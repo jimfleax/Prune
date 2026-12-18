@@ -1,3 +1,10 @@
+/**
+ * @file rpc.ts
+ * @description Defines `PruneRPCSchema`, the typed bidirectional Electrobun RPC contract between main and webview.
+ * @architecture Central boundary contract in `src/shared/` consumed by `src/bun/index.ts` and `src/mainview/rpc-client.ts`.
+ * @agent_note Every request and webview message added here must have a matching handler in `src/bun/` and caller in `src/mainview/`.
+ */
+
 import type { RPCSchema } from "electrobun/rpc";
 import type { RpcResult } from "./errors";
 import type { CleanupPreviewResult, CleanupTargetId } from "./schemas/cleaner";
@@ -27,6 +34,7 @@ import type {
 import type { TelemetrySnapshot } from "./schemas/telemetry";
 import type { UpdateSummary } from "./schemas/updates";
 
+/** Typed Electrobun RPC schema defining bun-side requests and webview-side push messages. */
 export type PruneRPCSchema = {
 	bun: RPCSchema<{
 		requests: {

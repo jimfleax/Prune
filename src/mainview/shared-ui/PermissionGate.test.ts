@@ -1,3 +1,10 @@
+/**
+ * @file PermissionGate.test.ts
+ * @description Unit tests for `resolvePermissionGateState` across capability loading, helper status, and immutable OS states.
+ * @architecture Tests pure gating logic exported from `./PermissionGate` using synthetic `SystemCapabilities` fixtures.
+ * @agent_note Update fixtures if `SystemCapabilities` gains new fields in `#shared/schemas/system.ts`.
+ */
+
 import { describe, expect, test } from "bun:test";
 import type { SystemCapabilities } from "#shared/schemas/system.ts";
 import { resolvePermissionGateState } from "./PermissionGate";

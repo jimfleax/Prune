@@ -1,3 +1,10 @@
+/**
+ * @file trash.test.ts
+ * @description Unit tests for `TrashService` path canonicalization, OSTree `/var/home` handling, protected dotfile guards, and restore collisions.
+ * @architecture Tests `src/bun/engine/trash.ts` with `PruneDatabase` and `EngineEventBus` inside an isolated `/tmp/prune-sandbox-trash-*` directory.
+ * @agent_note Run via `bun run test`; always restore `HOME` and `XDG_DATA_HOME` in `afterEach`.
+ */
+
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import {
 	existsSync,

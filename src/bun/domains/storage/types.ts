@@ -1,3 +1,10 @@
+/**
+ * @file types.ts
+ * @description Internal TypeScript interfaces for storage scanner options and scan output.
+ * @architecture Domain-local type definitions shared between `scanner.ts` and `service.ts`.
+ * @agent_note Keep RPC-facing storage DTOs in `src/shared/schemas/storage.ts`; this file is for backend-internal types only.
+ */
+
 import type { Dirent, Stats } from "node:fs";
 import type { LargeFileEntry, StorageNode } from "#shared/schemas/storage.ts";
 import type {

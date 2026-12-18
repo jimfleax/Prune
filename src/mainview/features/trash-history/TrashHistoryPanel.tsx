@@ -1,3 +1,9 @@
+/**
+ * @file TrashHistoryPanel.tsx
+ * @description Trash & Action History panel for restoring or purging staged trash items and inspecting rollbackable operations.
+ * @architecture Feature slice in `src/mainview/features/trash-history/` subscribing to `trashUpdated` and `jobUpdated` events.
+ * @agent_note Uses `buildRollbackCommand` from `./rollback` to display terminal rollback instructions for `updates` history entries.
+ */
 import {
 	AlertTriangle,
 	CheckSquare,

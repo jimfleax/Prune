@@ -1,3 +1,9 @@
+/**
+ * @file dialog.tsx
+ * @description Radix UI modal dialog primitives styled with Prune's surface, border, and z-index tokens.
+ * @architecture UI primitive layer in `src/mainview/components/ui/` used by `CommandDialog` and modal sheets.
+ * @agent_note Uses `--z-modal` and `--surface-overlay` CSS variables; keep `DialogTitle` accessible.
+ */
 import * as DialogPrimitive from "@radix-ui/react-dialog";
 import { X } from "lucide-react";
 import * as React from "react";

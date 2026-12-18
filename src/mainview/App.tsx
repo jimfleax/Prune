@@ -1,3 +1,9 @@
+/**
+ * @file App.tsx
+ * @description Root React application component managing shell state, theme synchronization, privilege gating, and view routing.
+ * @architecture Top-level UI orchestrator in `src/mainview/` connecting `createShellStore`, `AppShell`, `ContextMenuProvider`, and all feature panels.
+ * @agent_note Preserves `MotionConfig` reduced-motion mapping and startup smart-scan triggers; do not bypass `PermissionGate` or `BootScreen`.
+ */
 import { MotionConfig } from "motion/react";
 import {
 	useCallback,

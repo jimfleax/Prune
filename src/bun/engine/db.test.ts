@@ -1,3 +1,10 @@
+/**
+ * @file db.test.ts
+ * @description Unit tests for `PruneDatabase` settings persistence, validation, and privilege lease timeout resolution.
+ * @architecture Tests `src/bun/engine/db.ts` and `src/shared/schemas/system.ts` inside an isolated `/tmp/prune-sandbox-db-*` directory.
+ * @agent_note Run via `bun run test`; always close `db` and clean up `sandboxDir` in `afterEach`.
+ */
+
 import { Database } from "bun:sqlite";
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";

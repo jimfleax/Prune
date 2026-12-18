@@ -1,3 +1,9 @@
+/**
+ * @file TelemetryPanel.tsx
+ * @description Live system telemetry panel rendering CPU, memory, disk I/O, network, temperature, and fan charts.
+ * @architecture Feature slice in `src/mainview/features/telemetry/` subscribing to `telemetryTick` and querying `getTelemetryHistory`.
+ * @agent_note Uses `recharts` (`AreaChart`, `LineChart`) with configurable time windows (`5m` to `30d`) and pause/resume controls.
+ */
 import {
 	AlertTriangle,
 	Copy,

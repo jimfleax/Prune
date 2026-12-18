@@ -1,5 +1,13 @@
+/**
+ * @file exec.ts
+ * @description Safe argv-only `CommandRunner` abstraction and Bun subprocess implementation with process-group cancellation and line streaming.
+ * @architecture Core platform primitive in `src/bun/platform/` used by all backend domains and engine components to execute OS commands.
+ * @agent_note Never pass shell strings (`sh -c`); always pass explicit `string[]` argv arrays and honor `AbortSignal` for clean SIGTERM/SIGKILL teardown.
+ */
+
 import { AppError } from "#shared/errors.ts";
 
+/** Result returned by `CommandRunner.run` or `CommandRunner.stream`. */
 export interface CommandResult {
 	exitCode: number;
 	stdout: string;
@@ -38,6 +46,7 @@ export type StreamLineHandler = (
 	line: string,
 ) => void;
 
+/** Abstraction for executing OS commands via explicit argv arrays without shell interpolation. */
 export interface CommandRunner {
 	run(argv: string[], options?: CommandOptions): Promise<CommandResult>;
 	stream(

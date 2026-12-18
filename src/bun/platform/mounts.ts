@@ -1,3 +1,10 @@
+/**
+ * @file mounts.ts
+ * @description Parses `/proc/self/mountinfo` and classifies filesystems into tier1, best-effort, manual-fuse, or excluded mounts.
+ * @architecture Platform-layer mount probe in `src/bun/platform/` consumed by `distro.ts` and storage/cleaner domains.
+ * @agent_note Duplicate bind mounts and virtual/network filesystems are excluded automatically to prevent double-counting or hangs.
+ */
+
 import { readFile } from "node:fs/promises";
 import type {
 	FilesystemType,

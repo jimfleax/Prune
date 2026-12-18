@@ -1,3 +1,10 @@
+/**
+ * @file privilege-session.test.ts
+ * @description Unit tests for `PrivilegeSessionManager` lease lifecycle, job context bridging, and transport teardown.
+ * @architecture Tests `src/bun/engine/privilege-session.ts` using mock `HelperTransport` implementations.
+ * @agent_note Run via `bun run test`; verifies AbortSignal listener cleanup and `TERMINATE_SIGKILL_GRACE_MS` escalation.
+ */
+
 import { describe, expect, test } from "bun:test";
 import { AppError } from "#shared/errors.ts";
 import type {

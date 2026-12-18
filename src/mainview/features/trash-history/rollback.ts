@@ -1,3 +1,9 @@
+/**
+ * @file rollback.ts
+ * @description Pure helper that resolves Snapper or Timeshift rollback CLI commands from update history records.
+ * @architecture Domain helper in `src/mainview/features/trash-history/` used by `TrashHistoryPanel` and tested by `rollback.test.ts`.
+ * @agent_note Prefers persisted `inspector.notes` command hints before synthesizing from `SystemCapabilities` and `rollbackRef`.
+ */
 import type {
 	ActionHistoryDto,
 	SystemCapabilities,

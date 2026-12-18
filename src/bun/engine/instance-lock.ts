@@ -1,3 +1,10 @@
+/**
+ * @file instance-lock.ts
+ * @description Single-instance Unix domain socket lock that notifies an already-running Prune window to activate.
+ * @architecture Engine-layer lifecycle utility in `src/bun/engine/` used by `src/bun/index.ts` during app startup.
+ * @agent_note Socket is placed under `$XDG_RUNTIME_DIR/prune/instance.sock` (or `resolvePruneDataDir()`) with `0700` directory permissions.
+ */
+
 import { chmodSync, existsSync, mkdirSync, unlinkSync } from "node:fs";
 import { createConnection, createServer, type Server } from "node:net";
 import { dirname, join } from "node:path";
@@ -12,6 +19,7 @@ function resolveInstanceSocketPath(): string {
 	return join(base, "instance.sock");
 }
 
+/** Handle returned by `acquireInstanceLock` indicating lock ownership and providing cleanup. */
 export interface InstanceLockHandle {
 	acquired: boolean;
 	socketPath: string;
@@ -41,6 +49,12 @@ function tryNotifyExistingInstance(socketPath: string): Promise<boolean> {
 	});
 }
 
+/**
+ * Attempts to acquire the single-instance Unix socket lock, or signals the existing instance to activate.
+ * @param onActivate - Callback invoked when a second instance sends an `"activate"` message.
+ * @param socketPath - Optional override for the Unix socket path (used in tests).
+ * @returns An `InstanceLockHandle` with `acquired: true` if this process owns the lock.
+ */
 export async function acquireInstanceLock(
 	onActivate?: () => void,
 	socketPath: string = resolveInstanceSocketPath(),

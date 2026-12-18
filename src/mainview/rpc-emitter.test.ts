@@ -1,3 +1,9 @@
+/**
+ * @file rpc-emitter.test.ts
+ * @description Unit tests for `createRpcEventEmitter` and headless safety of `rpc-client`.
+ * @architecture Verifies typed event delivery, idempotent unsubscription, snapshot iteration, and `window`-less `rpc-client` imports.
+ * @agent_note Run with `bun run test`; do not introduce DOM dependencies here.
+ */
 import { describe, expect, test } from "bun:test";
 import { createRpcEventEmitter } from "./rpc-emitter";
 

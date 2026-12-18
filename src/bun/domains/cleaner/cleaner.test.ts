@@ -1,3 +1,10 @@
+/**
+ * @file cleaner.test.ts
+ * @description Sandboxed unit tests for `CleanerService`, browser lock detection, TOCTOU checks, and cleanup execution.
+ * @architecture Colocated domain test suite exercising `CleanerService` and `targets.ts` against temporary `/tmp` sandboxes and mocked `CommandRunner`s.
+ * @agent_note Never point test fixtures at real user home directories; always use `mkdtempSync("/tmp/prune-sandbox-cleaner-")` or `createTestSandbox()`.
+ */
+
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import {
 	existsSync,

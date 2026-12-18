@@ -1,3 +1,10 @@
+/**
+ * @file service.ts
+ * @description Orchestrates cleaner preview scans, safe-target planning, and privileged/unprivileged cleanup jobs.
+ * @architecture Core service of the cleaner domain slice, coordinating `JobSupervisor`, `PruneDatabase`, `PrivilegeSessionManager`, `TrashService`, and cleaner adapters.
+ * @agent_note Enforces preview-hash matching, TOCTOU browser-lock re-checks, and high-friction double-confirmation before mutating any target.
+ */
+
 import { createHash, randomUUID } from "node:crypto";
 import { existsSync, lstatSync } from "node:fs";
 import {
@@ -141,6 +148,12 @@ function createTargetMutationTracker(
 	return { markMutated, record };
 }
 
+/**
+ * Selects safe one-tap cleanup targets split into privileged and unprivileged IDs based on preview state and host capabilities.
+ * @param items - Preview items from the latest cleaner scan.
+ * @param caps - Detected system capabilities.
+ * @returns Partitioned target IDs for privileged and unprivileged execution.
+ */
 export function planSafeTargets(
 	items: CleanupPreviewItem[],
 	caps: SystemCapabilities,
@@ -177,6 +190,9 @@ export function planSafeTargets(
 	return { privilegedIds, unprivilegedIds };
 }
 
+/**
+ * Manages asynchronous cleanup preview scans, cached snapshot retrieval, and validated cleanup apply jobs.
+ */
 export class CleanerService {
 	private readonly supervisor: JobSupervisor;
 	private readonly db: PruneDatabase;

@@ -1,3 +1,9 @@
+/**
+ * @file SettingsPanel.tsx
+ * @description Application settings panel organizing appearance, security, and database maintenance controls into tabs.
+ * @architecture Feature slice in `src/mainview/features/settings/` delegating metadata to `settings-meta.ts` and live previews to `SettingsPreviews.tsx`.
+ * @agent_note Persists changes via `shell.updateSettings` and `rpc.request` for DB compaction and diagnostics export.
+ */
 import {
 	Database,
 	Download,

@@ -1,3 +1,9 @@
+/**
+ * @file main.tsx
+ * @description Webview entry point that initializes the Electrobun RPC bridge and mounts the React root.
+ * @architecture Bootstraps `Electroview` via `initElectroview` before rendering `App` into `#root`.
+ * @agent_note Must call `initElectroview(Electroview)` before `App` mounts so RPC subscriptions are ready.
+ */
 import { Electroview } from "electrobun/view";
 import { StrictMode } from "react";
 import { createRoot } from "react-dom/client";

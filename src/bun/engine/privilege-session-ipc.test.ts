@@ -1,3 +1,10 @@
+/**
+ * @file privilege-session-ipc.test.ts
+ * @description IPC integration tests between `PrivilegeSessionManager` and the real Python `ops/helper/prune-helper-session` script.
+ * @architecture Exercises NDJSON framing, lease expiry, cancellation, and error mapping over `TestSandbox` without `pkexec`.
+ * @agent_note Run via `bun run test`; requires `python3` and `ops/helper/prune-helper-session` in the workspace.
+ */
+
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { existsSync, readFileSync, rmSync } from "node:fs";
 import { resolve } from "node:path";

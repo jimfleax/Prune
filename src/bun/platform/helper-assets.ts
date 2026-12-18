@@ -1,3 +1,10 @@
+/**
+ * @file helper-assets.ts
+ * @description Embeds privileged Python helper scripts and Polkit policy XML with SHA-256 digests for runtime verification and installation.
+ * @architecture Platform-layer asset bundle in `src/bun/platform/` consumed by `distro.ts` and `privilege-session.ts`.
+ * @agent_note Imports raw text files from `ops/helper/` and `ops/polkit/` via Bun text imports; keep paths aligned with `ops/` layout.
+ */
+
 import { createHash } from "node:crypto";
 import type { HelperAssetDigest } from "#shared/schemas/system.ts";
 import helperCoreSource from "../../../ops/helper/prune_helper_core.py" with {
@@ -29,6 +36,7 @@ export const HELPER_INSTALLER_ARGV = [
 	"-",
 ] as const;
 
+/** Embedded privileged helper or Polkit asset with expected permissions and SHA-256 digest. */
 export interface EmbeddedHelperAsset {
 	targetPath: string;
 	mode: number;
@@ -72,6 +80,10 @@ export const EMBEDDED_HELPER_ASSETS: readonly EmbeddedHelperAsset[] = [
 	},
 ];
 
+/**
+ * Returns SHA-256 digests and target modes for all embedded helper assets.
+ * @returns Array of `HelperAssetDigest` descriptors for UI/RPC inspection.
+ */
 export function getHelperInstallDigests(): HelperAssetDigest[] {
 	return EMBEDDED_HELPER_ASSETS.map((asset) => ({
 		targetPath: asset.targetPath,
@@ -80,6 +92,10 @@ export function getHelperInstallDigests(): HelperAssetDigest[] {
 	}));
 }
 
+/**
+ * Builds a self-contained Python installer script for `pkexec` stdin execution.
+ * @returns Python source string embedding base64-encoded helper assets and SHA-256 verification.
+ */
 export function buildPrivilegedInstallerStdinScript(): string {
 	const manifest = EMBEDDED_HELPER_ASSETS.map((asset) => ({
 		targetPath: asset.targetPath,

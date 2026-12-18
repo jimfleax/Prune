@@ -1,3 +1,10 @@
+/**
+ * @file runtime.test.ts
+ * @description Integration unit tests for `BackendRuntime` RPC handlers, domain wiring, diagnostics export, and graceful shutdown.
+ * @architecture Tests `src/bun/runtime.ts` with mocked `CommandRunner`, `HelperTransport`, and `TelemetryFs` in isolated sandboxes.
+ * @agent_note Run via `bun run test`; verifies end-to-end RPC envelopes without touching host OS state.
+ */
+
 import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test";
 import {
 	existsSync,

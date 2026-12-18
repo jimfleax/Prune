@@ -1,3 +1,10 @@
+/**
+ * @file shell-store.test.ts
+ * @description Unit tests for `createShellStore`, `canLockPrivilege`, RPC event subscriptions, job tracking, and alert handling.
+ * @architecture Tests `./shell-store` in isolation using a mocked `ShellRpcClient` and `createRpcEventEmitter` from `../rpc-emitter`.
+ * @agent_note Add tests here whenever new shell state fields, RPC events, or privilege-locking rules are introduced.
+ */
+
 import { describe, expect, test } from "bun:test";
 import { err, ok, type PruneErrorShape } from "#shared/errors.ts";
 import type { PruneRPCSchema } from "#shared/rpc.ts";

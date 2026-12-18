@@ -1,3 +1,10 @@
+/**
+ * @file types.ts
+ * @description Internal TypeScript interfaces for the cleaner domain slice's environment, browser definitions, and preview dependencies.
+ * @architecture Domain-local type definitions shared between `service.ts` and `adapters/*`.
+ * @agent_note Keep RPC-facing DTOs in `src/shared/schemas/cleaner.ts`; this file is for backend-internal types only.
+ */
+
 import type { CommandRunner } from "#bun/platform/exec.ts";
 import type { SystemCapabilities } from "#shared/schemas/system.ts";
 

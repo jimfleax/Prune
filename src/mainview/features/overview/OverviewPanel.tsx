@@ -1,3 +1,9 @@
+/**
+ * @file OverviewPanel.tsx
+ * @description Main dashboard overview panel featuring the One-Tap Optimize hero, mosaic backdrop, and system health summary cards.
+ * @architecture Feature slice in `src/mainview/features/overview/` integrating `MosaicShaderBackground`, `OptimizePowerButton`, and `one-tap-machine`.
+ * @agent_note Coordinates live `oneTapProgress` and `jobUpdated` subscriptions with `useReducedMotionPreference` timings.
+ */
 import {
 	AlertTriangle,
 	ArrowRight,

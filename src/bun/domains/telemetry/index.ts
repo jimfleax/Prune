@@ -1,3 +1,10 @@
+/**
+ * @file index.ts
+ * @description Public barrel and RPC handler factory for the telemetry domain slice.
+ * @architecture Domain entry point wiring `TelemetryService` to `#shared/rpc.ts` handlers and exposing `classifyDiskFreeSeverity`.
+ * @agent_note Sibling domains (except `overview`) must never import this file; keep `probes.ts` internal.
+ */
+
 import type { EngineEventBus, PruneDatabase } from "#bun/engine/index.ts";
 import type { CommandRunner } from "#bun/platform/exec.ts";
 import { ok, toRpcError } from "#shared/errors.ts";

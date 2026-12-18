@@ -1,3 +1,10 @@
+/**
+ * @file db.ts
+ * @description SQLite persistence layer (`PruneDatabase`) managing schema migrations, settings, jobs, logs, trash, action history, and telemetry.
+ * @architecture Core stateful engine in `src/bun/engine/` using `bun:sqlite` with WAL mode, foreign keys, and `0600` file permissions.
+ * @agent_note Never import `domains/` here; domain slices must access `PruneDatabase` through `src/bun/engine/index.ts`.
+ */
+
 import { Database } from "bun:sqlite";
 import { chmodSync, existsSync, mkdirSync, statSync } from "node:fs";
 import { homedir } from "node:os";
@@ -68,6 +75,11 @@ const TRASH_RETENTION_MS: Record<SettingsDto["trashAutoPurge"], number | null> =
 		"90d": 90 * DAY_MS,
 	};
 
+/**
+ * Resolves the configured trash auto-purge retention window in milliseconds, or `null` when disabled.
+ * @param setting - `trashAutoPurge` setting value.
+ * @returns Retention duration in milliseconds, or `null` if `"off"`.
+ */
 export function resolveTrashRetentionMs(
 	setting: SettingsDto["trashAutoPurge"],
 ): number | null {
@@ -76,6 +88,10 @@ export function resolveTrashRetentionMs(
 		: null;
 }
 
+/**
+ * Resolves the XDG data directory for Prune's SQLite database and runtime state.
+ * @returns Absolute path to the Prune data directory.
+ */
 export function resolvePruneDataDir(): string {
 	const xdgData = process.env.XDG_DATA_HOME?.trim();
 	const base =

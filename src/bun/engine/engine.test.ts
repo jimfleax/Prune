@@ -1,3 +1,10 @@
+/**
+ * @file engine.test.ts
+ * @description Integration unit tests for `PruneDatabase`, `JobSupervisor`, `TrashService`, `EngineEventBus`, and `acquireInstanceLock`.
+ * @architecture Tests core engine orchestration and persistence invariants in isolated `/tmp/prune-sandbox-engine-*` directories.
+ * @agent_note Run via `bun run test`; keep mocked/sandboxed without touching user XDG directories.
+ */
+
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import {
 	cpSync,

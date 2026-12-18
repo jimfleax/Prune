@@ -1,5 +1,13 @@
+/**
+ * @file full-exit.ts
+ * @description Single-flight coordinator for full application shutdown, tray/lock teardown, and commit-guarded abort recovery.
+ * @architecture Main-process lifecycle helper in `src/bun/` used by `src/bun/index.ts` for tray "Quit" and window close exit paths.
+ * @agent_note Once `deps.shutdown` returns `true`, `inFlightExit` remains latched so subsequent exit triggers are no-ops.
+ */
+
 import type { ShutdownOptions } from "#bun/runtime.ts";
 
+/** Dependencies injected into `createFullExitHandler` for shutdown, tray, lock, and process exit. */
 export interface FullExitDeps {
 	shutdown: (opts?: ShutdownOptions) => Promise<boolean>;
 	syncTray: () => void;

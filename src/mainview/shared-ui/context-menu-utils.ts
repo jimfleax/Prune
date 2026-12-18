@@ -1,3 +1,10 @@
+/**
+ * @file context-menu-utils.ts
+ * @description Shared types, sizing constants, and entry sanitization helper for the custom context menu system.
+ * @architecture Consumed by `ContextMenu.tsx` and tested directly by `ContextMenu.test.ts` without DOM dependencies.
+ * @agent_note Keep this module free of React component state or DOM APIs so it remains unit-testable in Bun.
+ */
+
 import type { ReactNode } from "react";
 
 export const CONTEXT_MENU_DEFAULT_WIDTH_PX = 260;
@@ -28,6 +35,8 @@ export type ContextMenuEntry =
 /**
  * Normalizes a context menu entry list by removing empty section headers,
  * leading/trailing dividers, and consecutive duplicate dividers.
+ * @param entries - Raw context menu entries to normalize.
+ * @returns Sanitized array of context menu entries ready for rendering.
  */
 export function sanitizeContextMenuEntries(
 	entries: readonly ContextMenuEntry[],

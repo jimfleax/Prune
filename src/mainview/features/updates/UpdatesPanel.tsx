@@ -1,3 +1,9 @@
+/**
+ * @file UpdatesPanel.tsx
+ * @description System and Flatpak updates panel with source tabs, pre-update snapshot toggles, and confirmation sheets.
+ * @architecture Feature slice in `src/mainview/features/updates/` communicating with the backend via `rpc.request` and `subscribeJobUpdates`.
+ * @agent_note Enforces battery/snapshot safety acknowledgments before invoking `applyUpdates`.
+ */
 import {
 	AlertTriangle,
 	BatteryWarning,

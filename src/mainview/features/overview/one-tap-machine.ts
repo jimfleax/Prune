@@ -1,3 +1,9 @@
+/**
+ * @file one-tap-machine.ts
+ * @description Pure deterministic state machine governing the One-Tap Optimize button lifecycle, timers, and side-effect descriptors.
+ * @architecture Decoupled state machine in `src/mainview/features/overview/` consumed by `OverviewPanel` and unit-tested in Bun.
+ * @agent_note Never introduce `setTimeout` or React state here; return `pendingTimer` and `effects` for the caller to schedule.
+ */
 import type { OneTapOptimizeReport } from "#shared/schemas/overview.ts";
 
 type OneTapButtonPhase = "idle" | "scanning" | "optimizing" | "completing";

@@ -1,3 +1,9 @@
+/**
+ * @file ops/scripts/check-boundaries.ts
+ * @description Static architectural import-boundary checker executed via `bun run boundaries`.
+ * @architecture Enforces layer isolation across `src/shared/`, `src/mainview/`, `src/bun/platform/`, `src/bun/engine/`, and `src/bun/domains/` (including `electrobun/main` confinement to `src/bun/index.ts`).
+ * @agent_note Update this script and its unit tests whenever architectural layer rules or path aliases change.
+ */
 import { readdirSync, readFileSync, statSync } from "node:fs";
 import { relative, resolve } from "node:path";
 

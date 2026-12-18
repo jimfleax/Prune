@@ -1,3 +1,10 @@
+/**
+ * @file service.ts
+ * @description Probes PCI drivers, Secure Boot, and AC power, parses `fwupd` updates, and runs firmware update jobs.
+ * @architecture Core service of the firmware-drivers domain slice, coordinating `JobSupervisor`, `PruneDatabase`, `PrivilegeSessionManager`, and `fwupdmgr`.
+ * @agent_note Firmware apply requires AC power online and a matching `previewDigest` to guard against stale update metadata.
+ */
+
 import { createHash, randomUUID } from "node:crypto";
 import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { release } from "node:os";
@@ -58,6 +65,11 @@ function classifyPciCategory(
 	return "pci";
 }
 
+/**
+ * Probes `/sys/bus/pci/devices` uevent files to build a categorized inventory of PCI devices and kernel drivers.
+ * @param sysPciPath - Path to the sysfs PCI devices directory.
+ * @returns Sorted list of discovered PCI driver inventory items.
+ */
 export function probePciDrivers(
 	sysPciPath = DEFAULT_SYS_PCI_PATH,
 ): DriverInventoryItem[] {
@@ -109,12 +121,22 @@ function probeSecureBoot(efiVarsDir = DEFAULT_EFI_VARS_DIR): boolean | null {
 	}
 }
 
+/**
+ * Checks whether AC mains power is currently online via sysfs power supply probes.
+ * @param sysPowerPath - Path to the sysfs power_supply directory.
+ * @returns `true` if AC power is online, otherwise `false`.
+ */
 export function probeAcPowerOnline(
 	sysPowerPath = DEFAULT_SYS_POWER_PATH,
 ): boolean {
 	return probePowerSupply(sysPowerPath).acOnline;
 }
 
+/**
+ * Parses `fwupdmgr get-updates --json` output into normalized `FirmwareUpdateItem` records.
+ * @param rawJson - Raw JSON string from `fwupdmgr`.
+ * @returns Array of available firmware updates, or an empty array on parse failure.
+ */
 export function parseFwupdUpdatesJson(rawJson: string): FirmwareUpdateItem[] {
 	try {
 		const parsed = JSON.parse(rawJson || "{}") as {
@@ -155,6 +177,9 @@ export function parseFwupdUpdatesJson(rawJson: string): FirmwareUpdateItem[] {
 	}
 }
 
+/**
+ * Manages firmware update checks, hardware driver inventory, and privileged `fwupdmgr` update application.
+ */
 export class FirmwareDriversService {
 	private readonly supervisor: JobSupervisor;
 	private readonly db: PruneDatabase;

@@ -1,3 +1,9 @@
+/**
+ * @file SettingsPreviews.tsx
+ * @description Interactive visual preview widgets for theme, density, and reduced-motion settings.
+ * @architecture Presentational subcomponents in `src/mainview/features/settings/` driven by `settings-meta.ts` descriptors.
+ * @agent_note Scopes `data-theme` and `data-density` attributes locally on preview containers so they reflect real CSS tokens.
+ */
 import { RotateCcw } from "lucide-react";
 import { motion } from "motion/react";
 import { useCallback, useEffect, useRef, useState } from "react";

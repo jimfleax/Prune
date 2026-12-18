@@ -1,3 +1,10 @@
+/**
+ * @file ContextMenu.test.ts
+ * @description Unit tests for context menu entry sanitization and global context menu construction.
+ * @architecture Tests `sanitizeContextMenuEntries` from `./context-menu-utils` and `buildGlobalContextMenuEntries` from `./ContextMenu`.
+ * @agent_note Keep test cases aligned with `GlobalContextMenuInput` flags (especially `canNavigate` gating during boot/permission lock).
+ */
+
 import { describe, expect, it } from "bun:test";
 import { buildGlobalContextMenuEntries } from "./ContextMenu";
 import {

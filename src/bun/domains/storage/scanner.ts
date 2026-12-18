@@ -1,3 +1,10 @@
+/**
+ * @file scanner.ts
+ * @description Concurrent filesystem tree scanner that computes allocated/apparent disk usage, large files, and mount boundaries.
+ * @architecture Storage domain adapter invoked by `StorageService.startScan` with bounded concurrency and delta progress callbacks.
+ * @agent_note Respects excluded mounts, manual FUSE guards, and Btrfs snapshot directories; never crosses into virtual filesystems like `/proc` or `/sys`.
+ */
+
 import type { Dirent, Stats } from "node:fs";
 import { lstat, readdir, realpath } from "node:fs/promises";
 import { basename, join, resolve } from "node:path";
@@ -54,6 +61,13 @@ function findMatchingMount(
 	return best;
 }
 
+/**
+ * Resolves the most specific active mount entry covering `targetPath` across normal and excluded mounts.
+ * @param targetPath - Filesystem path to match against mount points.
+ * @param mounts - Included host mounts.
+ * @param excludedMounts - Excluded or virtual mounts.
+ * @returns The longest-prefix matching mount entry, or `undefined` if none match.
+ */
 export function findActiveMount(
 	targetPath: string,
 	mounts: MountInfoEntry[],
@@ -163,6 +177,11 @@ function insertLargeFile(
 	}
 }
 
+/**
+ * Runs a bounded-concurrency storage scan from `options.rootPath` and returns tree insights and large files.
+ * @param options - Scan configuration, mount lists, abort signal, and optional filesystem overrides.
+ * @returns Aggregated storage tree, byte totals, large file list, and scan timing.
+ */
 export async function runStorageScan(
 	opts: StorageScanOptions,
 ): Promise<StorageScanOutput> {

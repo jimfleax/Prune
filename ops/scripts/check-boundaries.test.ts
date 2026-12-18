@@ -1,3 +1,9 @@
+/**
+ * @file ops/scripts/check-boundaries.test.ts
+ * @description Unit tests for the architectural import-boundary checker.
+ * @architecture Verifies `checkFileContent` rules, specifically ensuring `electrobun/main` and `electrobun/bun` imports are restricted to `src/bun/index.ts`.
+ * @agent_note Run via `bun run test` or `bun run check`.
+ */
 import { describe, expect, test } from "bun:test";
 import { checkFileContent } from "./check-boundaries.ts";
 

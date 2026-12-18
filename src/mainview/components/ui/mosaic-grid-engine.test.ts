@@ -1,3 +1,9 @@
+/**
+ * @file mosaic-grid-engine.test.ts
+ * @description Unit tests for `mosaic-grid-engine` geometry generation, noise sampling, LUTs, and caching.
+ * @architecture Verifies mathematical parity with reference noise/color functions and memoization behavior in pure Bun.
+ * @agent_note Run with `bun run test`; keep tests deterministic without DOM or Canvas 2D dependencies.
+ */
 import { describe, expect, test } from "bun:test";
 import {
 	buildMosaicGridGeometry,

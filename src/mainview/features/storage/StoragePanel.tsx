@@ -1,3 +1,9 @@
+/**
+ * @file StoragePanel.tsx
+ * @description Disk usage analyzer panel with squarified treemap visualization, drill-down navigation, and trash/delete actions.
+ * @architecture Feature slice in `src/mainview/features/storage/` streaming `storageTreeDelta` events and using `computeSquarifiedTreemap`.
+ * @agent_note Handles `EXDEV` cross-device fallback confirmations and synthetic `#other` bucket nodes.
+ */
 import {
 	AlertTriangle,
 	ArrowUp,

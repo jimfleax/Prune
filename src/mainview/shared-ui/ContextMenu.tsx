@@ -1,3 +1,10 @@
+/**
+ * @file ContextMenu.tsx
+ * @description Global and contextual right-click menu system with provider, hook, and default workspace menu builder.
+ * @architecture Coordinates pointer-triggered menus via `ContextMenuProvider` and `useContextMenu`, delegating entry sanitization to `./context-menu-utils`.
+ * @agent_note Global outside-click menus are suppressed when `canNavigate` is false; selection-copy entries are automatically prepended unless `omitSelectionCopy` is set.
+ */
+
 import {
 	Copy,
 	Info,
@@ -76,6 +83,8 @@ export interface GlobalContextMenuInput {
 /**
  * Builds the default global outside context menu entries (Navigation, Quick Actions,
  * Reload/Refresh, and Window controls).
+ * @param input - Current shell state and action callbacks used to populate menu items.
+ * @returns Raw list of context menu entries prior to sanitization.
  */
 export function buildGlobalContextMenuEntries(
 	input: GlobalContextMenuInput,
@@ -167,6 +176,12 @@ export interface ContextMenuController {
 
 const ContextMenuContext = createContext<ContextMenuController | null>(null);
 
+/**
+ * Accesses the active context menu controller for opening or closing contextual menus.
+ * @hook
+ * @returns The {@link ContextMenuController} from context.
+ * @throws {Error} When called outside {@link ContextMenuProvider}.
+ */
 export function useContextMenu(): ContextMenuController {
 	const ctx = useContext(ContextMenuContext);
 	if (!ctx) {
@@ -236,6 +251,12 @@ function toNativeEvent(
 	return "nativeEvent" in event ? event.nativeEvent : event;
 }
 
+/**
+ * Provides global right-click context menu handling and renders the active menu portal.
+ * @component
+ * @param props - Children and global menu configuration props.
+ * @returns The context provider wrapping application children.
+ */
 export function ContextMenuProvider({
 	children,
 	getGlobalEntries,

@@ -1,3 +1,10 @@
+/**
+ * @file test-shim.ts
+ * @description Isolated `/tmp/prune-sandbox-*` test harness providing symlink-safe file operations and PATH-shimmed `CommandRunner`s.
+ * @architecture Platform-layer test utility in `src/bun/platform/` used by unit tests to simulate CLI binaries and filesystem mutations safely.
+ * @agent_note All paths are strictly confined to `/tmp/prune-sandbox-*` with sentinel verification; never bypass `verifySandboxRoot`.
+ */
+
 import {
 	chmodSync,
 	existsSync,
@@ -9,7 +16,21 @@ import {
 	rmSync,
 	writeFileSync,
 } from "node:fs";
+/**
+ * @file test-shim.ts
+ * @description Isolated `/tmp/prune-sandbox-*` test harness providing symlink-safe file operations and PATH-shimmed `CommandRunner`s.
+ * @architecture Platform-layer test utility in `src/bun/platform/` used by unit tests to simulate CLI binaries and filesystem mutations safely.
+ * @agent_note All paths are strictly confined to `/tmp/prune-sandbox-*` with sentinel verification; never bypass `verifySandboxRoot`.
+ */
+
 import { dirname, isAbsolute, join, resolve } from "node:path";
+/**
+ * @file test-shim.ts
+ * @description Isolated `/tmp/prune-sandbox-*` test harness providing symlink-safe file operations and PATH-shimmed `CommandRunner`s.
+ * @architecture Platform-layer test utility in `src/bun/platform/` used by unit tests to simulate CLI binaries and filesystem mutations safely.
+ * @agent_note All paths are strictly confined to `/tmp/prune-sandbox-*` with sentinel verification; never bypass `verifySandboxRoot`.
+ */
+
 import {
 	BunCommandRunner,
 	type CommandOptions,
@@ -25,6 +46,7 @@ const TEST_SANDBOX_MARKER = "PRUNE_TEST_SANDBOX_V1";
 const SAFE_PREFIX_RE = /^[a-zA-Z0-9_-]{1,24}$/;
 const SAFE_BIN_RE = /^[a-zA-Z0-9._-]+$/;
 
+/** Isolated temporary test workspace with shimmed binary execution. */
 export interface TestSandbox {
 	readonly root: string;
 	readonly binDir: string;

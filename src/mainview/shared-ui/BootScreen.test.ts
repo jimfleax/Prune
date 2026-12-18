@@ -1,3 +1,10 @@
+/**
+ * @file BootScreen.test.ts
+ * @description Unit tests verifying boot-screen tile geometry and boot completion gating logic.
+ * @architecture Tests pure constants and `canCompleteBoot` exported from `./BootScreen` using `bun:test`.
+ * @agent_note Update expected pitch/hold constants here if boot animation timing or tile dimensions change in `BootScreen.tsx`.
+ */
+
 import { describe, expect, test } from "bun:test";
 import {
 	BOOT_FORMED_POSITIONS,

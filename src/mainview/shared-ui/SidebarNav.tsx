@@ -1,3 +1,10 @@
+/**
+ * @file SidebarNav.tsx
+ * @description Collapsible left navigation rail with keyboard traversal, command-palette trigger, and contextual privilege/job footer.
+ * @architecture Consumes navigation definitions from `./nav-items`, formats status via `./format`, and persists collapse preference in `localStorage`.
+ * @agent_note Viewports narrower than `SIDEBAR_AUTO_COLLAPSE_BREAKPOINT_PX` force icon-rail mode regardless of stored preference.
+ */
+
 import {
 	Activity,
 	Lock,
@@ -85,6 +92,8 @@ export interface SidebarCollapseControlMeta {
 
 /**
  * Returns whether manual sidebar collapse toggling is permitted at the given viewport width.
+ * @param viewportWidth - Current window inner width in pixels.
+ * @returns `true` when the viewport is wide enough for manual collapse control.
  */
 export function canToggleSidebarCollapse(viewportWidth: number): boolean {
 	return viewportWidth >= SIDEBAR_AUTO_COLLAPSE_BREAKPOINT_PX;
@@ -92,6 +101,9 @@ export function canToggleSidebarCollapse(viewportWidth: number): boolean {
 
 /**
  * Resolves whether the navigation rail should render in collapsed icon-rail mode.
+ * @param manualCollapsed - User's persisted collapse preference.
+ * @param viewportWidth - Current window inner width in pixels.
+ * @returns `true` if the sidebar should render collapsed.
  */
 export function resolveEffectiveCollapsed(
 	manualCollapsed: boolean,
@@ -314,6 +326,12 @@ export interface SidebarNavProps {
 	onRunSmartScan: () => void;
 }
 
+/**
+ * Renders the collapsible left navigation rail, command-palette trigger, and status footer.
+ * @component
+ * @param props - Active tab, navigation callback, system capabilities, privilege state, and footer action handlers.
+ * @returns The rendered sidebar navigation rail.
+ */
 export function SidebarNav({
 	activeTab,
 	onSelectTab,

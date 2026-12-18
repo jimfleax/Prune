@@ -1,3 +1,9 @@
+/**
+ * @file OptimizePowerButton.tsx
+ * @description Circular animated One-Tap Optimize hero button with idle, scanning, optimizing, and completing phases.
+ * @architecture Presentational control in `src/mainview/features/overview/` driven by `one-tap-machine.ts` state from `OverviewPanel`.
+ * @agent_note Respects `useReducedMotionPreference` and fires `onChargePulse` at the end of each scanning sweep.
+ */
 import { Search } from "lucide-react";
 import { AnimatePresence, motion } from "motion/react";
 import { useEffect, useId, useState } from "react";

@@ -1,5 +1,12 @@
+/**
+ * @file electrobun.config.ts
+ * @description Electrobun desktop application build and runtime configuration for Prune.
+ * @architecture Configures the Bun main process entrypoint (`src/bun/index.ts`), copies Vite's `dist/` output into `views/mainview/`, and sets Linux packaging metadata without bundling CEF.
+ * @agent_note Keep `watchIgnore: ["dist/**"]` intact so Electrobun dev watch mode does not conflict with Vite HMR rebuilds.
+ */
 import type { ElectrobunConfig } from "electrobun";
 
+/** Electrobun application, build, and runtime configuration. */
 export default {
 	app: {
 		name: "Prune",

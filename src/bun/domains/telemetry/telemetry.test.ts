@@ -1,3 +1,10 @@
+/**
+ * @file telemetry.test.ts
+ * @description Unit tests for telemetry `/proc` & `hwmon` probes, disk severity tiers, and `TelemetryService` cadence loops.
+ * @architecture Colocated domain test suite exercising `probes.ts` and `TelemetryService` with mocked `TelemetryFs` and `CommandRunner`.
+ * @agent_note Use injected `TelemetryFs` and `now` clocks rather than reading host `/proc` or relying on wall-clock timers.
+ */
+
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { join, resolve } from "node:path";
