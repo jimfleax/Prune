@@ -4,7 +4,6 @@ import {
 	chmodSync,
 	closeSync,
 	cpSync,
-	existsSync,
 	fsyncSync,
 	lstatSync,
 	mkdirSync,
@@ -80,7 +79,22 @@ const PROTECTED_SYSTEM_PREFIXES = [
 interface SafeTargetRoots {
 	userHome: string;
 	xdgTrash: string;
+	pruneDataDir: string;
 	pruneTrash: string;
+}
+
+function isSameOrDescendant(candidate: string, root: string): boolean {
+	if (root === "/") {
+		return candidate.startsWith("/");
+	}
+	return candidate === root || candidate.startsWith(`${root}/`);
+}
+
+function isStrictAncestor(candidate: string, target: string): boolean {
+	if (candidate === "/") {
+		return target !== "/";
+	}
+	return target.startsWith(`${candidate}/`);
 }
 
 export function resolvePruneTrashDir(): string {
@@ -222,7 +236,16 @@ export class TrashService {
 		this.db = db;
 		this.bus = bus;
 		this.lstat = probes.lstat ?? lstatSync;
-		this.exists = probes.exists ?? existsSync;
+		this.exists =
+			probes.exists ??
+			((targetPath: string) => {
+				try {
+					this.lstat(targetPath);
+					return true;
+				} catch {
+					return false;
+				}
+			});
 		this.realpath = probes.realpath ?? realpathSync;
 		this.availableBytes = probes.availableBytes ?? getAvailableBytes;
 		this.rename = probes.rename ?? renameSync;
@@ -416,23 +439,25 @@ export class TrashService {
 		const abs = resolve(targetPath);
 		const tail: string[] = [];
 		let cur = abs;
-		while (!this.exists(cur)) {
+		while (true) {
+			if (this.exists(cur)) {
+				try {
+					const resolvedBase = this.realpath(cur);
+					return tail.length > 0 ? join(resolvedBase, ...tail) : resolvedBase;
+				} catch (err) {
+					if ((err as NodeJS.ErrnoException).code !== "ENOENT") {
+						return tail.length > 0 ? join(cur, ...tail) : cur;
+					}
+					// Dangling symlink: walk up to resolve its parent instead.
+				}
+			}
 			const parent = dirname(cur);
 			if (parent === cur) {
-				break;
+				return tail.length > 0 ? join(cur, ...tail) : cur;
 			}
 			tail.unshift(basename(cur));
 			cur = parent;
 		}
-		let resolvedBase = cur;
-		if (this.exists(cur)) {
-			try {
-				resolvedBase = this.realpath(cur);
-			} catch {
-				resolvedBase = cur;
-			}
-		}
-		return tail.length > 0 ? join(resolvedBase, ...tail) : resolvedBase;
 	}
 
 	private assertSafeCandidatePath(
@@ -445,17 +470,26 @@ export class TrashService {
 				`Refusing to stage protected system path: ${candidate}`,
 			);
 		}
-		if (
-			candidate === roots.userHome ||
-			candidate === roots.xdgTrash ||
-			candidate.startsWith(`${roots.xdgTrash}/`) ||
-			candidate === roots.pruneTrash ||
-			candidate.startsWith(`${roots.pruneTrash}/`)
-		) {
+		if (candidate === roots.userHome) {
 			throw new AppError(
 				"ValidationError",
 				`Refusing to stage protected user/trash root: ${candidate}`,
 			);
+		}
+		for (const protectedRoot of [
+			roots.xdgTrash,
+			roots.pruneDataDir,
+			roots.pruneTrash,
+		]) {
+			if (
+				isSameOrDescendant(candidate, protectedRoot) ||
+				isStrictAncestor(candidate, protectedRoot)
+			) {
+				throw new AppError(
+					"ValidationError",
+					`Refusing to stage protected user/trash root: ${candidate}`,
+				);
+			}
 		}
 		// Never touch sensitive user config/key directories from Storage/Cleaner staging.
 		const forbiddenSubdirs = [
@@ -464,10 +498,7 @@ export class TrashService {
 			join(roots.userHome, ".gnupg"),
 		];
 		for (const protectedSub of forbiddenSubdirs) {
-			if (
-				candidate === protectedSub ||
-				candidate.startsWith(`${protectedSub}/`)
-			) {
+			if (isSameOrDescendant(candidate, protectedSub)) {
 				throw new AppError(
 					"ValidationError",
 					`Refusing to touch protected user directory: ${candidate}`,
@@ -479,7 +510,7 @@ export class TrashService {
 			if (sysPrefix === "/var" && candidate.startsWith("/var/home/")) {
 				continue;
 			}
-			if (candidate === sysPrefix || candidate.startsWith(`${sysPrefix}/`)) {
+			if (isSameOrDescendant(candidate, sysPrefix)) {
 				throw new AppError(
 					"ValidationError",
 					`Resolved path enters protected system tree: ${candidate}`,
@@ -507,7 +538,8 @@ export class TrashService {
 		const rawRoots: SafeTargetRoots = {
 			userHome: resolve(resolveUserHome()),
 			xdgTrash: resolve(resolveDesktopXdgTrashDir()),
-			pruneTrash: resolve(this.ensureTrashRoot()),
+			pruneDataDir: resolve(resolvePruneDataDir()),
+			pruneTrash: resolve(resolvePruneTrashDir()),
 		};
 		this.assertSafeCandidatePath(abs, rawRoots);
 
@@ -539,6 +571,7 @@ export class TrashService {
 		const canonicalRoots: SafeTargetRoots = {
 			userHome: this.canonicalizePath(rawRoots.userHome),
 			xdgTrash: this.canonicalizePath(rawRoots.xdgTrash),
+			pruneDataDir: this.canonicalizePath(rawRoots.pruneDataDir),
 			pruneTrash: this.canonicalizePath(rawRoots.pruneTrash),
 		};
 		this.assertSafeCandidatePath(canonicalLeaf, canonicalRoots);
