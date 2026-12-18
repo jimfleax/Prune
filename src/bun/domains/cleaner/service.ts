@@ -40,6 +40,23 @@ function dedupeTargetIds(
 	return [...new Set(targetIds)];
 }
 
+function orderUnprivilegedTargets(
+	targetIds: readonly CleanupTargetId[],
+): CleanupTargetId[] {
+	const ordered = dedupeTargetIds(targetIds);
+	const downloadsIndex = ordered.indexOf("downloads_old");
+	const pruneIndex = ordered.indexOf("prune_staging_trash");
+	if (
+		downloadsIndex !== -1 &&
+		pruneIndex !== -1 &&
+		pruneIndex > downloadsIndex
+	) {
+		ordered.splice(pruneIndex, 1);
+		ordered.splice(downloadsIndex, 0, "prune_staging_trash");
+	}
+	return ordered;
+}
+
 function filterPresentPaths(paths: readonly string[]): string[] {
 	return paths.filter((p) => {
 		try {
@@ -49,6 +66,20 @@ function filterPresentPaths(paths: readonly string[]): string[] {
 			return false;
 		}
 	});
+}
+
+function filterActiveTrashIds(
+	candidateIds: readonly string[],
+	db: PruneDatabase,
+): string[] {
+	if (candidateIds.length === 0) return [];
+	const activeStagedIds = new Set(
+		db
+			.listTrashItems(false)
+			.filter((t) => t.status === "staged")
+			.map((t) => t.id),
+	);
+	return candidateIds.filter((id) => activeStagedIds.has(id));
 }
 
 /**
@@ -190,12 +221,16 @@ export class CleanerService {
 		const startedAt = Date.now();
 		const activeTrash = this.db.listTrashItems(false);
 		const activeTrashBytes = activeTrash.reduce((s, i) => s + i.sizeBytes, 0);
+		const activeTrashIds = activeTrash
+			.filter((t) => t.status === "staged")
+			.map((t) => t.id);
 		const items = await collectCleanerPreview({
 			env: this.env,
 			runner: this.runner,
 			capabilities: this.getCapabilities(),
 			activeTrashBytes,
 			activeTrashCount: activeTrash.length,
+			activeTrashIds,
 			signal,
 			onProgress,
 		});
@@ -574,7 +609,7 @@ export class CleanerService {
 		},
 		acc: ApplyAccumulator,
 	): void {
-		const uniqueUnprivTargets = dedupeTargetIds(unprivTargets);
+		const uniqueUnprivTargets = orderUnprivilegedTargets(unprivTargets);
 		const previewItems = opts.previewItems ?? this.getLatestPreview().items;
 		const latestMap = new Map(previewItems.map((p) => [p.id, p]));
 
@@ -633,7 +668,10 @@ export class CleanerService {
 					});
 				}
 			} else if (id === "prune_staging_trash") {
-				const activeIds = this.db.listTrashItems(false).map((t) => t.id);
+				const activeIds = filterActiveTrashIds(
+					preview.candidateTrashIds ?? [],
+					this.db,
+				);
 				if (activeIds.length > 0) {
 					const tracker = createTargetMutationTracker(acc, id, false);
 					this.trashService.purgeItems(ctx.jobId, activeIds, {

@@ -31,6 +31,7 @@ export interface CleanupPreviewItem {
 	previewDigest?: string;
 	hardlinkExcludedBytes?: number;
 	candidatePaths?: string[];
+	candidateTrashIds?: string[];
 	inspector: InspectorMetadata;
 }
 
