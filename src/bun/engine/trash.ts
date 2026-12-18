@@ -648,7 +648,11 @@ export class TrashService {
 		jobId: string,
 		domain: DomainId,
 		paths: string[],
-		opts: { confirmLargeCrossFs?: boolean; signal?: AbortSignal } = {},
+		opts: {
+			confirmLargeCrossFs?: boolean;
+			signal?: AbortSignal;
+			onItemStaged?: (item: TrashItemDto) => void;
+		} = {},
 	): { stagedItems: TrashItemDto[]; totalBytes: number } {
 		const now = this.now();
 		const retentionMs = resolveTrashRetentionMs(
@@ -668,7 +672,7 @@ export class TrashService {
 		) => {
 			this.db.updateTrashItemStatus(id, "staged", null);
 			totalBytes += target.bytes;
-			stagedItems.push({
+			const stagedItem: TrashItemDto = {
 				id,
 				jobId,
 				originalPath: target.canonicalPath,
@@ -680,7 +684,9 @@ export class TrashService {
 				createdAt: now,
 				expiresAt,
 				resolvedAt: null,
-			});
+			};
+			stagedItems.push(stagedItem);
+			opts.onItemStaged?.(stagedItem);
 		};
 
 		try {
@@ -928,7 +934,10 @@ export class TrashService {
 	purgeItems(
 		jobId: string,
 		ids: string[],
-		opts: { signal?: AbortSignal } = {},
+		opts: {
+			signal?: AbortSignal;
+			onItemPurged?: (item: TrashItemDto) => void;
+		} = {},
 	): { purgedCount: number; purgedBytes: number } {
 		const idSet = new Set(ids);
 		const candidates = this.db
@@ -953,6 +962,11 @@ export class TrashService {
 				purgedCount += 1;
 				purgedBytes += item.sizeBytes;
 				purgedPaths.push(item.originalPath);
+				opts.onItemPurged?.({
+					...item,
+					status: "purged",
+					resolvedAt: now,
+				});
 			}
 		} catch (err) {
 			actionStatus = resolveErrorHistoryStatus(err);
