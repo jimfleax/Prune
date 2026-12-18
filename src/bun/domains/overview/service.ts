@@ -231,6 +231,15 @@ function reconcilePostUpdateCleanupSteps(
 	}
 }
 
+function throwIfAborted(
+	signal: AbortSignal | undefined,
+	message: string,
+): void {
+	if (signal?.aborted) {
+		throw new AppError("Cancelled", message);
+	}
+}
+
 function measureDiskSpace(path: string): {
 	freeBytes: number;
 	totalBytes: number;
@@ -363,6 +372,7 @@ export class OverviewService {
 		},
 	) {
 		const start = Date.now();
+		throwIfAborted(opts.signal, "Overview scan cancelled");
 		opts.onProbeProgressPct?.(10);
 		const homePath = this.env.homeDir ?? homedir();
 		const diskProbe = this.env.measureDiskSpace ?? measureDiskSpace;
@@ -383,7 +393,9 @@ export class OverviewService {
 				return await promise;
 			} finally {
 				completedProbes += 1;
-				opts.onProbeProgressPct?.(10 + completedProbes * 20);
+				if (!opts.signal?.aborted) {
+					opts.onProbeProgressPct?.(10 + completedProbes * 20);
+				}
 			}
 		};
 
@@ -404,6 +416,7 @@ export class OverviewService {
 						: this.firmware.probeReportNow(opts.signal),
 				),
 			]);
+		throwIfAborted(opts.signal, "Overview scan cancelled");
 		opts.onProbeProgressPct?.(95);
 
 		const safeReclaimableBytes = cleanPreview.items
@@ -459,6 +472,7 @@ export class OverviewService {
 			},
 		};
 
+		throwIfAborted(opts.signal, "Overview scan cancelled");
 		this.db.saveScanSnapshot(
 			"smart-scan",
 			"system",
@@ -578,9 +592,7 @@ export class OverviewService {
 				state.syncCountersAndEmit(Math.max(report.progressPct, pct));
 			},
 			checkCancelled: () => {
-				if (ctx.signal.aborted) {
-					throw new AppError("Cancelled", "One-tap optimization cancelled");
-				}
+				throwIfAborted(ctx.signal, "One-tap optimization cancelled");
 			},
 		};
 
