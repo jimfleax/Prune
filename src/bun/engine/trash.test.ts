@@ -363,4 +363,294 @@ describe("TrashService canonicalization, OSTree protection, and restore collisio
 			`${memOrig}.restored-20231114221320`,
 		]);
 	});
+
+	test("blocks pruneDataDir, prune.db, and strict ancestors without creating trash dir, while allowing prune-old and other-app", () => {
+		const xdgData = join(sandboxDir, "xdg-data");
+		const pruneDataDir = join(xdgData, "prune");
+		const pruneDb = join(pruneDataDir, "prune.db");
+		const pruneOldFile = join(xdgData, "prune-old", "old.log");
+		const otherAppFile = join(xdgData, "other-app", "cache.bin");
+
+		mkdirSync(pruneDataDir, { recursive: true });
+		writeFileSync(pruneDb, "sqlite");
+		mkdirSync(join(xdgData, "prune-old"), { recursive: true });
+		writeFileSync(pruneOldFile, "old");
+		mkdirSync(join(xdgData, "other-app"), { recursive: true });
+		writeFileSync(otherAppFile, "other");
+
+		const trashService = new TrashService(db, bus);
+
+		// Side-effect-free: validateSafeUserTarget must not create prune/trash
+		expect(existsSync(join(pruneDataDir, "trash"))).toBe(false);
+
+		expect(() => trashService.validateSafeUserTarget(pruneDataDir)).toThrow(
+			AppError,
+		);
+		expect(() => trashService.validateSafeUserTarget(pruneDb)).toThrow(
+			AppError,
+		);
+		expect(() => trashService.validateSafeUserTarget(xdgData)).toThrow(
+			AppError,
+		);
+		expect(() => trashService.validateSafeUserTarget(sandboxDir)).toThrow(
+			AppError,
+		);
+
+		expect(existsSync(join(pruneDataDir, "trash"))).toBe(false);
+
+		const okOld = trashService.validateSafeUserTarget(pruneOldFile);
+		expect(okOld.canonicalPath).toBe(realpathSync(pruneOldFile));
+		const okOther = trashService.validateSafeUserTarget(otherAppFile);
+		expect(okOther.canonicalPath).toBe(realpathSync(otherAppFile));
+		expect(existsSync(join(pruneDataDir, "trash"))).toBe(false);
+	});
+
+	test("blocks OSTree /var/home pruneDataDir and symlinked parent to pruneDataDir", () => {
+		process.env.HOME = "/home/alice";
+		process.env.XDG_DATA_HOME = "/home/alice/.local/share";
+
+		const realPruneDir = "/var/home/alice/.local/share/prune";
+		const realPruneDb = `${realPruneDir}/prune.db`;
+		const realPruneOld = "/var/home/alice/.local/share/prune-old/old.log";
+		const linkPruneDb = "/home/alice/.local/share/prune/prune.db";
+
+		const existingDirs = new Set([
+			"/",
+			"/home",
+			"/home/alice",
+			"/home/alice/.local",
+			"/home/alice/.local/share",
+			"/home/alice/.local/share/prune",
+			"/var",
+			"/var/home",
+			"/var/home/alice",
+			"/var/home/alice/.local",
+			"/var/home/alice/.local/share",
+			realPruneDir,
+			"/var/home/alice/.local/share/prune-old",
+		]);
+
+		const mapRealpath = (p: string): string => {
+			if (p === "/home") return "/var/home";
+			if (p.startsWith("/home/")) {
+				return `/var/home/${p.slice("/home/".length)}`;
+			}
+			return p;
+		};
+
+		const trashService = new TrashService(db, bus, {
+			exists: (p) =>
+				existingDirs.has(p) ||
+				p === realPruneDb ||
+				p === linkPruneDb ||
+				p === realPruneOld,
+			realpath: mapRealpath,
+			lstat: (p) => {
+				if (existingDirs.has(p)) return makeDirStat();
+				if (p === realPruneOld) return makeFileStat(1, 303, 64);
+				throw Object.assign(new Error(`ENOENT: ${p}`), { code: "ENOENT" });
+			},
+		});
+
+		expect(() => trashService.validateSafeUserTarget(realPruneDb)).toThrow(
+			AppError,
+		);
+		expect(() => trashService.validateSafeUserTarget(linkPruneDb)).toThrow(
+			AppError,
+		);
+		expect(() =>
+			trashService.validateSafeUserTarget("/var/home/alice/.local/share"),
+		).toThrow(AppError);
+
+		const allowedOld = trashService.validateSafeUserTarget(realPruneOld);
+		expect(allowedOld.canonicalPath).toBe(realPruneOld);
+
+		// Also verify real-FS symlink parent pointing to sandbox pruneDataDir
+		const realData = join(sandboxDir, "ostree-data");
+		const realPrune = join(realData, "prune");
+		const linkPrune = join(sandboxDir, "link-to-prune");
+		mkdirSync(realPrune, { recursive: true });
+		writeFileSync(join(realPrune, "prune.db"), "db");
+		symlinkSync(realPrune, linkPrune);
+		process.env.XDG_DATA_HOME = realData;
+
+		const realService = new TrashService(db, bus);
+		expect(() =>
+			realService.validateSafeUserTarget(join(linkPrune, "prune.db")),
+		).toThrow(AppError);
+	});
+
+	test("stages and restores dangling symlinks and avoids collision with dangling symlink blocker", () => {
+		const workDir = join(sandboxDir, "work");
+		mkdirSync(workDir, { recursive: true });
+		const danglingSrc = join(workDir, "dangling-src");
+		symlinkSync(join(workDir, "non-existent-target"), danglingSrc);
+
+		const t0 = 1_700_000_000_000;
+		const trashService = new TrashService(db, bus, { now: () => t0 });
+
+		db.insertJob({
+			id: "job_dangling_stage",
+			domain: "cleaner",
+			kind: "trash_stage",
+			lane: "mutation",
+			status: "running",
+			cancelMode: "immediate",
+			progressPct: 0,
+			argvPreview: [],
+			createdAt: t0,
+		});
+
+		const { stagedItems } = trashService.stagePaths(
+			"job_dangling_stage",
+			"cleaner",
+			[danglingSrc],
+		);
+		expect(stagedItems).toHaveLength(1);
+		const item = stagedItems[0];
+		expect(item).toBeDefined();
+		expect(item?.isDir).toBe(false);
+		expect(lstatSync(item?.stagedPath ?? "").isSymbolicLink()).toBe(true);
+
+		// Create a dangling symlink blocker at originalPath
+		symlinkSync(join(workDir, "other-missing"), danglingSrc);
+
+		db.insertJob({
+			id: "job_dangling_restore",
+			domain: "cleaner",
+			kind: "trash_restore",
+			lane: "mutation",
+			status: "running",
+			cancelMode: "immediate",
+			progressPct: 0,
+			argvPreview: [],
+			createdAt: t0 + 1000,
+		});
+
+		const restored = trashService.restoreItems("job_dangling_restore", [
+			item?.id ?? "",
+		]);
+		const expectedDest = `${danglingSrc}.restored-20231114221320`;
+		expect(restored.restoredCount).toBe(1);
+		expect(restored.restoredPaths).toEqual([expectedDest]);
+		expect(lstatSync(expectedDest).isSymbolicLink()).toBe(true);
+		expect(lstatSync(danglingSrc).isSymbolicLink()).toBe(true);
+	});
+
+	test("reconcileOnStartup and EXDEV stagePaths handle dangling symlinks properly", () => {
+		const workDir = join(sandboxDir, "reconcile-work");
+		const stagedDir = join(sandboxDir, "xdg-data", "prune", "trash");
+		mkdirSync(workDir, { recursive: true });
+		mkdirSync(stagedDir, { recursive: true });
+
+		const danglingCopiedStaged = join(stagedDir, "tr_rec_1__dangling");
+		symlinkSync(join(workDir, "missing-1"), danglingCopiedStaged);
+
+		const danglingOrigStaging = join(workDir, "orig-dangling");
+		const danglingPartialStaged = join(stagedDir, "tr_rec_2__orig-dangling");
+		symlinkSync(join(workDir, "missing-2"), danglingOrigStaging);
+		symlinkSync(join(workDir, "missing-2"), danglingPartialStaged);
+
+		const t0 = 1_700_000_000_000;
+		db.insertJob({
+			id: "job_rec",
+			domain: "cleaner",
+			kind: "trash_stage",
+			lane: "mutation",
+			status: "running",
+			cancelMode: "immediate",
+			progressPct: 0,
+			argvPreview: [],
+			createdAt: t0,
+		});
+
+		db.insertTrashItem({
+			id: "tr_rec_1",
+			jobId: "job_rec",
+			originalPath: join(workDir, "gone-orig"),
+			stagedPath: danglingCopiedStaged,
+			sizeBytes: 10,
+			isDir: false,
+			status: "copied",
+			createdAt: t0,
+			expiresAt: 0,
+		});
+		db.insertTrashItem({
+			id: "tr_rec_2",
+			jobId: "job_rec",
+			originalPath: danglingOrigStaging,
+			stagedPath: danglingPartialStaged,
+			sizeBytes: 10,
+			isDir: false,
+			status: "staging",
+			createdAt: t0,
+			expiresAt: 0,
+		});
+
+		const trashService = new TrashService(db, bus, { now: () => t0 + 500 });
+		const rec = trashService.reconcileOnStartup();
+		expect(rec.recoveredTrashItems).toBe(1);
+		expect(rec.cleanedPartialStaging).toBe(1);
+		expect(rec.missingTrashItems).toBe(0);
+
+		const byId = new Map(db.listTrashItems(true).map((r) => [r.id, r]));
+		expect(byId.get("tr_rec_1")?.status).toBe("staged");
+		expect(byId.get("tr_rec_2")?.status).toBe("failed");
+
+		// EXDEV stagePaths with dangling symlink where rm fails while original dangling symlink remains
+		const exdevSrc = join(workDir, "exdev-dangling");
+		symlinkSync(join(workDir, "missing-exdev"), exdevSrc);
+		let cleanedStaged: string | null = null;
+		const exdevService = new TrashService(db, bus, {
+			now: () => t0 + 1000,
+			availableBytes: () => 10 * 1024 * 1024 * 1024,
+			rename: () => {
+				throw Object.assign(new Error("EXDEV"), { code: "EXDEV" });
+			},
+			cp: (_src, dest) => {
+				symlinkSync(join(workDir, "missing-exdev"), dest);
+			},
+			rm: (p) => {
+				if (p === exdevSrc) {
+					throw Object.assign(new Error("EPERM"), { code: "EPERM" });
+				}
+				cleanedStaged = p;
+			},
+		});
+
+		expect(() =>
+			exdevService.stagePaths("job_rec", "cleaner", [exdevSrc]),
+		).toThrow();
+		expect(cleanedStaged).not.toBeNull();
+	});
+
+	test("canonicalizes symlinked and dangling xdg/Trash roots", () => {
+		const realTrashTarget = join(sandboxDir, "real-trash-dir");
+		mkdirSync(join(realTrashTarget, "files"), { recursive: true });
+		const fileInRealTrash = join(realTrashTarget, "files", "item.txt");
+		writeFileSync(fileInRealTrash, "data");
+
+		const xdgDir = join(sandboxDir, "xdg-symlink-trash");
+		mkdirSync(xdgDir, { recursive: true });
+		symlinkSync(realTrashTarget, join(xdgDir, "Trash"));
+		process.env.XDG_DATA_HOME = xdgDir;
+
+		const trashService = new TrashService(db, bus);
+		expect(() => trashService.validateSafeUserTarget(fileInRealTrash)).toThrow(
+			AppError,
+		);
+
+		// Also verify dangling xdg/Trash symlink under a symlinked XDG_DATA_HOME doesn't break canonicalizePath
+		const realXdg = join(sandboxDir, "real-xdg-dangling");
+		const linkXdg = join(sandboxDir, "link-xdg-dangling");
+		mkdirSync(realXdg, { recursive: true });
+		symlinkSync(realXdg, linkXdg);
+		symlinkSync(join(sandboxDir, "missing-trash-dest"), join(realXdg, "Trash"));
+		process.env.XDG_DATA_HOME = linkXdg;
+
+		const userFile = join(sandboxDir, "user-file.txt");
+		writeFileSync(userFile, "ok");
+		const validated = trashService.validateSafeUserTarget(userFile);
+		expect(validated.canonicalPath).toBe(realpathSync(userFile));
+	});
 });
