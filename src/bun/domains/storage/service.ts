@@ -10,7 +10,7 @@ import type {
 } from "#bun/engine/index.ts";
 import { BunCommandRunner, type CommandRunner } from "#bun/platform/exec.ts";
 import { redactSensitiveText } from "#bun/platform/logger.ts";
-import { AppError } from "#shared/errors.ts";
+import { AppError, assertNonEmptyPath } from "#shared/errors.ts";
 import type {
 	BtrfsSubvolumeEntry,
 	StorageInsights,
@@ -22,12 +22,17 @@ import type {
 } from "#shared/schemas/system.ts";
 import { findActiveMount, runStorageScan } from "./scanner";
 
+function resolveNonEmptyPath(rawPath: string, label = "Path"): string {
+	assertNonEmptyPath(rawPath, label);
+	return resolve(rawPath);
+}
+
 function normalizeRootPath(
 	rawPath: string,
 	caps: SystemCapabilities,
 	allowManualFuse = false,
 ): string {
-	const resolved = resolve(rawPath);
+	const resolved = resolveNonEmptyPath(rawPath, "Scan root path");
 	const activeMount = findActiveMount(
 		resolved,
 		caps.mounts,
@@ -242,13 +247,13 @@ export class StorageService {
 		path: string,
 		runner: CommandRunner = this.runner,
 	): Promise<{ revealed: boolean; path: string }> {
+		const abs = resolveNonEmptyPath(path, "Target path");
 		if (path.includes("#other")) {
 			throw new AppError(
 				"ValidationError",
 				"Cannot reveal synthetic Other bucket in file manager",
 			);
 		}
-		const abs = resolve(path);
 		if (!existsSync(abs)) {
 			throw new AppError("NotFound", `Path does not exist: ${abs}`);
 		}

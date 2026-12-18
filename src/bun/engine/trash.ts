@@ -18,7 +18,7 @@ import {
 } from "node:fs";
 import { homedir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
-import { AppError } from "#shared/errors.ts";
+import { AppError, assertNonEmptyPath } from "#shared/errors.ts";
 import type {
 	DomainId,
 	JobSubmitResult,
@@ -528,6 +528,7 @@ export class TrashService {
 		ino: number;
 		mode: number;
 	} {
+		assertNonEmptyPath(rawPath, "Target path");
 		if (rawPath.includes("#other")) {
 			throw new AppError(
 				"ValidationError",
@@ -611,10 +612,13 @@ export class TrashService {
 		crossFsBytes: number;
 		trashRoot: string;
 	} {
+		if (!Array.isArray(paths) || paths.length === 0) {
+			throw new AppError("ValidationError", "At least one path is required");
+		}
+		const validated = paths.map((p) => this.validateSafeUserTarget(p));
 		const trashRoot = this.ensureTrashRoot();
 		const trashRootStat = this.lstat(trashRoot);
 		const trashDev = Number(trashRootStat.dev);
-		const validated = paths.map((p) => this.validateSafeUserTarget(p));
 		const crossFsBytes = validated
 			.filter((v) => v.dev !== trashDev)
 			.reduce((sum, v) => sum + v.bytes, 0);

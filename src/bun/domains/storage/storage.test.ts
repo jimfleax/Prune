@@ -924,4 +924,193 @@ describe("Storage scanner & TrashService (sandboxed)", () => {
 			code: "CommandFailed",
 		});
 	});
+
+	test("rejects empty/whitespace paths synchronously in StorageService and runStorageScan while preserving valid spaced paths", async () => {
+		const origHome = process.env.HOME;
+		const sandboxHome = join(sandboxDir, "home");
+		mkdirSync(sandboxHome, { recursive: true });
+		process.env.HOME = sandboxHome;
+
+		try {
+			let submitCalls = 0;
+			let runnerCalls = 0;
+			let dbSnapshotCalls = 0;
+			let probeCalls = 0;
+
+			const guardedTrash = new TrashService(db, bus, {
+				lstat: () => {
+					probeCalls += 1;
+					throw new Error("lstat probe must not be called");
+				},
+				exists: () => {
+					probeCalls += 1;
+					throw new Error("exists probe must not be called");
+				},
+				realpath: () => {
+					probeCalls += 1;
+					throw new Error("realpath probe must not be called");
+				},
+				rename: () => {
+					probeCalls += 1;
+					throw new Error("rename probe must not be called");
+				},
+				cp: () => {
+					probeCalls += 1;
+					throw new Error("cp probe must not be called");
+				},
+				rm: () => {
+					probeCalls += 1;
+					throw new Error("rm probe must not be called");
+				},
+			});
+
+			const origGetLatest = db.getLatestScanSnapshot.bind(db);
+			db.getLatestScanSnapshot = ((
+				...args: Parameters<typeof origGetLatest>
+			) => {
+				dbSnapshotCalls += 1;
+				return origGetLatest(...args);
+			}) as typeof db.getLatestScanSnapshot;
+
+			const guardedSupervisor = {
+				submit: () => {
+					submitCalls += 1;
+					throw new Error("supervisor.submit must not be called");
+				},
+			} as unknown as JobSupervisor;
+
+			const caps: SystemCapabilities = {
+				distroId: "fedora",
+				distroName: "Fedora",
+				distroFamily: "fedora",
+				packageManagers: [],
+				snapshotTools: [],
+				isImmutableOs: false,
+				hasSystemd: false,
+				hasPolkitAgent: false,
+				hasHelperInstalled: false,
+				hasFwupd: false,
+				hasPkexec: false,
+				hasJournalctl: false,
+				hasSensors: false,
+				mounts: [],
+				excludedMounts: [],
+			};
+
+			const svc = new StorageService({
+				supervisor: guardedSupervisor,
+				db,
+				bus,
+				privilegeSession: new PrivilegeSessionManager(bus),
+				trashService: guardedTrash,
+				getCapabilities: () => caps,
+				runner: {
+					hasBinary: () => true,
+					run: async () => {
+						runnerCalls += 1;
+						return {
+							exitCode: 0,
+							stdout: "",
+							stderr: "",
+							cancelled: false,
+							timedOut: false,
+						};
+					},
+					stream: async () => ({ exitCode: 0, stdout: "", stderr: "" }),
+					launchDetached: async () => {
+						runnerCalls += 1;
+						return {
+							exitCode: 0,
+							stdout: "",
+							stderr: "",
+							cancelled: false,
+							timedOut: false,
+						};
+					},
+				},
+			});
+
+			// stagePaths: [], [""], ["   "]
+			for (const badPaths of [[], [""], ["   "]]) {
+				let caught: unknown;
+				try {
+					svc.stagePaths(badPaths);
+				} catch (e) {
+					caught = e;
+				}
+				expect(caught).toBeInstanceOf(AppError);
+				expect((caught as AppError).code).toBe("ValidationError");
+			}
+
+			// startScan: "", "   "
+			for (const badRoot of ["", "   "]) {
+				let caught: unknown;
+				try {
+					svc.startScan(badRoot);
+				} catch (e) {
+					caught = e;
+				}
+				expect(caught).toBeInstanceOf(AppError);
+				expect((caught as AppError).code).toBe("ValidationError");
+			}
+
+			// getLatestInsights: "", "   " vs omitted ()
+			for (const badRoot of ["", "   "]) {
+				let caught: unknown;
+				try {
+					svc.getLatestInsights(badRoot);
+				} catch (e) {
+					caught = e;
+				}
+				expect(caught).toBeInstanceOf(AppError);
+				expect((caught as AppError).code).toBe("ValidationError");
+			}
+			expect(dbSnapshotCalls).toBe(0);
+			expect(svc.getLatestInsights()).toBeNull();
+			expect(dbSnapshotCalls).toBe(1);
+
+			// revealInFileManager: "", "   ", "/x#other"
+			for (const badTarget of ["", "   ", "/x#other"]) {
+				await expect(svc.revealInFileManager(badTarget)).rejects.toMatchObject({
+					code: "ValidationError",
+				});
+			}
+
+			expect(submitCalls).toBe(0);
+			expect(runnerCalls).toBe(0);
+			expect(probeCalls).toBe(0);
+
+			// Direct runStorageScan: "", "   "
+			for (const badRoot of ["", "   "]) {
+				await expect(
+					runStorageScan({
+						rootPath: badRoot,
+						basis: "allocated",
+						mounts: [],
+						excludedMounts: [],
+					}),
+				).rejects.toMatchObject({
+					code: "ValidationError",
+				});
+			}
+
+			// Positive test: non-empty spaced path is not trimmed or rejected
+			const spacedDir = join(sandboxDir, " space dir ");
+			mkdirSync(spacedDir, { recursive: true });
+			writeFileSync(join(spacedDir, " space file.txt "), "hello");
+			const scanRes = await runStorageScan({
+				rootPath: spacedDir,
+				basis: "allocated",
+				mounts: [],
+				excludedMounts: [],
+			});
+			expect(scanRes.rootPath).toBe(realpathSync(spacedDir));
+		} finally {
+			if (origHome === undefined) {
+				delete process.env.HOME;
+			} else {
+				process.env.HOME = origHome;
+			}
+		}
+	});
 });
