@@ -2186,6 +2186,8 @@ describe("CleanerService (sandboxed)", () => {
 			signal,
 			log: () => {},
 			setPhase: () => {},
+			setProgress: () => {},
+			deferCancel: () => false,
 		};
 	};
 

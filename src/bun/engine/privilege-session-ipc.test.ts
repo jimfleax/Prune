@@ -556,7 +556,7 @@ describe("createSubprocessTransport stdout/exit coordination", () => {
 			handle.sendLine(JSON.stringify({ id: "req_burst_1", action: "ping" }));
 			await waitForCondition(() => exitCode !== null, 5000, "helper exit");
 
-			expect(exitCode).toBe(0);
+			expect<number | null>(exitCode).toBe(0);
 			const logsAtExit = framesAtExit.filter(
 				(f) => f.type === "log" && f.id === "req_burst_1",
 			);
