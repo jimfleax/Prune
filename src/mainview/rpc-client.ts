@@ -3,11 +3,7 @@ import type { Electroview } from "electrobun/view";
 import type { PruneRPCSchema } from "#shared/rpc.ts";
 import type { OneTapOptimizeReport } from "#shared/schemas/overview.ts";
 import type { StorageTreeDeltaEvent } from "#shared/schemas/storage.ts";
-import type {
-	JobLogBatchEvent,
-	JobRecord,
-	PrivilegeStatusDto,
-} from "#shared/schemas/system.ts";
+import type { JobRecord } from "#shared/schemas/system.ts";
 import type { TelemetrySnapshot } from "#shared/schemas/telemetry.ts";
 import { createRpcEventEmitter, type RpcEventListener } from "./rpc-emitter";
 
@@ -63,12 +59,6 @@ export function subscribeJobUpdates(
 	return rpcEvents.on("jobUpdated", listener);
 }
 
-export function subscribeJobLogs(
-	listener: RpcEventListener<JobLogBatchEvent>,
-): () => void {
-	return rpcEvents.on("jobLogBatch", listener);
-}
-
 export function subscribeStorageDeltas(
 	listener: RpcEventListener<StorageTreeDeltaEvent>,
 ): () => void {
@@ -79,12 +69,6 @@ export function subscribeTelemetry(
 	listener: RpcEventListener<TelemetrySnapshot>,
 ): () => void {
 	return rpcEvents.on("telemetryTick", listener);
-}
-
-export function subscribePrivilegeState(
-	listener: RpcEventListener<PrivilegeStatusDto>,
-): () => void {
-	return rpcEvents.on("privilegeStateChanged", listener);
 }
 
 export function subscribeTrashUpdates(

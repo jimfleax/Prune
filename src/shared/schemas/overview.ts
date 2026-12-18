@@ -25,7 +25,7 @@ export type OneTapStepId =
 	| "clean_safe_unpriv"
 	| "verify_health";
 
-export type OneTapStepStatus =
+type OneTapStepStatus =
 	"pending" | "running" | "succeeded" | "skipped" | "failed" | "cancelled";
 
 export interface OneTapStepRecord {
@@ -37,7 +37,7 @@ export interface OneTapStepRecord {
 	itemsAffected?: number;
 }
 
-export type OneTapRunPhase =
+type OneTapRunPhase =
 	"scanning" | "optimizing" | "completed" | "cancelled" | "failed";
 
 export interface OneTapOptimizeReport {

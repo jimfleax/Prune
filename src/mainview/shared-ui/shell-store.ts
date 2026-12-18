@@ -46,10 +46,10 @@ export interface ShellAlert {
 	onAction?: () => void;
 }
 
-export const MAX_SHELL_JOBS = 50;
-export const MAX_JOB_LOG_LINES = 200;
-export const MAX_JOB_LOG_KEYS = 20;
-export const MAX_SHELL_ALERTS = 4;
+const MAX_SHELL_JOBS = 50;
+const MAX_JOB_LOG_LINES = 200;
+const MAX_JOB_LOG_KEYS = 20;
+const MAX_SHELL_ALERTS = 4;
 const MAX_REPORTED_FAILED_JOBS = 100;
 
 export interface ShellState {
@@ -92,7 +92,7 @@ export interface ShellRpcClient {
 	request: Pick<PruneRequestHandlers, ShellRpcMethod>;
 }
 
-export type ShellEventEmitter = Pick<
+type ShellEventEmitter = Pick<
 	RpcEventEmitter<PruneRPCSchema["webview"]["messages"]>,
 	"on"
 >;

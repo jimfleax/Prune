@@ -35,14 +35,14 @@ import {
  * overlaying any boxes underneath it.
  */
 
-export type MosaicScene = "mosaic" | "prism" | "waves";
-export type MosaicAccent = "ice" | "ember" | "lime";
+type MosaicScene = "mosaic" | "prism" | "waves";
+type MosaicAccent = "ice" | "ember" | "lime";
 
 export interface MosaicShaderHandle {
 	emitRipple: (xPx?: number, yPx?: number) => void;
 }
 
-export interface MosaicShaderBackgroundProps {
+interface MosaicShaderBackgroundProps {
 	/** Kept for API compatibility with shadcn mosaic variants. */
 	scene?: MosaicScene;
 	/** Kept for API compatibility with shadcn mosaic variants. */

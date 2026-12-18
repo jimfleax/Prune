@@ -63,9 +63,9 @@ import type {
 	SystemCapabilities,
 } from "#shared/schemas/system.ts";
 
-export const DEFAULT_RETENTION_PRUNE_INTERVAL_MS = 6 * 60 * 60 * 1000;
+const DEFAULT_RETENTION_PRUNE_INTERVAL_MS = 6 * 60 * 60 * 1000;
 
-export type WindowRpcMethod =
+type WindowRpcMethod =
 	| "getAppVersion"
 	| "windowMinimize"
 	| "windowToggleMaximize"

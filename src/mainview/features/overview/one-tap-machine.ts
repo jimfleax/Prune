@@ -1,11 +1,10 @@
 import type { OneTapOptimizeReport } from "#shared/schemas/overview.ts";
 
-export type OneTapButtonPhase =
-	"idle" | "scanning" | "optimizing" | "completing";
+type OneTapButtonPhase = "idle" | "scanning" | "optimizing" | "completing";
 
-export type OneTapTimerKind = "minScan" | "settle" | "dwell";
+type OneTapTimerKind = "minScan" | "settle" | "dwell";
 
-export interface OneTapPendingTimer {
+interface OneTapPendingTimer {
 	kind: OneTapTimerKind;
 	delayMs: number;
 }
@@ -16,7 +15,7 @@ export interface OneTapTimings {
 	dwellMs: number;
 }
 
-export type OneTapEffect = { type: "emitRipple" } | { type: "refreshOverview" };
+type OneTapEffect = { type: "emitRipple" } | { type: "refreshOverview" };
 
 export interface OneTapMachineState {
 	phase: OneTapButtonPhase;

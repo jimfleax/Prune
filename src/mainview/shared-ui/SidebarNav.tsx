@@ -44,10 +44,10 @@ import {
 export const SIDEBAR_STORAGE_KEY = "prune.ui.sidebarCollapsed";
 export const SIDEBAR_AUTO_COLLAPSE_BREAKPOINT_PX = 1080;
 
-export type SidebarFooterActionKind =
+type SidebarFooterActionKind =
 	"lock" | "setup" | "jobs" | "trash" | "scan" | "none";
 
-export type SidebarFooterKind =
+type SidebarFooterKind =
 	| "commit-guarded"
 	| "in-use"
 	| "unlocked"

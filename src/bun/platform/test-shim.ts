@@ -18,9 +18,9 @@ import {
 	type StreamLineHandler,
 } from "./exec";
 
-export const TEST_SANDBOX_PREFIX = "/tmp/prune-sandbox-";
-export const TEST_SANDBOX_SENTINEL = ".prune-test-sandbox";
-export const TEST_SANDBOX_MARKER = "PRUNE_TEST_SANDBOX_V1";
+const TEST_SANDBOX_PREFIX = "/tmp/prune-sandbox-";
+const TEST_SANDBOX_SENTINEL = ".prune-test-sandbox";
+const TEST_SANDBOX_MARKER = "PRUNE_TEST_SANDBOX_V1";
 
 const SAFE_PREFIX_RE = /^[a-zA-Z0-9_-]{1,24}$/;
 const SAFE_BIN_RE = /^[a-zA-Z0-9._-]+$/;

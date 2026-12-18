@@ -52,12 +52,6 @@ function normalizeRootPath(
 	}
 }
 
-export interface StorageSummarySnapshot {
-	homeFreeBytes?: number;
-	rootFreeBytes?: number;
-	lastInsights: StorageInsights | null;
-}
-
 export class StorageService {
 	private readonly supervisor: JobSupervisor;
 	private readonly db: PruneDatabase;

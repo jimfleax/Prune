@@ -2,12 +2,11 @@ import { createContext, useContext } from "react";
 import type {
 	InspectorTarget,
 	NavTabId,
-	ShellAlert,
 	ShellState,
 	ShellStore,
 } from "./shell-store";
 
-export type { InspectorTarget, NavTabId, ShellAlert };
+export type { InspectorTarget, NavTabId };
 
 export interface AppShellContextValue
 	extends ShellState,

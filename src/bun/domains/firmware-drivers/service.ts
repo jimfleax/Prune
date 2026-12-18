@@ -92,9 +92,7 @@ export function probePciDrivers(
 	return items;
 }
 
-export function probeSecureBoot(
-	efiVarsDir = DEFAULT_EFI_VARS_DIR,
-): boolean | null {
+function probeSecureBoot(efiVarsDir = DEFAULT_EFI_VARS_DIR): boolean | null {
 	if (!existsSync(efiVarsDir)) return null;
 	try {
 		const match = readdirSync(efiVarsDir).find((f) =>

@@ -3,7 +3,7 @@ import { createConnection, createServer, type Server } from "node:net";
 import { dirname, join } from "node:path";
 import { resolvePruneDataDir } from "./db";
 
-export function resolveInstanceSocketPath(): string {
+function resolveInstanceSocketPath(): string {
 	const runtimeDir = process.env.XDG_RUNTIME_DIR?.trim();
 	const base =
 		runtimeDir && runtimeDir.length > 0

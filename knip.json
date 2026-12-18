@@ -1,0 +1,15 @@
+{
+  "$schema": "https://unpkg.com/knip@6/schema.json",
+  "entry": [
+    "src/bun/index.ts",
+    "src/mainview/main.tsx",
+    "src/**/*.test.{ts,tsx}",
+    "ops/scripts/**/*.ts",
+    "electrobun.config.ts",
+    "hutch.config.ts"
+  ],
+  "project": [
+    "src/**/*.{ts,tsx,css}",
+    "ops/scripts/**/*.ts"
+  ]
+}

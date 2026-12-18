@@ -286,7 +286,7 @@ export async function checkNetworkOnline(): Promise<boolean> {
 	}
 }
 
-export function parseOsRelease(raw: string): OsReleaseInfo {
+function parseOsRelease(raw: string): OsReleaseInfo {
 	const map = new Map<string, string>();
 	for (const line of raw.split("\n")) {
 		const trimmed = line.trim();
@@ -304,7 +304,7 @@ export function parseOsRelease(raw: string): OsReleaseInfo {
 	};
 }
 
-export function classifyDistroFamily(id: string, idLike: string): DistroFamily {
+function classifyDistroFamily(id: string, idLike: string): DistroFamily {
 	const tokens = `${id} ${idLike}`.toLowerCase();
 	if (tokens.includes("fedora") || tokens.includes("rhel")) return "fedora";
 	if (tokens.includes("debian") || tokens.includes("ubuntu")) return "debian";

@@ -8,8 +8,7 @@ import {
 	useReducedMotionPreference,
 } from "../../shared-ui/primitives";
 
-export type OptimizeButtonPhase =
-	"idle" | "scanning" | "optimizing" | "completing";
+type OptimizeButtonPhase = "idle" | "scanning" | "optimizing" | "completing";
 
 export interface OptimizePowerButtonProps {
 	diameterPx?: number;

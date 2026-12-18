@@ -11,7 +11,6 @@ import type { PruneRequestHandlers } from "#shared/rpc.ts";
 import type { SystemCapabilities } from "#shared/schemas/system.ts";
 import { StorageService } from "./service";
 
-export { runStorageScan } from "./scanner";
 export { StorageService } from "./service";
 
 export type StorageRpcHandlers = PruneRequestHandlers<

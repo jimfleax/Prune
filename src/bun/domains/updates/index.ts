@@ -9,9 +9,7 @@ import type { PruneRequestHandlers } from "#shared/rpc.ts";
 import type { SystemCapabilities } from "#shared/schemas/system.ts";
 import { type UpdatesEnvironment, UpdatesService } from "./service";
 
-export { computeUpdatesDigest } from "./parsers";
 export {
-	type ApplyUpdateOptions,
 	type OneTapUpdateEligibility,
 	type UpdatesEnvironment,
 	UpdatesService,

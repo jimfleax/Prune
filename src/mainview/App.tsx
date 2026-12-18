@@ -38,7 +38,7 @@ import {
 import { Button, ModalSheet } from "./shared-ui/primitives";
 import { canLockPrivilege, createShellStore } from "./shared-ui/shell-store";
 
-export function App() {
+function App() {
 	const [store] = useState(() => createShellStore());
 	const state = useSyncExternalStore(store.subscribe, store.getSnapshot);
 	const [bootComplete, setBootComplete] = useState(false);

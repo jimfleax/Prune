@@ -1027,19 +1027,6 @@ export const Kbd = forwardRef<
 ));
 Kbd.displayName = "Kbd";
 
-export const KbdGroup = forwardRef<
-	HTMLElement,
-	React.ComponentPropsWithoutRef<"kbd">
->(({ className, ...props }, ref) => (
-	<kbd
-		ref={ref}
-		data-slot="kbd-group"
-		className={cn("inline-flex items-center gap-0.5", className)}
-		{...props}
-	/>
-));
-KbdGroup.displayName = "KbdGroup";
-
 export function ModalSheet({
 	open,
 	onOpenChange,

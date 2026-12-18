@@ -2,14 +2,14 @@ export type Rgb = readonly [number, number, number];
 export type RgbTriplet = readonly [Rgb, Rgb, Rgb];
 export type MosaicTheme = "dark" | "light";
 
-export interface MosaicSlotRectConfig {
+interface MosaicSlotRectConfig {
 	shape?: "rect";
 	cols: number;
 	rows: number;
 	startRow: number;
 }
 
-export interface MosaicSlotCircleConfig {
+interface MosaicSlotCircleConfig {
 	shape: "circle";
 	topPx: number;
 	diameterPx: number;
@@ -93,26 +93,26 @@ export interface NoiseRowCache {
 	d: number;
 }
 
-export const HOVER_RADIUS = 90;
+const HOVER_RADIUS = 90;
 export const HOVER_RADIUS_SQ2 = 2 * HOVER_RADIUS * HOVER_RADIUS;
 export const HOVER_CUTOFF_SQ = HOVER_RADIUS_SQ2 * 3.5;
 export const HOVER_CUTOFF = Math.sqrt(HOVER_CUTOFF_SQ);
 
 export const RIPPLE_DURATION_SEC = 1.6;
-export const RIPPLE_SPEED_PX = 290;
+const RIPPLE_SPEED_PX = 290;
 export const RIPPLE_RING_SIGMA_SQ2 = 2 * 30 * 30;
 /** Distance past which exp(-d^2 / 1800) < 0.0002 (sub-1/255 alpha). */
-export const RIPPLE_MAX_BAND_PX = 125;
+const RIPPLE_MAX_BAND_PX = 125;
 
-export const LUT_STEPS = 256;
-export const SHIMMER_LUT_SIZE = 4096;
+const LUT_STEPS = 256;
+const SHIMMER_LUT_SIZE = 4096;
 export const SHIMMER_LUT_MASK = SHIMMER_LUT_SIZE - 1;
 
 const TWO_PI = Math.PI * 2;
 export const PHASE_TO_LUT = SHIMMER_LUT_SIZE / TWO_PI;
 
-export const NEG_EXP_MAX = 9;
-export const NEG_EXP_LUT_SIZE = 1024;
+const NEG_EXP_MAX = 9;
+const NEG_EXP_LUT_SIZE = 1024;
 const NEG_EXP_SCALE = (NEG_EXP_LUT_SIZE - 1) / NEG_EXP_MAX;
 
 const MAX_RGB_CACHE_SIZE = 4096;
@@ -192,7 +192,7 @@ for (let i = 0; i < SHIMMER_LUT_SIZE; i++) {
 }
 
 /** Precomputed e^(-x) LUT over [0, 9] for hover and ripple falloff curves. */
-export const NEG_EXP_LUT = new Float32Array(NEG_EXP_LUT_SIZE);
+const NEG_EXP_LUT = new Float32Array(NEG_EXP_LUT_SIZE);
 for (let i = 0; i < NEG_EXP_LUT_SIZE; i++) {
 	NEG_EXP_LUT[i] = Math.exp(-(i / NEG_EXP_SCALE));
 }

@@ -46,7 +46,7 @@ function throwIfAborted(
 	}
 }
 
-export function measureStatAllocatedBytes(
+function measureStatAllocatedBytes(
 	st: Pick<Stats, "blocks" | "size" | "nlink" | "isSymbolicLink">,
 	includeHardlinked = false,
 ): number {

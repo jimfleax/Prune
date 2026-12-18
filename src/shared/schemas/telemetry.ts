@@ -13,7 +13,7 @@ export interface FanMetric {
 	rpm: number;
 }
 
-export interface SlowBootUnit {
+interface SlowBootUnit {
 	unit: string;
 	ms: number;
 }

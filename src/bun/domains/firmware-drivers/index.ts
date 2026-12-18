@@ -14,7 +14,6 @@ import {
 	parseFwupdUpdatesJson,
 	probeAcPowerOnline,
 	probePciDrivers,
-	probeSecureBoot,
 } from "./service";
 
 export {
@@ -24,7 +23,6 @@ export {
 	parseFwupdUpdatesJson,
 	probeAcPowerOnline,
 	probePciDrivers,
-	probeSecureBoot,
 };
 
 export type FirmwareDriversRpcHandlers = PruneRequestHandlers<

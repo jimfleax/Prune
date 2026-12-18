@@ -203,7 +203,7 @@ function hasFirefoxParentLock(profileRoots: string[]): boolean {
 	return false;
 }
 
-export function isBrowserRunning(
+function isBrowserRunning(
 	def: BrowserCacheDefinition,
 	env: CleanerEnvironment,
 	procCache?: Array<{ comm: string; cmdline: string; cgroup: string }>,

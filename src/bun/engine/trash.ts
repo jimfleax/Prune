@@ -97,7 +97,7 @@ function isStrictAncestor(candidate: string, target: string): boolean {
 	return target.startsWith(`${candidate}/`);
 }
 
-export function resolvePruneTrashDir(): string {
+function resolvePruneTrashDir(): string {
 	return join(resolvePruneDataDir(), "trash");
 }
 

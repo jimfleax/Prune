@@ -123,7 +123,7 @@ export interface JobSubmitResult {
 	deduplicated: boolean;
 }
 
-export type PrivilegeLeaseState = "locked" | "unlocked" | "unavailable";
+type PrivilegeLeaseState = "locked" | "unlocked" | "unavailable";
 
 export interface PrivilegeStatusDto {
 	state: PrivilegeLeaseState;

@@ -85,7 +85,7 @@ export function resolvePruneDataDir(): string {
 	return join(base, "prune");
 }
 
-export function resolvePruneDbPath(): string {
+function resolvePruneDbPath(): string {
 	return join(resolvePruneDataDir(), "prune.db");
 }
 

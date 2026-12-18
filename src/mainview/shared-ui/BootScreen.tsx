@@ -8,15 +8,15 @@ import { TitleBar } from "./TitleBar";
 
 export type BootAnimationPhase = "lined-up" | "rearranging" | "formed";
 
-export const BOOT_TILE_SIZE_PX = 32;
-export const BOOT_TILE_GAP_PX = 6;
+const BOOT_TILE_SIZE_PX = 32;
+const BOOT_TILE_GAP_PX = 6;
 export const BOOT_TILE_PITCH_PX = BOOT_TILE_SIZE_PX + BOOT_TILE_GAP_PX;
 
-export const BOOT_INITIAL_HOLD_MS = 450;
-export const BOOT_REARRANGE_DURATION_SEC = 1.05;
-export const BOOT_STAGGER_SEC = 0.06;
+const BOOT_INITIAL_HOLD_MS = 450;
+const BOOT_REARRANGE_DURATION_SEC = 1.05;
+const BOOT_STAGGER_SEC = 0.06;
 export const BOOT_POST_FORM_HOLD_MS = 1300;
-export const BOOT_REDUCED_HOLD_MS = 400;
+const BOOT_REDUCED_HOLD_MS = 400;
 
 export const BOOT_LINED_UP_POSITIONS = {
 	topLeft: { x: -1.5 * BOOT_TILE_PITCH_PX, y: 0 },

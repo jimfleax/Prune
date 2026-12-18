@@ -122,7 +122,7 @@ export type HelperActionMap = {
 };
 
 /** Union of all supported privileged helper action names. */
-export type HelperActionName = keyof HelperActionMap;
+type HelperActionName = keyof HelperActionMap;
 
 /** Subset of `HelperActionName` permitted within helper scope `S`. */
 export type HelperActionForScope<S extends HelperScope> = {
@@ -131,7 +131,7 @@ export type HelperActionForScope<S extends HelperScope> = {
 		: never;
 }[HelperActionName];
 
-export interface HelperRequestCallbacks {
+interface HelperRequestCallbacks {
 	onRequestId?: (reqId: string) => void;
 	onPhase?: (phase: JobPhase, cancelMode: CancelMode) => void;
 	onProgress?: (pct: number, message: string) => void;
