@@ -244,6 +244,29 @@ export class CleanerService {
 		);
 	}
 
+	private finalizeApply(
+		ctx: JobExecutionContext,
+		acc: ApplyAccumulator,
+		applyStatus: "succeeded" | "failed" | "cancelled",
+		opts: { recordHistory: boolean; invalidateOnEmptySuccess?: boolean },
+	): void {
+		if (
+			acc.applied.length > 0 ||
+			(opts.invalidateOnEmptySuccess && applyStatus === "succeeded")
+		) {
+			this.invalidatePreview();
+		}
+		if (opts.recordHistory && acc.historyApplied.length > 0) {
+			this.recordCleanupHistory(
+				ctx,
+				acc.historyApplied,
+				acc.historyFreedBytes,
+				0,
+				applyStatus,
+			);
+		}
+	}
+
 	getLatestPreview(): CleanupPreviewResult {
 		if (!this.lastPreviewHash) {
 			const cached = this.db.getLatestScanSnapshot<CleanupPreviewResult>(
@@ -335,15 +358,9 @@ export class CleanerService {
 			applyStatus = resolveApplyStatus(err, ctx.signal);
 			throw err;
 		} finally {
-			if (opts.recordHistory && acc.historyApplied.length > 0) {
-				this.recordCleanupHistory(
-					ctx,
-					acc.historyApplied,
-					acc.historyFreedBytes,
-					0,
-					applyStatus,
-				);
-			}
+			this.finalizeApply(ctx, acc, applyStatus, {
+				recordHistory: Boolean(opts.recordHistory),
+			});
 		}
 
 		return { applied: acc.applied, freedBytes: acc.freedBytes, errors };
@@ -499,15 +516,9 @@ export class CleanerService {
 			applyStatus = resolveApplyStatus(err, ctx.signal);
 			throw err;
 		} finally {
-			if (opts.recordHistory && acc.historyApplied.length > 0) {
-				this.recordCleanupHistory(
-					ctx,
-					acc.historyApplied,
-					acc.historyFreedBytes,
-					0,
-					applyStatus,
-				);
-			}
+			this.finalizeApply(ctx, acc, applyStatus, {
+				recordHistory: Boolean(opts.recordHistory),
+			});
 		}
 
 		return {
@@ -784,18 +795,10 @@ export class CleanerService {
 			applyStatus = resolveApplyStatus(err, ctx.signal);
 			throw err;
 		} finally {
-			if (acc.applied.length > 0 || applyStatus === "succeeded") {
-				this.invalidatePreview();
-			}
-			if ((opts.recordHistory ?? true) && acc.historyApplied.length > 0) {
-				this.recordCleanupHistory(
-					ctx,
-					acc.historyApplied,
-					acc.historyFreedBytes,
-					0,
-					applyStatus,
-				);
-			}
+			this.finalizeApply(ctx, acc, applyStatus, {
+				recordHistory: opts.recordHistory ?? true,
+				invalidateOnEmptySuccess: true,
+			});
 		}
 
 		return {
