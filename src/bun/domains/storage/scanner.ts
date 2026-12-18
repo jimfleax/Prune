@@ -1,7 +1,7 @@
 import type { Dirent, Stats } from "node:fs";
 import { lstat, readdir, realpath } from "node:fs/promises";
 import { basename, join, resolve } from "node:path";
-import { AppError } from "#shared/errors.ts";
+import { AppError, assertNonEmptyPath } from "#shared/errors.ts";
 import type { LargeFileEntry, StorageNode } from "#shared/schemas/storage.ts";
 import type { MountInfoEntry } from "#shared/schemas/system.ts";
 import type { StorageScanOptions, StorageScanOutput } from "./types";
@@ -166,6 +166,7 @@ function insertLargeFile(
 export async function runStorageScan(
 	opts: StorageScanOptions,
 ): Promise<StorageScanOutput> {
+	assertNonEmptyPath(opts.rootPath, "Scan root path");
 	const resolvedRoot = resolve(opts.rootPath);
 	const maxDepth = opts.maxDepth ?? DEFAULT_MAX_DEPTH;
 	const topN = opts.topN ?? DEFAULT_TOP_N;

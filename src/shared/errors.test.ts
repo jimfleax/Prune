@@ -1,6 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import {
 	AppError,
+	assertNonEmptyPath,
 	err,
 	extractConfirmationMeta,
 	isFatalPrivilegeOrCancelError,
@@ -300,5 +301,35 @@ describe("shared typed errors & confirmation protocol", () => {
 		).toBeNull();
 
 		expect(ok(true)).toEqual({ ok: true, data: true });
+	});
+
+	test("assertNonEmptyPath rejects empty, whitespace, and non-string paths without trimming valid spaced paths", () => {
+		for (const bad of ["", "   ", "\t\n", null as never, undefined as never]) {
+			let caught: unknown;
+			try {
+				assertNonEmptyPath(bad);
+			} catch (e) {
+				caught = e;
+			}
+			expect(caught).toBeInstanceOf(AppError);
+			expect((caught as AppError).code).toBe("ValidationError");
+			expect((caught as AppError).message).toBe("Path must not be empty");
+		}
+
+		let customErr: unknown;
+		try {
+			assertNonEmptyPath("  ", "Target path");
+		} catch (e) {
+			customErr = e;
+		}
+		expect(customErr).toBeInstanceOf(AppError);
+		expect((customErr as AppError).code).toBe("ValidationError");
+		expect((customErr as AppError).message).toBe(
+			"Target path must not be empty",
+		);
+
+		expect(() => assertNonEmptyPath(" /tmp/spaced ")).not.toThrow();
+		expect(() => assertNonEmptyPath(" space file.txt ")).not.toThrow();
+		expect(() => assertNonEmptyPath("rel/file")).not.toThrow();
 	});
 });

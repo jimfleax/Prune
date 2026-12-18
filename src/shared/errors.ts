@@ -163,3 +163,10 @@ export function extractConfirmationMeta(
 		return null;
 	}
 }
+
+/** Validates that a raw filesystem path is a non-empty, non-whitespace string without trimming valid paths. */
+export function assertNonEmptyPath(rawPath: string, label = "Path"): void {
+	if (typeof rawPath !== "string" || rawPath.trim().length === 0) {
+		throw new AppError("ValidationError", `${label} must not be empty`);
+	}
+}

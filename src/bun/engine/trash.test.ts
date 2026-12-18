@@ -653,4 +653,118 @@ describe("TrashService canonicalization, OSTree protection, and restore collisio
 		const validated = trashService.validateSafeUserTarget(userFile);
 		expect(validated.canonicalPath).toBe(realpathSync(userFile));
 	});
+
+	test("rejects empty/whitespace targets and empty path arrays before FS probes or trash root creation, while preserving valid spaced filenames", () => {
+		process.env.HOME = join(sandboxDir, "home");
+		mkdirSync(process.env.HOME, { recursive: true });
+		const trashRoot = join(sandboxDir, "xdg-data", "prune", "trash");
+
+		let probeCalls = 0;
+		const guardedService = new TrashService(db, bus, {
+			lstat: () => {
+				probeCalls += 1;
+				throw new Error("lstat probe must not be called for empty paths");
+			},
+			exists: () => {
+				probeCalls += 1;
+				throw new Error("exists probe must not be called for empty paths");
+			},
+			realpath: () => {
+				probeCalls += 1;
+				throw new Error("realpath probe must not be called for empty paths");
+			},
+			rename: () => {
+				probeCalls += 1;
+				throw new Error("rename probe must not be called");
+			},
+			cp: () => {
+				probeCalls += 1;
+				throw new Error("cp probe must not be called");
+			},
+			rm: () => {
+				probeCalls += 1;
+				throw new Error("rm probe must not be called");
+			},
+		});
+
+		for (const bad of ["", "   ", "\t\n"]) {
+			expect(() => guardedService.validateSafeUserTarget(bad)).toThrow(
+				AppError,
+			);
+			try {
+				guardedService.validateSafeUserTarget(bad);
+			} catch (e) {
+				expect(e).toBeInstanceOf(AppError);
+				expect((e as AppError).code).toBe("ValidationError");
+			}
+		}
+		expect(probeCalls).toBe(0);
+
+		const validFile = join(sandboxDir, "valid-item.txt");
+		writeFileSync(validFile, "ok");
+
+		let insertCalls = 0;
+		const origInsert = db.insertTrashItem.bind(db);
+		db.insertTrashItem = ((...args: Parameters<typeof origInsert>) => {
+			insertCalls += 1;
+			return origInsert(...args);
+		}) as typeof db.insertTrashItem;
+
+		for (const badPaths of [[], ["   "]]) {
+			expect(() => guardedService.preflightPaths(badPaths)).toThrow(AppError);
+			try {
+				guardedService.preflightPaths(badPaths);
+			} catch (e) {
+				expect(e).toBeInstanceOf(AppError);
+				expect((e as AppError).code).toBe("ValidationError");
+			}
+
+			expect(() =>
+				guardedService.stagePaths("job_empty", "storage", badPaths),
+			).toThrow(AppError);
+			try {
+				guardedService.stagePaths("job_empty", "storage", badPaths);
+			} catch (e) {
+				expect(e).toBeInstanceOf(AppError);
+				expect((e as AppError).code).toBe("ValidationError");
+			}
+		}
+		expect(probeCalls).toBe(0);
+		expect(insertCalls).toBe(0);
+		expect(existsSync(trashRoot)).toBe(false);
+
+		// Mixed [validFile, ""] must reject before ensureTrashRoot, rename/cp/rm, or DB insert
+		const mixedGuardService = new TrashService(db, bus, {
+			rename: () => {
+				throw new Error("rename probe must not be called");
+			},
+			cp: () => {
+				throw new Error("cp probe must not be called");
+			},
+			rm: () => {
+				throw new Error("rm probe must not be called");
+			},
+		});
+		expect(() => mixedGuardService.preflightPaths([validFile, ""])).toThrow(
+			AppError,
+		);
+		expect(() =>
+			mixedGuardService.stagePaths("job_mixed", "storage", [validFile, ""]),
+		).toThrow(AppError);
+		expect(insertCalls).toBe(0);
+		expect(existsSync(trashRoot)).toBe(false);
+
+		// Positive test: valid non-blank path with leading/trailing spaces is not trimmed or rejected
+		const spacedName = " space file.txt ";
+		const spacedFile = join(sandboxDir, spacedName);
+		writeFileSync(spacedFile, "spaced");
+		const realTrashService = new TrashService(db, bus);
+		const validatedSpaced = realTrashService.validateSafeUserTarget(spacedFile);
+		expect(validatedSpaced.canonicalPath).toBe(realpathSync(spacedFile));
+		const preflightSpaced = realTrashService.preflightPaths([spacedFile]);
+		expect(preflightSpaced.validated).toHaveLength(1);
+		expect(preflightSpaced.validated[0]?.canonicalPath).toBe(
+			realpathSync(spacedFile),
+		);
+	});
 });
