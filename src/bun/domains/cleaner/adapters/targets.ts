@@ -498,6 +498,7 @@ export async function collectCleanerPreview(
 		itemCount: deps.activeTrashCount,
 		requiresPrivilege: false,
 		warningBadge: "Permanent (Needs Confirmation)",
+		candidateTrashIds: [...deps.activeTrashIds],
 		inspector: {
 			paths: [join(env.xdgDataHome, "prune", "trash")],
 			accountingBasis: "allocated",

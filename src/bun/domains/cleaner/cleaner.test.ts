@@ -3388,6 +3388,292 @@ describe("CleanerService (sandboxed)", () => {
 			);
 		}
 	});
+
+	test("combined downloads_old + prune_staging_trash snapshots active staged IDs and purges before staging", async () => {
+		const downloadsDir = join(env.homeDir, "Downloads");
+		mkdirSync(downloadsDir, { recursive: true });
+		const futureEnv: CleanerEnvironment = {
+			...env,
+			nowMs: () => Date.now() + 95 * 24 * 60 * 60 * 1000,
+		};
+		const makeCleaner = () =>
+			new CleanerService({
+				supervisor,
+				db,
+				runner: createMockRunner(),
+				privilegeSession: new PrivilegeSessionManager(bus),
+				trashService,
+				getCapabilities: makeEmptyCaps,
+				env: futureEnv,
+			});
+
+		// 1a. Combined ["downloads_old", "prune_staging_trash"] via startApply
+		const preOriginalPath = join(sandboxDir, "pre-staged-start.bin");
+		writeFileSync(preOriginalPath, "P".repeat(2048));
+		seedTestJob("job_seed_pre_1");
+		const preStaged = trashService.stagePaths("job_seed_pre_1", "storage", [
+			preOriginalPath,
+		]);
+		const preId = preStaged.stagedItems[0]?.id ?? "";
+		expect(preId).not.toBe("");
+
+		const oldIso = join(downloadsDir, "old.iso");
+		writeFileSync(oldIso, "I".repeat(4096));
+
+		const cleaner = makeCleaner();
+		const preview1 = await cleaner.runPreviewNow();
+		const sub1 = cleaner.startApply(["downloads_old", "prune_staging_trash"], {
+			expectedHash: preview1.previewHash,
+			confirmHighFriction: true,
+		});
+		expect((await waitForCleanerJob(db, sub1.jobId)).status).toBe("succeeded");
+
+		expect(db.listTrashItems(true).find((t) => t.id === preId)?.status).toBe(
+			"purged",
+		);
+		const hist1 = db.getActionHistory(20).filter((h) => h.jobId === sub1.jobId);
+		const purgeRow1 = hist1.find((h) => h.actionType === "trash_purge");
+		expect(purgeRow1).toBeDefined();
+		expect(purgeRow1?.rollbackRef).toBeNull();
+		expect(purgeRow1?.inspector.paths).toContain(preOriginalPath);
+
+		const stageRow1 = hist1.find((h) => h.actionType === "trash_stage");
+		expect(stageRow1).toBeDefined();
+		expect(stageRow1?.rollbackRef).toMatch(/^tr_/);
+		const stagedOldIso = db
+			.listTrashItems(false)
+			.find((t) => t.originalPath === oldIso);
+		expect(stagedOldIso?.status).toBe("staged");
+		expect(existsSync(stagedOldIso?.stagedPath ?? "")).toBe(true);
+
+		// 1b. Combined ["downloads_old", "prune_staging_trash"] via direct applyUnprivilegedTargets
+		const oldIso2 = join(downloadsDir, "old2.iso");
+		writeFileSync(oldIso2, "J".repeat(4096));
+		const preview2 = await cleaner.runPreviewNow();
+		let directRes:
+			| ReturnType<CleanerService["applyUnprivilegedTargets"]>
+			| undefined;
+		const sub2 = supervisor.submit({
+			domain: "cleaner",
+			kind: "cleanup_apply",
+			lane: "mutation",
+			lockScope: "pkg-db",
+			dedupeKey: "cleaner:test:direct-unpriv-batch",
+			argvPreview: ["direct-unpriv-batch"],
+			run: async (ctx) => {
+				directRes = cleaner.applyUnprivilegedTargets(
+					ctx,
+					["downloads_old", "prune_staging_trash"],
+					{ previewItems: preview2.items },
+				);
+			},
+		});
+		expect((await waitForCleanerJob(db, sub2.jobId)).status).toBe("succeeded");
+		expect(directRes?.applied).toEqual([
+			"prune_staging_trash",
+			"downloads_old",
+		]);
+		expect(
+			db.listTrashItems(true).find((t) => t.id === stagedOldIso?.id)?.status,
+		).toBe("purged");
+		const stagedOldIso2 = db
+			.listTrashItems(false)
+			.find((t) => t.originalPath === oldIso2);
+		expect(stagedOldIso2?.status).toBe("staged");
+		expect(existsSync(stagedOldIso2?.stagedPath ?? "")).toBe(true);
+	});
+
+	test("orders prune_staging_trash before downloads_old and executes purge before stage", async () => {
+		const downloadsDir = join(env.homeDir, "Downloads");
+		mkdirSync(downloadsDir, { recursive: true });
+		const futureEnv: CleanerEnvironment = {
+			...env,
+			nowMs: () => Date.now() + 95 * 24 * 60 * 60 * 1000,
+		};
+
+		const seedFile = join(sandboxDir, "order-seed.bin");
+		writeFileSync(seedFile, "S".repeat(1024));
+		seedTestJob("job_order_seed");
+		trashService.stagePaths("job_order_seed", "storage", [seedFile]);
+
+		const dlFile = join(downloadsDir, "order-old.tar");
+		writeFileSync(dlFile, "O".repeat(2048));
+
+		const cleaner = new CleanerService({
+			supervisor,
+			db,
+			runner: createMockRunner(),
+			privilegeSession: new PrivilegeSessionManager(bus),
+			trashService,
+			getCapabilities: makeEmptyCaps,
+			env: futureEnv,
+		});
+		const preview = await cleaner.runPreviewNow();
+
+		const callOrder: string[] = [];
+		const origPurge = trashService.purgeItems.bind(trashService);
+		const origStage = trashService.stagePaths.bind(trashService);
+		trashService.purgeItems = ((...args: Parameters<typeof origPurge>) => {
+			callOrder.push("purge");
+			return origPurge(...args);
+		}) as typeof trashService.purgeItems;
+		trashService.stagePaths = ((...args: Parameters<typeof origStage>) => {
+			callOrder.push("stage");
+			return origStage(...args);
+		}) as typeof trashService.stagePaths;
+
+		let res: ReturnType<CleanerService["applyUnprivilegedTargets"]> | undefined;
+		const sub = supervisor.submit({
+			domain: "cleaner",
+			kind: "cleanup_apply",
+			lane: "mutation",
+			lockScope: "pkg-db",
+			dedupeKey: "cleaner:test:order-invariant",
+			argvPreview: ["order-invariant"],
+			run: async (ctx) => {
+				res = cleaner.applyUnprivilegedTargets(
+					ctx,
+					["downloads_old", "prune_staging_trash"],
+					{ previewItems: preview.items },
+				);
+			},
+		});
+		expect((await waitForCleanerJob(db, sub.jobId)).status).toBe("succeeded");
+		expect(callOrder).toEqual(["purge", "stage"]);
+		expect(res?.applied).toEqual(["prune_staging_trash", "downloads_old"]);
+	});
+
+	test("leaves post-preview externally staged trash items untouched when applying prune_staging_trash", async () => {
+		const f1 = join(sandboxDir, "ext-1.bin");
+		const f2 = join(sandboxDir, "ext-2.bin");
+		writeFileSync(f1, "1".repeat(1024));
+		writeFileSync(f2, "2".repeat(1024));
+
+		seedTestJob("job_ext_1");
+		const tr1 = trashService.stagePaths("job_ext_1", "storage", [f1])
+			.stagedItems[0];
+		expect(tr1).toBeDefined();
+		if (!tr1) return;
+		const cleaner = new CleanerService({
+			supervisor,
+			db,
+			runner: createMockRunner(),
+			privilegeSession: new PrivilegeSessionManager(bus),
+			trashService,
+			getCapabilities: makeEmptyCaps,
+			env,
+		});
+		const preview = await cleaner.runPreviewNow();
+
+		// External stage after preview snapshot
+		seedTestJob("job_ext_2");
+		const tr2 = trashService.stagePaths("job_ext_2", "storage", [f2])
+			.stagedItems[0];
+		expect(tr2).toBeDefined();
+		if (!tr2) return;
+
+		const sub = cleaner.startApply(["prune_staging_trash"], {
+			expectedHash: preview.previewHash,
+			confirmHighFriction: true,
+		});
+		expect((await waitForCleanerJob(db, sub.jobId)).status).toBe("succeeded");
+
+		expect(db.listTrashItems(true).find((t) => t.id === tr1.id)?.status).toBe(
+			"purged",
+		);
+		const tr2After = db.listTrashItems(true).find((t) => t.id === tr2.id);
+		expect(tr2After?.status).toBe("staged");
+		expect(existsSync(tr2After?.stagedPath ?? "")).toBe(true);
+	});
+
+	test("fails closed on stale, missing, or non-staged trash IDs without throwing NotFound", async () => {
+		const downloadsDir = join(env.homeDir, "Downloads");
+		mkdirSync(downloadsDir, { recursive: true });
+		const futureEnv: CleanerEnvironment = {
+			...env,
+			nowMs: () => Date.now() + 95 * 24 * 60 * 60 * 1000,
+		};
+
+		// Insert a leftover 'staging' row (not 'staged') and an external 'staged' item tr2
+		const stagingId = "tr_leftover_staging";
+		seedTestJob("job_staging_leftover");
+		db.insertTrashItem({
+			id: stagingId,
+			jobId: "job_staging_leftover",
+			originalPath: join(sandboxDir, "never-promoted.bin"),
+			stagedPath: join(env.xdgDataHome, "prune", "trash", stagingId),
+			sizeBytes: 512,
+			isDir: false,
+			status: "staging",
+			createdAt: Date.now(),
+			expiresAt: 0,
+		});
+
+		const extFile = join(sandboxDir, "keep-ext.bin");
+		writeFileSync(extFile, "K".repeat(1024));
+		seedTestJob("job_keep_ext");
+		const tr2 = trashService.stagePaths("job_keep_ext", "storage", [extFile])
+			.stagedItems[0];
+		expect(tr2).toBeDefined();
+		if (!tr2) return;
+
+		const dlFile = join(downloadsDir, "stale-batch-dl.bin");
+		writeFileSync(dlFile, "D".repeat(2048));
+
+		const cleaner = new CleanerService({
+			supervisor,
+			db,
+			runner: createMockRunner(),
+			privilegeSession: new PrivilegeSessionManager(bus),
+			trashService,
+			getCapabilities: makeEmptyCaps,
+			env: futureEnv,
+		});
+		const preview = await cleaner.runPreviewNow();
+
+		// Preview snapshot must exclude 'staging' row and only include 'staged' tr2
+		const trashPreview = preview.items.find(
+			(i) => i.id === "prune_staging_trash",
+		);
+		expect(trashPreview?.candidateTrashIds).toEqual([tr2.id]);
+
+		// Case A: stale/missing + 'staging'-only snapshot in previewItems fails closed without NotFound
+		const stalePreviewItems = preview.items.map((item) =>
+			item.id === "prune_staging_trash"
+				? { ...item, candidateTrashIds: ["tr_missing_id", stagingId] }
+				: item,
+		);
+		let staleRes:
+			| ReturnType<CleanerService["applyUnprivilegedTargets"]>
+			| undefined;
+		const sub = supervisor.submit({
+			domain: "cleaner",
+			kind: "cleanup_apply",
+			lane: "mutation",
+			lockScope: "pkg-db",
+			dedupeKey: "cleaner:test:stale-staging-noop",
+			argvPreview: ["stale-staging-noop"],
+			run: async (ctx) => {
+				staleRes = cleaner.applyUnprivilegedTargets(
+					ctx,
+					["downloads_old", "prune_staging_trash"],
+					{ previewItems: stalePreviewItems },
+				);
+			},
+		});
+		expect((await waitForCleanerJob(db, sub.jobId)).status).toBe("succeeded");
+		expect(staleRes?.applied).toEqual(["downloads_old"]);
+		expect(staleRes?.applied).not.toContain("prune_staging_trash");
+		expect(db.listTrashItems(true).find((t) => t.id === tr2.id)?.status).toBe(
+			"staged",
+		);
+		expect(
+			db.listTrashItems(true).find((t) => t.id === stagingId)?.status,
+		).toBe("staging");
+		expect(
+			db.listTrashItems(false).some((t) => t.originalPath === dlFile),
+		).toBe(true);
+	});
 });
 
 const HELPER_SESSION_SCRIPT = resolve(

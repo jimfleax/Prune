@@ -27,6 +27,7 @@ export interface CleanerPreviewDeps {
 	capabilities: SystemCapabilities;
 	activeTrashBytes: number;
 	activeTrashCount: number;
+	activeTrashIds: string[];
 	signal?: AbortSignal;
 	onProgress?: (message: string) => void;
 }
