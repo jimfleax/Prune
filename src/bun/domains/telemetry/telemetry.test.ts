@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { mkdtempSync, rmSync } from "node:fs";
-import { join } from "node:path";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { join, resolve } from "node:path";
 import { EngineEventBus, PruneDatabase } from "#bun/engine/index.ts";
 import type { CommandRunner } from "#bun/platform/exec.ts";
 import type { SystemCapabilities } from "#shared/schemas/system.ts";
@@ -566,5 +566,36 @@ describe("Telemetry probes & TelemetryService", () => {
 		// With virtual clock nowMs, 5m window has span 300s <= 2h and must return all 5 raw samples.
 		const hist5m = svc.getHistory("5m");
 		expect(hist5m.length).toBe(5);
+	});
+
+	test("docs/architecture/overview.md Telemetry bullet stays synced with telemetry probes", () => {
+		const overviewPath = resolve(
+			import.meta.dir,
+			"../../../../docs/architecture/overview.md",
+		);
+		const overviewText = readFileSync(overviewPath, "utf8");
+		const bulletMatch = overviewText.match(
+			/^\d+\.\s+\*\*Telemetry\s+\(`telemetry`\)\*\*:.*$/m,
+		);
+		expect(bulletMatch).not.toBeNull();
+		const telemetryBullet = bulletMatch?.[0] ?? "";
+
+		const telemetryFiles = ["probes.ts", "service.ts", "index.ts"].map((file) =>
+			readFileSync(resolve(import.meta.dir, file), "utf8"),
+		);
+		for (const source of telemetryFiles) {
+			expect(source).not.toContain("statfsSync");
+		}
+
+		expect(telemetryBullet).not.toContain("statfsSync");
+		for (const token of [
+			"/proc",
+			"/sys",
+			"systemctl --failed",
+			"systemd-analyze",
+			"journalctl --disk-usage",
+		]) {
+			expect(telemetryBullet).toContain(token);
+		}
 	});
 });
