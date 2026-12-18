@@ -1747,6 +1747,401 @@ describe("CleanerService (sandboxed)", () => {
 		expect(cancelHist?.bytesDelta).toBe(expectedFfBytes);
 		expect(cancelHist?.inspector.paths).toEqual(["browser_caches"]);
 	});
+
+	test("marks priv-only applyTargets committed after deferred-cancel + shutdown race", async () => {
+		const dnfCache = join(sandboxDir, "var", "cache", "dnf");
+		mkdirSync(dnfCache, { recursive: true });
+		writeFileSync(join(dnfCache, "pkg.rpm"), "x".repeat(4096));
+
+		const sandboxEnv: CleanerEnvironment = {
+			...env,
+			varCacheRoot: join(sandboxDir, "var", "cache"),
+		};
+
+		let activeCleanId: string | null = null;
+		let frameEmitter: ((f: Record<string, unknown>) => void) | undefined;
+		let exitCb: ((code: number, stderr: string) => void) | undefined;
+		let resolveStarted!: () => void;
+		const cleanStarted = new Promise<void>((r) => {
+			resolveStarted = r;
+		});
+		let resolveDeferred!: () => void;
+		const deferredSent = new Promise<void>((r) => {
+			resolveDeferred = r;
+		});
+		let resolveShutdown!: () => void;
+		const shutdownReceived = new Promise<void>((r) => {
+			resolveShutdown = r;
+		});
+
+		const transport: HelperTransport = {
+			async spawn(): Promise<HelperProcessHandle> {
+				setTimeout(() => {
+					frameEmitter?.({
+						type: "ready",
+						protocol: 1,
+						mode: "session",
+						pid: 7009,
+					});
+				}, 5);
+				return {
+					sendLine: (line) => {
+						const req = JSON.parse(line) as {
+							id: string;
+							action: string;
+							target_id?: string;
+						};
+						if (req.action === "shutdown") {
+							resolveShutdown();
+							return;
+						}
+						if (req.action === "pkg_clean_cache") {
+							activeCleanId = req.id;
+							frameEmitter?.({
+								type: "phase",
+								id: req.id,
+								phase: "preparing",
+								cancel_mode: "immediate",
+							});
+							resolveStarted();
+						} else if (req.action === "cancel" && req.target_id) {
+							frameEmitter?.({
+								type: "cancel_deferred",
+								id: req.target_id,
+							});
+							resolveDeferred();
+						}
+					},
+					onFrame: (cb) => {
+						frameEmitter = cb;
+					},
+					onExit: (cb) => {
+						exitCb = cb;
+					},
+					close: () => {
+						exitCb?.(0, "");
+					},
+				};
+			},
+		};
+
+		const privMgr = new PrivilegeSessionManager(bus, transport);
+		privMgr.configure({
+			helperInstalled: true,
+			helperPath: "/usr/lib/prune/prune-helper-session",
+			polkitAgentDetected: true,
+			leaseTimeout: "after-task",
+		});
+
+		const caps: SystemCapabilities = {
+			distroId: "fedora",
+			distroName: "Fedora",
+			distroFamily: "fedora",
+			packageManagers: ["dnf"],
+			snapshotTools: [],
+			isImmutableOs: false,
+			hasSystemd: true,
+			hasPolkitAgent: true,
+			hasHelperInstalled: true,
+			helperPath: "/usr/lib/prune/prune-helper-session",
+			hasFwupd: false,
+			hasPkexec: true,
+			hasJournalctl: false,
+			hasSensors: false,
+			mounts: [],
+			excludedMounts: [],
+		};
+
+		const cleaner = new CleanerService({
+			supervisor,
+			db,
+			runner: createMockRunner(),
+			privilegeSession: privMgr,
+			trashService,
+			getCapabilities: () => caps,
+			env: sandboxEnv,
+		});
+
+		const { previewHash } = await cleaner.runPreviewNow();
+		const job = cleaner.startApply(["pkg_cache_old"], {
+			expectedHash: previewHash,
+		});
+
+		await cleanStarted;
+		await supervisor.cancelJob(job.jobId);
+		await deferredSent;
+		await Bun.sleep(10);
+
+		frameEmitter?.({
+			type: "phase",
+			id: activeCleanId,
+			phase: "verifying",
+			cancel_mode: "immediate",
+		});
+		frameEmitter?.({
+			type: "result",
+			id: activeCleanId,
+			ok: true,
+			data: { exitCode: 0 },
+		});
+
+		await shutdownReceived;
+		await supervisor.cancelJob(job.jobId);
+		exitCb?.(0, "");
+		await Bun.sleep(40);
+
+		expect(db.getJob(job.jobId)?.status).toBe("succeeded");
+	});
+
+	test("mixed priv+unpriv deferred-cancel skips unpriv (cancelled), while unpriv sync cancel after applyTargets ends succeeded", async () => {
+		const dnfCache = join(sandboxDir, "var", "cache", "dnf");
+		mkdirSync(dnfCache, { recursive: true });
+		writeFileSync(join(dnfCache, "pkg.rpm"), "x".repeat(4096));
+
+		const thumbDir = join(env.xdgCacheHome, "thumbnails", "normal");
+		mkdirSync(thumbDir, { recursive: true });
+		const thumbFile = join(thumbDir, "thumb.png");
+		writeFileSync(thumbFile, "thumb-bytes");
+
+		const sandboxEnv: CleanerEnvironment = {
+			...env,
+			varCacheRoot: join(sandboxDir, "var", "cache"),
+		};
+
+		let activeCleanId: string | null = null;
+		let frameEmitter: ((f: Record<string, unknown>) => void) | undefined;
+		let resolveStarted!: () => void;
+		const cleanStarted = new Promise<void>((r) => {
+			resolveStarted = r;
+		});
+		let resolveDeferred!: () => void;
+		const deferredSent = new Promise<void>((r) => {
+			resolveDeferred = r;
+		});
+
+		const transport: HelperTransport = {
+			async spawn(): Promise<HelperProcessHandle> {
+				setTimeout(() => {
+					frameEmitter?.({
+						type: "ready",
+						protocol: 1,
+						mode: "session",
+						pid: 7010,
+					});
+				}, 5);
+				return {
+					sendLine: (line) => {
+						const req = JSON.parse(line) as {
+							id: string;
+							action: string;
+							target_id?: string;
+						};
+						if (req.action === "shutdown") return;
+						if (req.action === "pkg_clean_cache") {
+							activeCleanId = req.id;
+							frameEmitter?.({
+								type: "phase",
+								id: req.id,
+								phase: "preparing",
+								cancel_mode: "immediate",
+							});
+							resolveStarted();
+						} else if (req.action === "cancel" && req.target_id) {
+							frameEmitter?.({
+								type: "cancel_deferred",
+								id: req.target_id,
+							});
+							resolveDeferred();
+						}
+					},
+					onFrame: (cb) => {
+						frameEmitter = cb;
+					},
+					onExit: () => {},
+					close: () => {},
+				};
+			},
+		};
+
+		const privMgr = new PrivilegeSessionManager(bus, transport);
+		privMgr.configure({
+			helperInstalled: true,
+			helperPath: "/usr/lib/prune/prune-helper-session",
+			polkitAgentDetected: true,
+			leaseTimeout: "10m",
+		});
+
+		const caps: SystemCapabilities = {
+			distroId: "fedora",
+			distroName: "Fedora",
+			distroFamily: "fedora",
+			packageManagers: ["dnf"],
+			snapshotTools: [],
+			isImmutableOs: false,
+			hasSystemd: true,
+			hasPolkitAgent: true,
+			hasHelperInstalled: true,
+			helperPath: "/usr/lib/prune/prune-helper-session",
+			hasFwupd: false,
+			hasPkexec: true,
+			hasJournalctl: false,
+			hasSensors: false,
+			mounts: [],
+			excludedMounts: [],
+		};
+
+		const cleaner = new CleanerService({
+			supervisor,
+			db,
+			runner: createMockRunner(),
+			privilegeSession: privMgr,
+			trashService,
+			getCapabilities: () => caps,
+			env: sandboxEnv,
+		});
+
+		// 2(a) Mixed priv + unpriv deferred cancel -> skips unpriv, job ends 'cancelled'
+		const preview1 = await cleaner.runPreviewNow();
+		const mixedJob = cleaner.startApply(["pkg_cache_old", "thumbnails"], {
+			expectedHash: preview1.previewHash,
+		});
+		await cleanStarted;
+		await supervisor.cancelJob(mixedJob.jobId);
+		await deferredSent;
+		await Bun.sleep(10);
+		frameEmitter?.({
+			type: "result",
+			id: activeCleanId,
+			ok: true,
+			data: { exitCode: 0 },
+		});
+		await Bun.sleep(40);
+		expect(db.getJob(mixedJob.jobId)?.status).toBe("cancelled");
+		expect(existsSync(thumbFile)).toBe(true);
+
+		// 2(b) Unpriv-only sync cancel fired right as applyTargets records history -> job ends 'succeeded'
+		const preview2 = await cleaner.runPreviewNow();
+		const origRecordHistory = db.recordActionHistory.bind(db);
+		let racedCancel = false;
+		db.recordActionHistory = (entry) => {
+			origRecordHistory(entry);
+			if (!racedCancel && entry.domain === "cleaner" && entry.jobId) {
+				racedCancel = true;
+				void supervisor.cancelJob(entry.jobId);
+			}
+		};
+		try {
+			const unprivJob = cleaner.startApply(["thumbnails"], {
+				expectedHash: preview2.previewHash,
+			});
+			await Bun.sleep(40);
+			expect(racedCancel).toBe(true);
+			expect(db.getJob(unprivJob.jobId)?.status).toBe("succeeded");
+			expect(existsSync(thumbFile)).toBe(false);
+		} finally {
+			db.recordActionHistory = origRecordHistory;
+		}
+	});
+
+	test("downloads_old includes dangling symlinks in >1GB cross-FS preflight and same-FS staging", async () => {
+		const downloadsDir = join(env.homeDir, "Downloads");
+		mkdirSync(downloadsDir, { recursive: true });
+		const danglingCrossFs = join(downloadsDir, "dangling-crossfs.iso");
+		symlinkSync(join(sandboxDir, "missing-target-crossfs"), danglingCrossFs);
+
+		const futureEnv: CleanerEnvironment = {
+			...env,
+			nowMs: () => Date.now() + 91 * 24 * 60 * 60 * 1000,
+		};
+
+		const expectedBytes = 1_500_000_000;
+		const crossFsTrash = new TrashService(db, bus, {
+			lstat: (targetPath) => {
+				const st = lstatSync(targetPath);
+				if (targetPath === danglingCrossFs) {
+					return {
+						dev: Number(st.dev) + 1,
+						ino: Number(st.ino),
+						mode: Number(st.mode),
+						blocks: 0,
+						size: expectedBytes,
+						isSymbolicLink: () => true,
+						isDirectory: () => false,
+					};
+				}
+				return st;
+			},
+			availableBytes: () => 10 * 1024 ** 3,
+		});
+
+		const caps: SystemCapabilities = {
+			distroId: "fedora",
+			distroName: "Fedora",
+			distroFamily: "fedora",
+			packageManagers: [],
+			snapshotTools: [],
+			isImmutableOs: false,
+			hasSystemd: false,
+			hasPolkitAgent: false,
+			hasHelperInstalled: false,
+			hasFwupd: false,
+			hasPkexec: false,
+			hasJournalctl: false,
+			hasSensors: false,
+			mounts: [],
+			excludedMounts: [],
+		};
+
+		// 3(a) >1 GB cross-FS dangling symlink triggers confirmLargeCrossFs preflight
+		const cleanerCrossFs = new CleanerService({
+			supervisor,
+			db,
+			runner: createMockRunner(),
+			privilegeSession: new PrivilegeSessionManager(bus),
+			trashService: crossFsTrash,
+			getCapabilities: () => caps,
+			env: futureEnv,
+		});
+		const previewCrossFs = await cleanerCrossFs.runPreviewNow();
+
+		let caught: unknown;
+		try {
+			cleanerCrossFs.startApply(["downloads_old"], {
+				expectedHash: previewCrossFs.previewHash,
+			});
+		} catch (err) {
+			caught = err;
+		}
+		expect(caught).toBeInstanceOf(AppError);
+		expect((caught as AppError).code).toBe("ValidationError");
+		expect((caught as AppError).meta).toEqual({
+			kind: "confirmLargeCrossFs",
+			crossFsBytes: expectedBytes,
+		});
+
+		// 3(b) Same-FS dangling symlink is staged to trash and removed from Downloads
+		rmSync(danglingCrossFs, { force: true });
+		const danglingSameFs = join(downloadsDir, "dangling-samefs.bin");
+		symlinkSync(join(sandboxDir, "missing-target-samefs"), danglingSameFs);
+
+		const cleanerSameFs = new CleanerService({
+			supervisor,
+			db,
+			runner: createMockRunner(),
+			privilegeSession: new PrivilegeSessionManager(bus),
+			trashService,
+			getCapabilities: () => caps,
+			env: futureEnv,
+		});
+		const previewSameFs = await cleanerSameFs.runPreviewNow();
+		const job = cleanerSameFs.startApply(["downloads_old"], {
+			expectedHash: previewSameFs.previewHash,
+		});
+		await Bun.sleep(40);
+		expect(db.getJob(job.jobId)?.status).toBe("succeeded");
+		expect(() => lstatSync(danglingSameFs)).toThrow();
+		expect(db.listTrashItems(false)).toHaveLength(1);
+	});
 });
 
 const HELPER_SESSION_SCRIPT = resolve(

@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from "node:crypto";
-import { existsSync } from "node:fs";
+import { existsSync, lstatSync } from "node:fs";
 import type {
 	JobExecutionContext,
 	JobPrivilegeSession,
@@ -38,6 +38,17 @@ function dedupeTargetIds(
 	targetIds: readonly CleanupTargetId[],
 ): CleanupTargetId[] {
 	return [...new Set(targetIds)];
+}
+
+function filterPresentPaths(paths: readonly string[]): string[] {
+	return paths.filter((p) => {
+		try {
+			lstatSync(p);
+			return true;
+		} catch {
+			return false;
+		}
+	});
 }
 
 /**
@@ -592,9 +603,7 @@ export class CleanerService {
 			} else if (id === "dev_caches" || id === "xdg_trash") {
 				this.cleanUnprivilegedDirs(ctx, id, preview.candidatePaths ?? [], acc);
 			} else if (id === "downloads_old") {
-				const candidates = (preview.candidatePaths ?? []).filter((p) =>
-					existsSync(p),
-				);
+				const candidates = filterPresentPaths(preview.candidatePaths ?? []);
 				if (candidates.length > 0) {
 					const staged = this.trashService.stagePaths(
 						ctx.jobId,
@@ -670,9 +679,7 @@ export class CleanerService {
 		if (!targetIds.includes("downloads_old")) return;
 		const dlPreview = previewMap.get("downloads_old");
 		if (!dlPreview) return;
-		const dlCandidates = (dlPreview.candidatePaths ?? []).filter((p) =>
-			existsSync(p),
-		);
+		const dlCandidates = filterPresentPaths(dlPreview.candidatePaths ?? []);
 		if (dlCandidates.length > 0) {
 			this.trashService.preflightPaths(dlCandidates, {
 				confirmLargeCrossFs,
@@ -773,6 +780,7 @@ export class CleanerService {
 					acc,
 				);
 			}
+			ctx.markCommitted?.();
 		} catch (err) {
 			applyStatus = resolveApplyStatus(err, ctx.signal);
 			throw err;

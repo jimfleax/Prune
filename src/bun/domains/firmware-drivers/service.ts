@@ -356,6 +356,7 @@ export class FirmwareDriversService {
 							},
 						},
 					);
+					ctx.markCommitted?.();
 
 					const isNoOp =
 						result?.noOp === true ||
