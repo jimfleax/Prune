@@ -1,6 +1,10 @@
 import { describe, expect, test } from "bun:test";
 import { AppError } from "#shared/errors.ts";
-import type { CancelMode, JobPhase } from "#shared/schemas/system.ts";
+import type {
+	CancelMode,
+	JobPhase,
+	PrivilegeStatusDto,
+} from "#shared/schemas/system.ts";
 import { EngineEventBus } from "./event-bus";
 import type { JobExecutionContext } from "./jobs";
 import {
@@ -1384,5 +1388,517 @@ describe("PrivilegeSessionManager", () => {
 			handle.close({ terminate: true });
 			handle.close({ terminate: true });
 		}).not.toThrow();
+	});
+
+	async function withTimerSpies<T>(
+		fn: (timers: {
+			setCalls: Array<{
+				delay: number;
+				handle: ReturnType<typeof setTimeout>;
+				unrefCalled: boolean;
+			}>;
+			clearCalls: Array<ReturnType<typeof setTimeout>>;
+		}) => Promise<T>,
+	): Promise<T> {
+		const origSetTimeout = globalThis.setTimeout;
+		const origClearTimeout = globalThis.clearTimeout;
+		const setCalls: Array<{
+			delay: number;
+			handle: ReturnType<typeof setTimeout>;
+			unrefCalled: boolean;
+		}> = [];
+		const clearCalls: Array<ReturnType<typeof setTimeout>> = [];
+
+		globalThis.setTimeout = ((
+			cb: (...args: unknown[]) => void,
+			delay?: number,
+			...args: unknown[]
+		) => {
+			const handle = origSetTimeout(cb, delay, ...args);
+			const entry = {
+				delay: Number(delay ?? 0),
+				handle,
+				unrefCalled: false,
+			};
+			const origUnref = (handle as { unref?: () => unknown }).unref;
+			if (typeof origUnref === "function") {
+				(handle as { unref: () => unknown }).unref = () => {
+					entry.unrefCalled = true;
+					return origUnref.call(handle);
+				};
+			}
+			setCalls.push(entry);
+			return handle;
+		}) as typeof setTimeout;
+
+		globalThis.clearTimeout = ((id?: ReturnType<typeof setTimeout>) => {
+			if (id !== undefined) {
+				clearCalls.push(id);
+			}
+			return origClearTimeout(id);
+		}) as typeof clearTimeout;
+
+		try {
+			return await fn({ setCalls, clearCalls });
+		} finally {
+			for (const entry of setCalls) {
+				if (entry.delay >= 60_000) {
+					origClearTimeout(entry.handle);
+				}
+			}
+			globalThis.setTimeout = origSetTimeout;
+			globalThis.clearTimeout = origClearTimeout;
+		}
+	}
+
+	function createEventRecordingBus() {
+		const bus = new EngineEventBus();
+		const privilegeEvents: PrivilegeStatusDto[] = [];
+		bus.attachSink({
+			jobUpdated: () => {},
+			jobLogBatch: () => {},
+			storageTreeDelta: () => {},
+			telemetryTick: () => {},
+			privilegeStateChanged: (status) => {
+				privilegeEvents.push(status);
+			},
+			trashUpdated: () => {},
+			oneTapProgress: () => {},
+		});
+		return { bus, privilegeEvents };
+	}
+
+	test("TDD 1: openSession failures never arm idle timers or emit non-null expiresAt across execute/runTask/job wrappers", async () => {
+		const cases = [
+			{
+				label: "PolkitDenied (126)",
+				leaseTimeout: "5m" as const,
+				exitCode: 126,
+				stderr: "Dismissed",
+				expectedCode: "PolkitDenied" as const,
+				abortBeforeReady: false,
+			},
+			{
+				label: "AgentMissing (127)",
+				leaseTimeout: "10m" as const,
+				exitCode: 127,
+				stderr: "No authentication agent found",
+				expectedCode: "AgentMissing" as const,
+				abortBeforeReady: false,
+			},
+			{
+				label: "Pre-ready Cancelled",
+				leaseTimeout: "15m" as const,
+				exitCode: 0,
+				stderr: "",
+				expectedCode: "Cancelled" as const,
+				abortBeforeReady: true,
+			},
+		];
+
+		const runners = [
+			"execute",
+			"executeForJob",
+			"runTask",
+			"runJobTask",
+		] as const;
+
+		for (const c of cases) {
+			const applicableRunners = c.abortBeforeReady
+				? (["executeForJob", "runJobTask"] as const)
+				: runners;
+			for (const runner of applicableRunners) {
+				await withTimerSpies(async (timers) => {
+					const { bus, privilegeEvents } = createEventRecordingBus();
+					const { ctx, controller } = createTestJobContext(`job_${runner}`);
+
+					const transport: HelperTransport = {
+						async spawn(): Promise<HelperProcessHandle> {
+							let exitCb: ((code: number, stderr: string) => void) | undefined;
+							if (c.abortBeforeReady) {
+								setTimeout(() => controller.abort(), 5);
+							} else {
+								setTimeout(() => exitCb?.(c.exitCode, c.stderr), 5);
+							}
+							return {
+								sendLine: () => {},
+								onFrame: () => {},
+								onExit: (cb) => {
+									exitCb = cb;
+								},
+								close: () => {},
+							};
+						},
+					};
+
+					const mgr = new PrivilegeSessionManager(bus, transport);
+					mgr.configure({
+						helperInstalled: true,
+						helperPath: "/usr/lib/prune/prune-helper-session",
+						polkitAgentDetected: true,
+						leaseTimeout: c.leaseTimeout,
+					});
+
+					let caught: unknown;
+					try {
+						if (runner === "execute") {
+							await mgr.execute("session", { action: "ping" });
+						} else if (runner === "executeForJob") {
+							await mgr.executeForJob("session", ctx, { action: "ping" });
+						} else if (runner === "runTask") {
+							await mgr.runTask("session", (p) =>
+								p.execute({ action: "ping" }),
+							);
+						} else {
+							await mgr.runJobTask("session", ctx, (p) =>
+								p.execute({ action: "ping" }),
+							);
+						}
+						expect.unreachable(`${c.label} / ${runner} should have rejected`);
+					} catch (err) {
+						caught = err;
+					}
+
+					expect(caught).toBeInstanceOf(AppError);
+					expect((caught as AppError).code).toBe(c.expectedCode);
+
+					const longTimers = timers.setCalls.filter((t) => t.delay >= 60_000);
+					expect(longTimers).toHaveLength(0);
+
+					const lockedEvents = privilegeEvents.filter(
+						(e) => e.state === "locked",
+					);
+					for (const ev of lockedEvents) {
+						expect(ev.expiresAt).toBeNull();
+						expect(ev.remainingMs).toBeNull();
+						expect(ev.inUse).toBe(false);
+					}
+
+					const status = mgr.getStatus();
+					expect(status.state).toBe("locked");
+					expect(status.expiresAt).toBeNull();
+					expect(status.remainingMs).toBeNull();
+					expect(status.inUse).toBe(false);
+				});
+			}
+		}
+	});
+
+	test("TDD 2: execute post-ready onExit(1, 'crash') under 10m rejects CommandFailed with zero post-exit long timers", async () => {
+		await withTimerSpies(async (timers) => {
+			const { bus, privilegeEvents } = createEventRecordingBus();
+			let baselineAfterReady = 0;
+
+			const transport: HelperTransport = {
+				async spawn(): Promise<HelperProcessHandle> {
+					let frameCb: ((f: Record<string, unknown>) => void) | undefined;
+					let exitCb: ((code: number, stderr: string) => void) | undefined;
+					setTimeout(() => frameCb?.({ type: "ready" }), 5);
+					return {
+						sendLine: () => {
+							baselineAfterReady = timers.setCalls.length;
+							setTimeout(() => exitCb?.(1, "crash"), 5);
+						},
+						onFrame: (cb) => {
+							frameCb = cb;
+						},
+						onExit: (cb) => {
+							exitCb = cb;
+						},
+						close: () => {},
+					};
+				},
+			};
+
+			const mgr = new PrivilegeSessionManager(bus, transport);
+			mgr.configure({
+				helperInstalled: true,
+				helperPath: "/usr/lib/prune/prune-helper-session",
+				polkitAgentDetected: true,
+				leaseTimeout: "10m",
+			});
+
+			let caught: unknown;
+			try {
+				await mgr.execute("session", { action: "ping" });
+				expect.unreachable();
+			} catch (err) {
+				caught = err;
+			}
+
+			expect(caught).toBeInstanceOf(AppError);
+			expect((caught as AppError).code).toBe("CommandFailed");
+
+			const postExitLongTimers = timers.setCalls
+				.slice(baselineAfterReady)
+				.filter((t) => t.delay >= 60_000);
+			expect(postExitLongTimers).toHaveLength(0);
+
+			const lockedEvents = privilegeEvents.filter((e) => e.state === "locked");
+			expect(lockedEvents.length).toBeGreaterThan(0);
+			for (const ev of lockedEvents) {
+				expect(ev.expiresAt).toBeNull();
+				expect(ev.inUse).toBe(false);
+			}
+
+			const status = mgr.getStatus();
+			expect(status.state).toBe("locked");
+			expect(status.expiresAt).toBeNull();
+			expect(status.inUse).toBe(false);
+		});
+	});
+
+	test("TDD 3: runTask step-1 unlock + step-2 post-ready onExit under 10m leaves zero post-exit timers and final locked bus event", async () => {
+		await withTimerSpies(async (timers) => {
+			const { bus, privilegeEvents } = createEventRecordingBus();
+			let reqCount = 0;
+			let baselineAfterStep2Start = 0;
+
+			const transport: HelperTransport = {
+				async spawn(): Promise<HelperProcessHandle> {
+					let frameCb: ((f: Record<string, unknown>) => void) | undefined;
+					let exitCb: ((code: number, stderr: string) => void) | undefined;
+					setTimeout(() => frameCb?.({ type: "ready" }), 5);
+					return {
+						sendLine: (line) => {
+							const parsed = JSON.parse(line) as { id: string };
+							reqCount += 1;
+							if (reqCount === 1) {
+								setTimeout(
+									() =>
+										frameCb?.({
+											type: "result",
+											id: parsed.id,
+											data: { ok: true },
+										}),
+									5,
+								);
+							} else {
+								baselineAfterStep2Start = timers.setCalls.length;
+								setTimeout(() => exitCb?.(1, "step2 crash"), 5);
+							}
+						},
+						onFrame: (cb) => {
+							frameCb = cb;
+						},
+						onExit: (cb) => {
+							exitCb = cb;
+						},
+						close: () => {},
+					};
+				},
+			};
+
+			const mgr = new PrivilegeSessionManager(bus, transport);
+			mgr.configure({
+				helperInstalled: true,
+				helperPath: "/usr/lib/prune/prune-helper-session",
+				polkitAgentDetected: true,
+				leaseTimeout: "10m",
+			});
+
+			let caught: unknown;
+			try {
+				await mgr.runTask("session", async (priv) => {
+					await priv.execute({ action: "ping" });
+					await priv.execute({ action: "ping" });
+				});
+				expect.unreachable();
+			} catch (err) {
+				caught = err;
+			}
+
+			expect(caught).toBeInstanceOf(AppError);
+			expect((caught as AppError).code).toBe("CommandFailed");
+
+			const postExitLongTimers = timers.setCalls
+				.slice(baselineAfterStep2Start)
+				.filter((t) => t.delay >= 60_000);
+			expect(postExitLongTimers).toHaveLength(0);
+
+			const lastEvent = privilegeEvents[privilegeEvents.length - 1];
+			expect(lastEvent).toMatchObject({
+				state: "locked",
+				expiresAt: null,
+				inUse: false,
+			});
+		});
+	});
+
+	test("TDD 4: idle post-ready onExit clears idleTimer and publishes locked with null expiresAt", async () => {
+		await withTimerSpies(async (timers) => {
+			const { bus, privilegeEvents } = createEventRecordingBus();
+			let exitCb: ((code: number, stderr: string) => void) | undefined;
+
+			const transport: HelperTransport = {
+				async spawn(): Promise<HelperProcessHandle> {
+					let frameCb: ((f: Record<string, unknown>) => void) | undefined;
+					setTimeout(() => frameCb?.({ type: "ready" }), 5);
+					return {
+						sendLine: (line) => {
+							const parsed = JSON.parse(line) as { id: string };
+							setTimeout(
+								() =>
+									frameCb?.({
+										type: "result",
+										id: parsed.id,
+										data: { ok: true },
+									}),
+								5,
+							);
+						},
+						onFrame: (cb) => {
+							frameCb = cb;
+						},
+						onExit: (cb) => {
+							exitCb = cb;
+						},
+						close: () => {},
+					};
+				},
+			};
+
+			const mgr = new PrivilegeSessionManager(bus, transport);
+			mgr.configure({
+				helperInstalled: true,
+				helperPath: "/usr/lib/prune/prune-helper-session",
+				polkitAgentDetected: true,
+				leaseTimeout: "10m",
+			});
+
+			await mgr.execute("session", { action: "ping" });
+
+			const idleTimers = timers.setCalls.filter((t) => t.delay >= 60_000);
+			const activeIdleTimer = idleTimers[idleTimers.length - 1];
+			if (!activeIdleTimer) {
+				throw new Error("Expected active idle timer");
+			}
+			expect(timers.clearCalls).not.toContain(activeIdleTimer.handle);
+
+			exitCb?.(0, "");
+
+			expect(timers.clearCalls).toContain(activeIdleTimer.handle);
+			const lastEvent = privilegeEvents[privilegeEvents.length - 1];
+			expect(lastEvent).toMatchObject({
+				state: "locked",
+				expiresAt: null,
+				inUse: false,
+			});
+			expect(mgr.getStatus()).toMatchObject({
+				state: "locked",
+				expiresAt: null,
+				inUse: false,
+			});
+		});
+	});
+
+	test("TDD 5: idleTimer.unref() is called and getStatus().expiresAt is non-null only when unlocked && !inUse", async () => {
+		await withTimerSpies(async (timers) => {
+			const { bus } = createEventRecordingBus();
+			let statusDuringExecute: PrivilegeStatusDto | undefined;
+
+			const transport: HelperTransport = {
+				async spawn(): Promise<HelperProcessHandle> {
+					let frameCb: ((f: Record<string, unknown>) => void) | undefined;
+					setTimeout(() => frameCb?.({ type: "ready" }), 5);
+					return {
+						sendLine: (line) => {
+							const parsed = JSON.parse(line) as { id: string; action: string };
+							if (parsed.action === "shutdown") return;
+							statusDuringExecute = mgr.getStatus();
+							setTimeout(
+								() =>
+									frameCb?.({
+										type: "result",
+										id: parsed.id,
+										data: { ok: true },
+									}),
+								5,
+							);
+						},
+						onFrame: (cb) => {
+							frameCb = cb;
+						},
+						onExit: () => {},
+						close: () => {},
+					};
+				},
+			};
+
+			const mgr = new PrivilegeSessionManager(bus, transport);
+			mgr.configure({
+				helperInstalled: true,
+				helperPath: "/usr/lib/prune/prune-helper-session",
+				polkitAgentDetected: true,
+				leaseTimeout: "10m",
+			});
+
+			// 1. During execute() activeWaiter
+			await mgr.execute("session", { action: "ping" });
+			expect(statusDuringExecute).toMatchObject({
+				state: "unlocked",
+				inUse: true,
+				expiresAt: null,
+				remainingMs: null,
+			});
+
+			// 2. Idle unlocked state: expiresAt non-null & idleTimer unref'd
+			const idleStatus = mgr.getStatus();
+			expect(idleStatus.state).toBe("unlocked");
+			expect(idleStatus.inUse).toBe(false);
+			expect(typeof idleStatus.expiresAt).toBe("number");
+			expect(typeof idleStatus.remainingMs).toBe("number");
+
+			const longTimers = timers.setCalls.filter((t) => t.delay >= 60_000);
+			const lastLongTimer = longTimers[longTimers.length - 1];
+			if (!lastLongTimer) {
+				throw new Error("Expected long idle timer");
+			}
+			expect(lastLongTimer.unrefCalled).toBe(true);
+			expect(
+				(lastLongTimer.handle as { hasRef?: () => boolean }).hasRef?.(),
+			).toBe(false);
+
+			// 3. During runTask (inTaskLease = true)
+			let statusBetweenTaskSteps: PrivilegeStatusDto | undefined;
+			await mgr.runTask("session", async (priv) => {
+				await priv.execute({ action: "ping" });
+				statusBetweenTaskSteps = mgr.getStatus();
+			});
+			expect(statusBetweenTaskSteps).toMatchObject({
+				state: "unlocked",
+				inUse: true,
+				expiresAt: null,
+			});
+
+			// 4. After lock()
+			const lockedStatus = await mgr.lock();
+			expect(lockedStatus).toMatchObject({
+				state: "locked",
+				inUse: false,
+				expiresAt: null,
+				remainingMs: null,
+			});
+
+			// 5. Under "after-task": expiresAt null during activeWaiter and after completion
+			mgr.configure({
+				helperInstalled: true,
+				helperPath: "/usr/lib/prune/prune-helper-session",
+				polkitAgentDetected: true,
+				leaseTimeout: "after-task",
+			});
+			statusDuringExecute = undefined;
+			await mgr.execute("session", { action: "ping" });
+			expect(statusDuringExecute).toMatchObject({
+				state: "unlocked",
+				inUse: true,
+				expiresAt: null,
+			});
+			expect(mgr.getStatus()).toMatchObject({
+				state: "locked",
+				inUse: false,
+				expiresAt: null,
+			});
+		});
 	});
 });
