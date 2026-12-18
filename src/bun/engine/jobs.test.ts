@@ -6,6 +6,14 @@ import { PruneDatabase } from "./db";
 import { EngineEventBus } from "./event-bus";
 import { JobSupervisor } from "./jobs";
 
+const createDeferred = () => {
+	let resolve!: () => void;
+	const promise = new Promise<void>((r) => {
+		resolve = r;
+	});
+	return { promise, resolve };
+};
+
 describe("JobSupervisor lockScope & markCommitted", () => {
 	let sandboxDir: string;
 	let db: PruneDatabase;
@@ -359,5 +367,209 @@ describe("JobSupervisor lockScope & markCommitted", () => {
 
 		expect(seenAfterMarkCommitted).toBe(false);
 		expect(db.getJob(job3.jobId)?.status).toBe("succeeded");
+	});
+
+	test("cancelAllOnShutdown unblocks promptly on async immediate -> commit-guarded transition via deferCancel or setPhase", async () => {
+		// Subcase A: async queueMicrotask(() => ctx.deferCancel()) triggered by abort signal
+		const gateA = createDeferred();
+		let releaseA: (() => void) | undefined = gateA.resolve;
+		try {
+			const jobA = supervisor.submit({
+				domain: "updates",
+				kind: "pkg_upgrade",
+				lane: "mutation",
+				run: async (ctx) => {
+					ctx.setPhase("preparing", "immediate");
+					ctx.signal.addEventListener(
+						"abort",
+						() => queueMicrotask(() => ctx.deferCancel()),
+						{ once: true },
+					);
+					await gateA.promise;
+				},
+			});
+			await Bun.sleep(10);
+
+			const outcomeA = await Promise.race([
+				supervisor.cancelAllOnShutdown().then(() => "returned" as const),
+				Bun.sleep(80).then(() => "timed-out" as const),
+			]);
+			expect(outcomeA).toBe("returned");
+			expect(supervisor.hasActiveCommitGuardedJob()).toBe(true);
+			expect(db.getJob(jobA.jobId)?.status).toBe("running");
+			expect(db.getJob(jobA.jobId)?.cancelMode).toBe("commit-guarded");
+
+			const waitPromiseA = supervisor.waitForCommitGuardedJobs();
+			gateA.resolve();
+			releaseA = undefined;
+			await waitPromiseA;
+			await Bun.sleep(10);
+			expect(supervisor.hasActiveCommitGuardedJob()).toBe(false);
+			expect(db.getJob(jobA.jobId)?.status).toBe("succeeded");
+		} finally {
+			releaseA?.();
+		}
+
+		// Subcase B: async setPhase("committing", "commit-guarded") after abort on helper tick
+		const gateB = createDeferred();
+		let releaseB: (() => void) | undefined = gateB.resolve;
+		try {
+			const jobB = supervisor.submit({
+				domain: "cleaner",
+				kind: "cleanup_apply",
+				lane: "mutation",
+				run: async (ctx) => {
+					ctx.setPhase("preparing", "immediate");
+					setTimeout(() => ctx.setPhase("committing", "commit-guarded"), 10);
+					await gateB.promise;
+				},
+			});
+			await Bun.sleep(2);
+
+			const outcomeB = await Promise.race([
+				supervisor.cancelAllOnShutdown().then(() => "returned" as const),
+				Bun.sleep(80).then(() => "timed-out" as const),
+			]);
+			expect(outcomeB).toBe("returned");
+			expect(supervisor.hasActiveCommitGuardedJob()).toBe(true);
+			expect(db.getJob(jobB.jobId)?.status).toBe("running");
+			expect(db.getJob(jobB.jobId)?.cancelMode).toBe("commit-guarded");
+
+			gateB.resolve();
+			releaseB = undefined;
+			await supervisor.waitForCommitGuardedJobs();
+			await Bun.sleep(10);
+			expect(db.getJob(jobB.jobId)?.status).toBe("succeeded");
+		} finally {
+			releaseB?.();
+		}
+	});
+
+	test("cancelAllOnShutdown unblocks when second job transitions commit-guarded while another is already commit-guarded, still draining remaining immediate jobs", async () => {
+		const gateA = createDeferred();
+		const gateB = createDeferred();
+		const gateC = createDeferred();
+		let finishedC = false;
+
+		try {
+			const jobA = supervisor.submit({
+				domain: "updates",
+				kind: "pkg_upgrade",
+				lane: "mutation",
+				run: async (ctx) => {
+					ctx.setPhase("committing", "commit-guarded");
+					await gateA.promise;
+				},
+			});
+			const jobB = supervisor.submit({
+				domain: "storage",
+				kind: "scan",
+				lane: "scan",
+				run: async (ctx) => {
+					ctx.setPhase("preparing", "immediate");
+					ctx.signal.addEventListener(
+						"abort",
+						() =>
+							setTimeout(
+								() => ctx.setPhase("committing", "commit-guarded"),
+								10,
+							),
+						{ once: true },
+					);
+					await gateB.promise;
+				},
+			});
+			const jobC = supervisor.submit({
+				domain: "telemetry",
+				kind: "probe",
+				lane: "telemetry",
+				run: async () => {
+					await gateC.promise;
+					finishedC = true;
+				},
+			});
+
+			setTimeout(() => gateC.resolve(), 25);
+			await Bun.sleep(5);
+
+			const outcome = await Promise.race([
+				supervisor.cancelAllOnShutdown().then(() => "returned" as const),
+				Bun.sleep(120).then(() => "timed-out" as const),
+			]);
+			expect(outcome).toBe("returned");
+			expect(finishedC).toBe(true);
+			expect(db.getJob(jobC.jobId)?.status).toBe("cancelled");
+			expect(supervisor.hasActiveCommitGuardedJob()).toBe(true);
+			expect(db.getJob(jobA.jobId)?.cancelMode).toBe("commit-guarded");
+			expect(db.getJob(jobB.jobId)?.cancelMode).toBe("commit-guarded");
+		} finally {
+			gateA.resolve();
+			gateB.resolve();
+			gateC.resolve();
+			await supervisor.waitForCommitGuardedJobs();
+			await Bun.sleep(10);
+		}
+	});
+
+	test("cancelAllOnShutdown supports reopen-abort immediate -> commit-guarded -> verifying(immediate) across repeated shutdowns", async () => {
+		let releaseCommit!: () => void;
+		const commitGate = new Promise<void>((r) => {
+			releaseCommit = r;
+		});
+		let releaseVerifying!: () => void;
+		const verifyingGate = new Promise<void>((r) => {
+			releaseVerifying = r;
+		});
+
+		try {
+			const job = supervisor.submit({
+				domain: "firmware-drivers",
+				kind: "fw_apply",
+				lane: "mutation",
+				run: async (ctx) => {
+					ctx.setPhase("preparing", "immediate");
+					ctx.signal.addEventListener(
+						"abort",
+						() =>
+							setTimeout(
+								() => ctx.setPhase("committing", "commit-guarded"),
+								10,
+							),
+						{ once: true },
+					);
+					await commitGate;
+					ctx.setPhase("verifying", "immediate");
+					await verifyingGate;
+				},
+			});
+			await Bun.sleep(5);
+
+			const firstShutdown = await Promise.race([
+				supervisor.cancelAllOnShutdown().then(() => "returned" as const),
+				Bun.sleep(80).then(() => "timed-out" as const),
+			]);
+			expect(firstShutdown).toBe("returned");
+			expect(supervisor.hasActiveCommitGuardedJob()).toBe(true);
+
+			// Reopen window -> commit finishes -> verifies immediately -> second shutdown must await cancelled exit cleanly
+			releaseCommit();
+			await Bun.sleep(15);
+			expect(db.getJob(job.jobId)?.phase).toBe("verifying");
+			expect(db.getJob(job.jobId)?.cancelMode).toBe("immediate");
+
+			setTimeout(() => releaseVerifying(), 20);
+			const secondShutdown = await Promise.race([
+				supervisor.cancelAllOnShutdown().then(() => "returned" as const),
+				Bun.sleep(120).then(() => "timed-out" as const),
+			]);
+			expect(secondShutdown).toBe("returned");
+			await Bun.sleep(10);
+			expect(db.getJob(job.jobId)?.status).toBe("cancelled");
+		} finally {
+			releaseCommit();
+			releaseVerifying();
+			await supervisor.waitForCommitGuardedJobs();
+			await Bun.sleep(10);
+		}
 	});
 });
