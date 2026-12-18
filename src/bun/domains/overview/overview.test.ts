@@ -1607,6 +1607,240 @@ describe("OverviewService", () => {
 			expect(probeCalls).toBe(0);
 			expect(overview.getCachedOverview()).toBeNull();
 		});
+
+		test("cancel_deferred + PolkitDenied in update_native sets both jobs.status and one-tap-report.phase to failed, while checkCancelled sets cancelled", async () => {
+			const caps = createCaps({ packageManagers: ["dnf"] });
+
+			// 1) cancel_deferred + PolkitDenied (non-Cancelled fatal error) => failed
+			let frameCb: ((frame: Record<string, unknown>) => void) | undefined;
+			let activeReqId = "";
+			let resolveStarted!: () => void;
+			const started = new Promise<void>((r) => {
+				resolveStarted = r;
+			});
+
+			const transport1: HelperTransport = {
+				async spawn(): Promise<HelperProcessHandle> {
+					setTimeout(() => {
+						frameCb?.({
+							type: "ready",
+							protocol: 1,
+							mode: "session",
+							pid: 8101,
+						});
+					}, 5);
+					return {
+						sendLine: (line) => {
+							const req = JSON.parse(line) as {
+								id: string;
+								action: string;
+								target_id?: string;
+							};
+							if (req.action === "shutdown") return;
+							if (req.action === "pkg_upgrade") {
+								activeReqId = req.id;
+								frameCb?.({
+									type: "phase",
+									id: req.id,
+									phase: "preparing",
+									cancel_mode: "immediate",
+								});
+								resolveStarted();
+							} else if (req.action === "cancel" && req.target_id) {
+								frameCb?.({
+									type: "cancel_deferred",
+									id: req.target_id,
+								});
+								frameCb?.({
+									type: "error",
+									id: activeReqId,
+									code: "PolkitDenied",
+									message: "Polkit authorization dismissed",
+								});
+							}
+						},
+						onFrame: (cb) => {
+							frameCb = cb;
+						},
+						onExit: () => {},
+						close: () => {},
+					};
+				},
+			};
+
+			const { overview: overview1, priv: priv1 } = buildUnitOverview({
+				caps,
+				transport: transport1,
+				ports: {
+					updates: {
+						probeSummary: async () =>
+							makeUpdateSummary({
+								items: [
+									{
+										name: "bash",
+										source: "dnf",
+										currentVersion: "5.2",
+										newVersion: "5.3",
+										tags: [],
+										downloadBytes: 100,
+									},
+								],
+								previewDigestBySource: { dnf: "digest-dnf" },
+							}),
+						evaluateOneTapEligibility: () => ({
+							native: { eligible: true, source: "dnf", count: 1 },
+							flatpak: { eligible: false, count: 0 },
+						}),
+						applyWithPrivilegedSession: async (_ctx, priv) => {
+							await priv.execute({
+								action: "pkg_upgrade",
+								params: {
+									manager: "dnf",
+									expected_count: 1,
+									preview_digest: "digest-dnf",
+								},
+							});
+							return { upgradedCount: 1, rebootRequired: false };
+						},
+					},
+					cleaner: {
+						runPreviewNow: async () => ({
+							items: [makePreviewItem("thumbnails", 500, false)],
+						}),
+						getOneTapSafeTargets: () => ({
+							privilegedIds: [],
+							unprivilegedIds: ["thumbnails"],
+						}),
+					},
+				},
+			});
+			void priv1;
+
+			const job1 = overview1.startOneTapOptimize(caps, { networkOnline: true });
+			await started;
+			await supervisor.cancelJob(job1.jobId);
+			const rec1 = await waitForJobTerminal(db, job1.jobId);
+
+			expect(rec1.status).toBe("failed");
+			const report1 = db.getLatestScanSnapshot<OneTapOptimizeReport>(
+				"one-tap-report",
+				"system",
+			);
+			expect(report1?.phase).toBe("failed");
+			expect(report1?.steps.find((s) => s.id === "update_native")?.status).toBe(
+				"failed",
+			);
+			expect(
+				report1?.steps.find((s) => s.id === "clean_safe_unpriv")?.status,
+			).toBe("cancelled");
+
+			// 2) CommandFailed after cancel_deferred where state.checkCancelled() runs next => Cancelled => both cancelled
+			let frameCb2: ((frame: Record<string, unknown>) => void) | undefined;
+			let activeReqId2 = "";
+			let resolveStarted2!: () => void;
+			const started2 = new Promise<void>((r) => {
+				resolveStarted2 = r;
+			});
+
+			const transport2: HelperTransport = {
+				async spawn(): Promise<HelperProcessHandle> {
+					setTimeout(() => {
+						frameCb2?.({
+							type: "ready",
+							protocol: 1,
+							mode: "session",
+							pid: 8102,
+						});
+					}, 5);
+					return {
+						sendLine: (line) => {
+							const req = JSON.parse(line) as {
+								id: string;
+								action: string;
+								target_id?: string;
+							};
+							if (req.action === "shutdown") return;
+							if (req.action === "pkg_upgrade") {
+								activeReqId2 = req.id;
+								frameCb2?.({
+									type: "phase",
+									id: req.id,
+									phase: "preparing",
+									cancel_mode: "immediate",
+								});
+								resolveStarted2();
+							} else if (req.action === "cancel" && req.target_id) {
+								frameCb2?.({
+									type: "cancel_deferred",
+									id: req.target_id,
+								});
+								frameCb2?.({
+									type: "error",
+									id: activeReqId2,
+									code: "CommandFailed",
+									message: "dnf upgrade failed",
+								});
+							}
+						},
+						onFrame: (cb) => {
+							frameCb2 = cb;
+						},
+						onExit: () => {},
+						close: () => {},
+					};
+				},
+			};
+
+			const { overview: overview2 } = buildUnitOverview({
+				caps,
+				transport: transport2,
+				ports: {
+					updates: {
+						probeSummary: async () =>
+							makeUpdateSummary({
+								items: [
+									{
+										name: "bash",
+										source: "dnf",
+										currentVersion: "5.2",
+										newVersion: "5.3",
+										tags: [],
+										downloadBytes: 100,
+									},
+								],
+								previewDigestBySource: { dnf: "digest-dnf" },
+							}),
+						evaluateOneTapEligibility: () => ({
+							native: { eligible: true, source: "dnf", count: 1 },
+							flatpak: { eligible: false, count: 0 },
+						}),
+						applyWithPrivilegedSession: async (_ctx, priv) => {
+							await priv.execute({
+								action: "pkg_upgrade",
+								params: {
+									manager: "dnf",
+									expected_count: 1,
+									preview_digest: "digest-dnf",
+								},
+							});
+							return { upgradedCount: 1, rebootRequired: false };
+						},
+					},
+				},
+			});
+
+			const job2 = overview2.startOneTapOptimize(caps, { networkOnline: true });
+			await started2;
+			await supervisor.cancelJob(job2.jobId);
+			const rec2 = await waitForJobTerminal(db, job2.jobId);
+
+			expect(rec2.status).toBe("cancelled");
+			const report2 = db.getLatestScanSnapshot<OneTapOptimizeReport>(
+				"one-tap-report",
+				"system",
+			);
+			expect(report2?.phase).toBe("cancelled");
+		});
 	});
 
 	describe("Real-wiring integration with UpdatesService + CleanerService", () => {

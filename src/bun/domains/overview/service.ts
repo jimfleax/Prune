@@ -2,13 +2,14 @@ import { statfsSync } from "node:fs";
 import { homedir } from "node:os";
 import { classifyDiskFreeSeverity } from "#bun/domains/telemetry/index.ts";
 import type { OneTapUpdateEligibility } from "#bun/domains/updates/index.ts";
-import type {
-	EngineEventBus,
-	JobExecutionContext,
-	JobPrivilegeSession,
-	JobSupervisor,
-	PrivilegeSessionManager,
-	PruneDatabase,
+import {
+	type EngineEventBus,
+	isJobCancelled,
+	type JobExecutionContext,
+	type JobPrivilegeSession,
+	type JobSupervisor,
+	type PrivilegeSessionManager,
+	type PruneDatabase,
 } from "#bun/engine/index.ts";
 import { checkNetworkOnline } from "#bun/platform/distro.ts";
 import { AppError, isFatalPrivilegeOrCancelError } from "#shared/errors.ts";
@@ -927,9 +928,7 @@ export class OverviewService {
 
 	private finalizeOneTapFailure(state: OneTapRunState, err: unknown): void {
 		const { report, steps, startedAt, ctx } = state;
-		const cancelled =
-			(err instanceof AppError && err.code === "Cancelled") ||
-			ctx.signal.aborted;
+		const cancelled = isJobCancelled(ctx, err);
 
 		for (const step of steps) {
 			if (step.status === "running") {

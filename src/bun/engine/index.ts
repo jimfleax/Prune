@@ -11,6 +11,7 @@ export {
 	resolveInstanceSocketPath,
 } from "./instance-lock";
 export {
+	isJobCancelled,
 	type JobExecutionContext,
 	JobSupervisor,
 	type SubmitJobRequest,

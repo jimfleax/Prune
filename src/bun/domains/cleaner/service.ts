@@ -1,12 +1,13 @@
 import { createHash, randomUUID } from "node:crypto";
 import { existsSync, lstatSync } from "node:fs";
-import type {
-	JobExecutionContext,
-	JobPrivilegeSession,
-	JobSupervisor,
-	PrivilegeSessionManager,
-	PruneDatabase,
-	TrashService,
+import {
+	isJobCancelled,
+	type JobExecutionContext,
+	type JobPrivilegeSession,
+	type JobSupervisor,
+	type PrivilegeSessionManager,
+	type PruneDatabase,
+	type TrashService,
 } from "#bun/engine/index.ts";
 import type { CommandRunner } from "#bun/platform/exec.ts";
 import { AppError, isFatalPrivilegeOrCancelError } from "#shared/errors.ts";
@@ -88,11 +89,9 @@ function filterActiveTrashIds(
  */
 function resolveApplyStatus(
 	err: unknown,
-	signal: AbortSignal,
+	ctx: JobExecutionContext,
 ): "cancelled" | "failed" {
-	return (err instanceof AppError && err.code === "Cancelled") || signal.aborted
-		? "cancelled"
-		: "failed";
+	return isJobCancelled(ctx, err) ? "cancelled" : "failed";
 }
 
 interface ApplyAccumulator {
@@ -390,7 +389,7 @@ export class CleanerService {
 				applyStatus = "failed";
 			}
 		} catch (err) {
-			applyStatus = resolveApplyStatus(err, ctx.signal);
+			applyStatus = resolveApplyStatus(err, ctx);
 			throw err;
 		} finally {
 			this.finalizeApply(ctx, acc, applyStatus, {
@@ -548,7 +547,7 @@ export class CleanerService {
 		try {
 			this.runUnprivilegedTargets(ctx, unprivTargets, opts, acc);
 		} catch (err) {
-			applyStatus = resolveApplyStatus(err, ctx.signal);
+			applyStatus = resolveApplyStatus(err, ctx);
 			throw err;
 		} finally {
 			this.finalizeApply(ctx, acc, applyStatus, {
@@ -830,7 +829,7 @@ export class CleanerService {
 			}
 			ctx.markCommitted?.();
 		} catch (err) {
-			applyStatus = resolveApplyStatus(err, ctx.signal);
+			applyStatus = resolveApplyStatus(err, ctx);
 			throw err;
 		} finally {
 			this.finalizeApply(ctx, acc, applyStatus, {

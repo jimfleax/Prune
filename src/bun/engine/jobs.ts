@@ -24,11 +24,27 @@ const MAX_LOG_LINES_PER_JOB = 2000;
 export interface JobExecutionContext {
 	jobId: string;
 	signal: AbortSignal;
+	isCancelled?: () => boolean;
 	setProgress: (pct: number) => void;
 	setPhase: (phase: JobPhase, cancelMode?: CancelMode) => void;
 	deferCancel: () => void;
 	markCommitted?: () => void;
 	log: (stream: "stdout" | "stderr" | "meta", line: string) => void;
+}
+
+/**
+ * Returns true when a job should be treated as cancelled, respecting
+ * commit-guarded deferred cancellations (`ctx.isCancelled`) while still
+ * recognizing explicit `AppError("Cancelled")` errors.
+ */
+export function isJobCancelled(
+	ctx: Pick<JobExecutionContext, "isCancelled" | "signal">,
+	err?: unknown,
+): boolean {
+	return (
+		(ctx.isCancelled?.() ?? ctx.signal.aborted) ||
+		(err instanceof AppError && err.code === "Cancelled")
+	);
 }
 
 export interface SubmitJobRequest {
@@ -369,9 +385,15 @@ export class JobSupervisor {
 
 		let committedSucceeded = false;
 
+		const isCancelled = () =>
+			!committedSucceeded &&
+			(record.status === "cancelling" ||
+				(controller.signal.aborted && !activeEntry.cancelDeferred));
+
 		const ctx: JobExecutionContext = {
 			jobId: record.id,
 			signal: controller.signal,
+			isCancelled,
 			setProgress: (pct) => {
 				const clamped = Math.max(0, Math.min(100, Math.round(pct)));
 				record.progressPct = clamped;
@@ -417,11 +439,6 @@ export class JobSupervisor {
 				this.appendLog(activeEntry, stream, line);
 			},
 		};
-
-		const isCancelled = () =>
-			!committedSucceeded &&
-			(record.status === "cancelling" ||
-				(controller.signal.aborted && !activeEntry.cancelDeferred));
 
 		activeEntry.done = run(ctx)
 			.then(() => {

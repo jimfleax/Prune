@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import { AppError } from "#shared/errors.ts";
 import { PruneDatabase } from "./db";
 import { EngineEventBus } from "./event-bus";
 import { JobSupervisor } from "./jobs";
@@ -260,5 +261,103 @@ describe("JobSupervisor lockScope & markCommitted", () => {
 		});
 		await Bun.sleep(20);
 		expect(events).toEqual([true, false, true, false, true, false]);
+	});
+
+	test("ctx.isCancelled tracks start -> cancelJob -> deferCancel -> CommandFailed -> verifying -> markCommitted", async () => {
+		// 1) start -> cancelJob -> deferCancel -> CommandFailed => job 'failed'
+		let releaseCancel1!: () => void;
+		const gate1 = new Promise<void>((r) => {
+			releaseCancel1 = r;
+		});
+		let seenAtStart: boolean | undefined;
+		let seenAfterCancel: boolean | undefined;
+		let seenSignalAfterDefer: boolean | undefined;
+		let seenAfterDefer: boolean | undefined;
+
+		const job1 = supervisor.submit({
+			domain: "firmware-drivers",
+			kind: "fw_apply",
+			lane: "mutation",
+			run: async (ctx) => {
+				seenAtStart = ctx.isCancelled?.();
+				await gate1;
+				seenAfterCancel = ctx.isCancelled?.();
+				ctx.deferCancel();
+				seenSignalAfterDefer = ctx.signal.aborted;
+				seenAfterDefer = ctx.isCancelled?.();
+				throw new AppError("CommandFailed", "boom");
+			},
+		});
+		await Bun.sleep(15);
+		await supervisor.cancelJob(job1.jobId);
+		releaseCancel1();
+		await Bun.sleep(20);
+
+		expect(seenAtStart).toBe(false);
+		expect(seenAfterCancel).toBe(true);
+		expect(seenSignalAfterDefer).toBe(true);
+		expect(seenAfterDefer).toBe(false);
+		expect(db.getJob(job1.jobId)?.status).toBe("failed");
+
+		// 2) cancel while immediate -> commit-guarded defers cancel -> setPhase('verifying', 'immediate') -> CommandFailed => job 'cancelled'
+		let releaseCancel2!: () => void;
+		const gate2 = new Promise<void>((r) => {
+			releaseCancel2 = r;
+		});
+		let seenGuardedSignal: boolean | undefined;
+		let seenGuardedCancelled: boolean | undefined;
+		let seenVerifyingCancelled: boolean | undefined;
+
+		const job2 = supervisor.submit({
+			domain: "firmware-drivers",
+			kind: "fw_apply",
+			lane: "mutation",
+			run: async (ctx) => {
+				ctx.setPhase("preparing", "immediate");
+				await gate2;
+				ctx.setPhase("committing", "commit-guarded");
+				seenGuardedSignal = ctx.signal.aborted;
+				seenGuardedCancelled = ctx.isCancelled?.();
+				ctx.setPhase("verifying", "immediate");
+				seenVerifyingCancelled = ctx.isCancelled?.();
+				throw new AppError("CommandFailed", "verify boom");
+			},
+		});
+		await Bun.sleep(15);
+		await supervisor.cancelJob(job2.jobId);
+		releaseCancel2();
+		await Bun.sleep(20);
+
+		expect(seenGuardedSignal).toBe(true);
+		expect(seenGuardedCancelled).toBe(false);
+		expect(seenVerifyingCancelled).toBe(true);
+		expect(db.getJob(job2.jobId)?.status).toBe("cancelled");
+
+		// 3) markCommitted -> late cancelJob => isCancelled stays false and job 'succeeded'
+		let releaseCommit3!: () => void;
+		const gate3 = new Promise<void>((r) => {
+			releaseCommit3 = r;
+		});
+		let seenAfterMarkCommitted: boolean | undefined;
+
+		const job3 = supervisor.submit({
+			domain: "firmware-drivers",
+			kind: "fw_apply",
+			lane: "mutation",
+			run: async (ctx) => {
+				ctx.setPhase("committing", "commit-guarded");
+				ctx.markCommitted?.();
+				ctx.setPhase("verifying", "immediate");
+				await gate3;
+				seenAfterMarkCommitted = ctx.isCancelled?.();
+			},
+		});
+		await Bun.sleep(15);
+		await supervisor.cancelJob(job3.jobId);
+		releaseCommit3();
+		await Bun.sleep(20);
+
+		expect(seenAfterMarkCommitted).toBe(false);
+		expect(db.getJob(job3.jobId)?.status).toBe("succeeded");
 	});
 });

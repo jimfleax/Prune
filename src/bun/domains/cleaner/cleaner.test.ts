@@ -2050,6 +2050,154 @@ describe("CleanerService (sandboxed)", () => {
 		}
 	});
 
+	test("multi-target privileged startApply with cancel_deferred + CommandFailed sets jobs.status and action_history.status to failed", async () => {
+		const dnfCache = join(sandboxDir, "var", "cache", "dnf");
+		mkdirSync(dnfCache, { recursive: true });
+		writeFileSync(join(dnfCache, "pkg.rpm"), "x".repeat(4096));
+
+		const sandboxEnv: CleanerEnvironment = {
+			...env,
+			varCacheRoot: join(sandboxDir, "var", "cache"),
+		};
+
+		let pkgReqId: string | null = null;
+		let frameEmitter: ((f: Record<string, unknown>) => void) | undefined;
+		let resolvePkgStarted!: () => void;
+		const pkgStarted = new Promise<void>((r) => {
+			resolvePkgStarted = r;
+		});
+
+		const transport: HelperTransport = {
+			async spawn(): Promise<HelperProcessHandle> {
+				setTimeout(() => {
+					frameEmitter?.({
+						type: "ready",
+						protocol: 1,
+						mode: "session",
+						pid: 7011,
+					});
+				}, 5);
+				return {
+					sendLine: (line) => {
+						const req = JSON.parse(line) as {
+							id: string;
+							action: string;
+							target_id?: string;
+						};
+						if (req.action === "shutdown") return;
+						if (req.action === "journal_vacuum") {
+							frameEmitter?.({
+								type: "result",
+								id: req.id,
+								ok: true,
+								data: { exitCode: 0, freedBytes: 1024 },
+							});
+						} else if (req.action === "pkg_clean_cache") {
+							pkgReqId = req.id;
+							frameEmitter?.({
+								type: "phase",
+								id: req.id,
+								phase: "preparing",
+								cancel_mode: "immediate",
+							});
+							resolvePkgStarted();
+						} else if (req.action === "cancel" && req.target_id) {
+							frameEmitter?.({
+								type: "cancel_deferred",
+								id: req.target_id,
+							});
+							if (pkgReqId) {
+								frameEmitter?.({
+									type: "error",
+									id: pkgReqId,
+									code: "CommandFailed",
+									message: "dnf clean failed",
+								});
+							}
+						}
+					},
+					onFrame: (cb) => {
+						frameEmitter = cb;
+					},
+					onExit: () => {},
+					close: () => {},
+				};
+			},
+		};
+
+		const privMgr = new PrivilegeSessionManager(bus, transport);
+		privMgr.configure({
+			helperInstalled: true,
+			helperPath: "/usr/lib/prune/prune-helper-session",
+			polkitAgentDetected: true,
+			leaseTimeout: "10m",
+		});
+
+		const caps: SystemCapabilities = {
+			distroId: "fedora",
+			distroName: "Fedora",
+			distroFamily: "fedora",
+			packageManagers: ["dnf"],
+			snapshotTools: [],
+			isImmutableOs: false,
+			hasSystemd: true,
+			hasPolkitAgent: true,
+			hasHelperInstalled: true,
+			helperPath: "/usr/lib/prune/prune-helper-session",
+			hasFwupd: false,
+			hasPkexec: true,
+			hasJournalctl: true,
+			hasSensors: false,
+			mounts: [],
+			excludedMounts: [],
+			networkOnline: true,
+		};
+
+		const runner: CommandRunner = {
+			hasBinary: () => true,
+			async run(argv) {
+				if (argv[0] === "journalctl") {
+					return {
+						exitCode: 0,
+						stdout:
+							"Archived and active journals take up 64.0M in the file system.",
+						stderr: "",
+					};
+				}
+				return { exitCode: 0, stdout: "", stderr: "" };
+			},
+			async stream() {
+				return { exitCode: 0, stdout: "", stderr: "" };
+			},
+		};
+
+		const cleaner = new CleanerService({
+			supervisor,
+			db,
+			runner,
+			privilegeSession: privMgr,
+			trashService,
+			getCapabilities: () => caps,
+			env: sandboxEnv,
+		});
+
+		const preview = await cleaner.runPreviewNow();
+		const job = cleaner.startApply(["journal_vacuum", "pkg_cache_old"], {
+			expectedHash: preview.previewHash,
+		});
+
+		await pkgStarted;
+		await supervisor.cancelJob(job.jobId);
+		const rec = await waitForCleanerJob(db, job.jobId);
+
+		expect(rec.status).toBe("failed");
+		const history = db
+			.getActionHistory(10)
+			.find((h) => h.jobId === job.jobId && h.actionType === "cleanup_apply");
+		expect(history?.status).toBe("failed");
+		expect(history?.summary).toContain("before failed");
+	});
+
 	test("downloads_old includes dangling symlinks in >1GB cross-FS preflight and same-FS staging", async () => {
 		const downloadsDir = join(env.homeDir, "Downloads");
 		mkdirSync(downloadsDir, { recursive: true });
