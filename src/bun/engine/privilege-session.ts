@@ -301,7 +301,6 @@ export function createSubprocessTransport(
 
 			const frameHandlers = new Set<(frame: Record<string, unknown>) => void>();
 			const exitHandlers = new Set<(code: number, stderr: string) => void>();
-			const stderrChunks: string[] = [];
 
 			let exited = false;
 			let closed = false;
@@ -324,7 +323,18 @@ export function createSubprocessTransport(
 				}
 			});
 
-			void (async () => {
+			const dispatchLine = (raw: string) => {
+				const line = raw.trim();
+				if (!line) return;
+				try {
+					const parsed = JSON.parse(line) as Record<string, unknown>;
+					for (const cb of frameHandlers) cb(parsed);
+				} catch {
+					// Ignore malformed stdout lines.
+				}
+			};
+
+			const stdoutDone = (async () => {
 				if (!proc.stdout) return;
 				const reader = proc.stdout.getReader();
 				const decoder = new TextDecoder();
@@ -336,31 +346,36 @@ export function createSubprocessTransport(
 						buf += decoder.decode(value, { stream: true });
 						let nl = buf.indexOf("\n");
 						while (nl !== -1) {
-							const line = buf.slice(0, nl).trim();
+							const line = buf.slice(0, nl);
 							buf = buf.slice(nl + 1);
-							if (line) {
-								try {
-									const parsed = JSON.parse(line) as Record<string, unknown>;
-									for (const cb of frameHandlers) cb(parsed);
-								} catch {
-									// Ignore malformed stdout lines.
-								}
-							}
+							dispatchLine(line);
 							nl = buf.indexOf("\n");
 						}
 					}
+					dispatchLine(buf + decoder.decode());
+				} catch {
+					// Ignore teardown read error.
 				} finally {
 					reader.releaseLock();
 				}
 			})();
 
-			void (async () => {
-				if (proc.stderr) {
-					stderrChunks.push(await new Response(proc.stderr).text());
+			const stderrDone = (async () => {
+				if (!proc.stderr) return "";
+				try {
+					return await new Response(proc.stderr).text();
+				} catch {
+					return "";
 				}
-				const code = await proc.exited;
-				const combined = stderrChunks.join("");
-				for (const cb of exitHandlers) cb(code, combined);
+			})();
+
+			void (async () => {
+				const [code, , stderrText] = await Promise.all([
+					proc.exited,
+					stdoutDone,
+					stderrDone,
+				]);
+				for (const cb of exitHandlers) cb(code, stderrText);
 			})();
 
 			return {

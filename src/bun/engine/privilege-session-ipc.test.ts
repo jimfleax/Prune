@@ -495,3 +495,206 @@ describe("Live Bun <-> prune-helper-session NDJSON IPC", () => {
 		expect(mgr.getStatus().state).toBe("locked");
 	});
 });
+
+describe("createSubprocessTransport stdout/exit coordination", () => {
+	let sandbox: TestSandbox;
+	let bus: EngineEventBus;
+
+	beforeEach(() => {
+		sandbox = createTestSandbox("ipc");
+		bus = new EngineEventBus();
+	});
+
+	afterEach(() => {
+		sandbox.cleanup();
+	});
+
+	test("drains multi-chunk >256KB stdout burst before firing onExit", async () => {
+		const logCount = 3500;
+		const scriptPath = sandbox.writeFile(
+			"burst_raw.py",
+			[
+				"import json, sys",
+				"sys.stdout.write(json.dumps({'type': 'ready', 'protocol': 1, 'mode': 'session'}) + '\\n')",
+				"sys.stdout.flush()",
+				"req = json.loads(sys.stdin.readline())",
+				"req_id = req['id']",
+				"sys.stderr.close()",
+				"pad = 'X' * 64",
+				`for i in range(${logCount}):`,
+				"    sys.stdout.write(json.dumps({'type': 'log', 'id': req_id, 'stream': 'stdout', 'line': f'{i}:{pad}'}) + '\\n')",
+				"sys.stdout.write(json.dumps({'type': 'result', 'id': req_id, 'ok': True, 'data': {'exitCode': 0}}) + '\\n')",
+				"sys.stdout.flush()",
+				"sys.exit(0)",
+			].join("\n"),
+		);
+
+		const handle = await createSubprocessTransport(
+			() => ["python3", "-u", scriptPath],
+			sandbox.helperEnv(),
+		).spawn("session", "/usr/lib/prune/prune-helper-session");
+
+		try {
+			const frames: Array<Record<string, unknown>> = [];
+			let exitCode: number | null = null;
+			let framesAtExit: Array<Record<string, unknown>> = [];
+
+			handle.onFrame((frame) => {
+				frames.push(frame);
+			});
+			handle.onExit((code) => {
+				exitCode = code;
+				framesAtExit = [...frames];
+			});
+
+			await waitForCondition(
+				() => frames.some((f) => f.type === "ready"),
+				3000,
+				"ready frame",
+			);
+
+			handle.sendLine(JSON.stringify({ id: "req_burst_1", action: "ping" }));
+			await waitForCondition(() => exitCode !== null, 5000, "helper exit");
+
+			expect(exitCode).toBe(0);
+			const logsAtExit = framesAtExit.filter(
+				(f) => f.type === "log" && f.id === "req_burst_1",
+			);
+			expect(logsAtExit.length).toBe(logCount);
+			expect(framesAtExit).toContainEqual({
+				type: "result",
+				id: "req_burst_1",
+				ok: true,
+				data: { exitCode: 0 },
+			});
+		} finally {
+			handle.close();
+		}
+	});
+
+	test("PrivilegeSessionManager settles emitted result or error frame on immediate sys.exit(143)", async () => {
+		const logCount = 3500;
+		const makeBurstScript = (mode: "result" | "error") =>
+			[
+				"import json, sys",
+				"sys.stdout.write(json.dumps({'type': 'ready', 'protocol': 1, 'mode': 'session'}) + '\\n')",
+				"sys.stdout.flush()",
+				"req = json.loads(sys.stdin.readline())",
+				"req_id = req['id']",
+				"sys.stderr.close()",
+				"pad = 'Y' * 64",
+				`for i in range(${logCount}):`,
+				"    sys.stdout.write(json.dumps({'type': 'log', 'id': req_id, 'stream': 'stdout', 'line': f'{i}:{pad}'}) + '\\n')",
+				mode === "result"
+					? "sys.stdout.write(json.dumps({'type': 'result', 'id': req_id, 'ok': True, 'data': {'exitCode': 0}}) + '\\n')"
+					: "sys.stdout.write(json.dumps({'type': 'error', 'id': req_id, 'code': 'Cancelled', 'message': 'Stopped'}) + '\\n')",
+				"sys.stdout.flush()",
+				"sys.exit(143)",
+			].join("\n");
+
+		// Subcase A: result frame before immediate sys.exit(143)
+		const resultScript = sandbox.writeFile(
+			"burst_result_143.py",
+			makeBurstScript("result"),
+		);
+		const mgrA = new PrivilegeSessionManager(
+			bus,
+			createSubprocessTransport(
+				() => ["python3", "-u", resultScript],
+				sandbox.helperEnv(),
+			),
+		);
+		mgrA.configure({
+			helperInstalled: true,
+			helperPath: "/usr/lib/prune/prune-helper-session",
+			polkitAgentDetected: true,
+			leaseTimeout: "10m",
+		});
+
+		const resA = await mgrA.execute("session", {
+			action: "journal_vacuum",
+			params: { retention: "7d" },
+		});
+		expect(resA).toEqual({ exitCode: 0 } as never);
+		await waitForCondition(
+			() => mgrA.getStatus().state === "locked",
+			3000,
+			"mgrA locked after exit",
+		);
+		expect(mgrA.getStatus().state).toBe("locked");
+
+		// Subcase B: error frame before immediate sys.exit(143)
+		const errorScript = sandbox.writeFile(
+			"burst_error_143.py",
+			makeBurstScript("error"),
+		);
+		const mgrB = new PrivilegeSessionManager(
+			bus,
+			createSubprocessTransport(
+				() => ["python3", "-u", errorScript],
+				sandbox.helperEnv(),
+			),
+		);
+		mgrB.configure({
+			helperInstalled: true,
+			helperPath: "/usr/lib/prune/prune-helper-session",
+			polkitAgentDetected: true,
+			leaseTimeout: "10m",
+		});
+
+		await expect(
+			mgrB.execute("session", {
+				action: "journal_vacuum",
+				params: { retention: "7d" },
+			}),
+		).rejects.toMatchObject({
+			code: "Cancelled",
+			message: "Stopped",
+		});
+		await waitForCondition(
+			() => mgrB.getStatus().state === "locked",
+			3000,
+			"mgrB locked after exit",
+		);
+		expect(mgrB.getStatus().state).toBe("locked");
+	});
+
+	test("flushes final stdout frame without trailing newline on EOF", async () => {
+		const scriptPath = sandbox.writeFile(
+			"no_trailing_newline.py",
+			[
+				"import json, sys",
+				"sys.stdout.write(json.dumps({'type': 'ready', 'protocol': 1, 'mode': 'session'}) + '\\n')",
+				"sys.stdout.flush()",
+				"req = json.loads(sys.stdin.readline())",
+				"req_id = req['id']",
+				"sys.stdout.write(json.dumps({'type': 'result', 'id': req_id, 'ok': True, 'data': {'pong': True}}))",
+				"sys.stdout.flush()",
+				"sys.exit(0)",
+			].join("\n"),
+		);
+
+		const mgr = new PrivilegeSessionManager(
+			bus,
+			createSubprocessTransport(
+				() => ["python3", "-u", scriptPath],
+				sandbox.helperEnv(),
+			),
+		);
+		mgr.configure({
+			helperInstalled: true,
+			helperPath: "/usr/lib/prune/prune-helper-session",
+			polkitAgentDetected: true,
+			leaseTimeout: "10m",
+		});
+
+		const res = await mgr.execute("session", { action: "ping" });
+		expect(res).toEqual({ pong: true });
+		await waitForCondition(
+			() => mgr.getStatus().state === "locked",
+			3000,
+			"mgr locked after exit",
+		);
+		expect(mgr.getStatus().state).toBe("locked");
+	});
+});
