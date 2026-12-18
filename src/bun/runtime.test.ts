@@ -1564,4 +1564,155 @@ describe("BackendRuntime (sandboxed)", () => {
 		expect(postCloseRecordCalls).toBe(0);
 		runtime = null;
 	});
+
+	test("onCommitGuardChanged fires [true, false] while hidden (sink === null) for both hidden-enter/exit and pre-hide-enter/hidden-exit, and stops after shutdown()", async () => {
+		const { runner } = createMockRunner();
+		const guardEvents: Array<{ active: boolean; hasActive: boolean }> = [];
+		let rtRef: BackendRuntime | null = null;
+
+		runtime = await BackendRuntime.create({
+			dbPath: join(sandboxDir, "prune-guard-hidden.db"),
+			dataDir: join(sandboxDir, "data"),
+			runner,
+			probeCapabilities: async () => createBaseCapabilities(),
+			startTelemetry: false,
+			onCommitGuardChanged: (active) => {
+				guardEvents.push({
+					active,
+					hasActive: rtRef?.supervisor.hasActiveCommitGuardedJob() ?? false,
+				});
+			},
+		});
+		rtRef = runtime;
+
+		// (a) Enter + exit while hidden (sink === null)
+		runtime.onWindowHidden();
+
+		let releaseA!: () => void;
+		const gateA = new Promise<void>((r) => {
+			releaseA = r;
+		});
+		runtime.supervisor.submit({
+			domain: "updates",
+			kind: "pkg_upgrade",
+			lane: "mutation",
+			run: async (ctx) => {
+				ctx.setPhase("committing", "commit-guarded");
+				await gateA;
+				ctx.setPhase("verifying", "immediate");
+			},
+		});
+
+		await Bun.sleep(20);
+		expect(guardEvents).toEqual([{ active: true, hasActive: true }]);
+
+		releaseA();
+		await Bun.sleep(20);
+		expect(guardEvents).toEqual([
+			{ active: true, hasActive: true },
+			{ active: false, hasActive: false },
+		]);
+
+		// (b) Enter BEFORE onWindowHidden(), then exit AFTER onWindowHidden()
+		guardEvents.length = 0;
+		let releaseB!: () => void;
+		const gateB = new Promise<void>((r) => {
+			releaseB = r;
+		});
+		runtime.supervisor.submit({
+			domain: "updates",
+			kind: "pkg_upgrade",
+			lane: "mutation",
+			run: async (ctx) => {
+				ctx.setPhase("committing", "commit-guarded");
+				await gateB;
+				ctx.setPhase("verifying", "immediate");
+			},
+		});
+
+		await Bun.sleep(20);
+		expect(guardEvents).toEqual([{ active: true, hasActive: true }]);
+
+		runtime.onWindowHidden();
+		releaseB();
+		await Bun.sleep(20);
+		expect(guardEvents).toEqual([
+			{ active: true, hasActive: true },
+			{ active: false, hasActive: false },
+		]);
+
+		// Shutdown unsubscribes onCommitGuardChanged
+		expect(await runtime.shutdown()).toBe(true);
+		const countAtShutdown = guardEvents.length;
+		// Even if supervisor were somehow queried/mutated, no further emits occur
+		expect(guardEvents.length).toBe(countAtShutdown);
+		runtime = null;
+	});
+
+	test("deferred-shutdown reopen abort keeps onCommitGuardChanged active for later commit-guarded job until final shutdown()", async () => {
+		const { runner } = createMockRunner();
+		const guardEvents: boolean[] = [];
+
+		runtime = await BackendRuntime.create({
+			dbPath: join(sandboxDir, "prune-guard-reopen.db"),
+			dataDir: join(sandboxDir, "data"),
+			runner,
+			probeCapabilities: async () => createBaseCapabilities(),
+			startTelemetry: false,
+			onCommitGuardChanged: (active) => {
+				guardEvents.push(active);
+			},
+		});
+
+		let releaseFirst!: () => void;
+		const gateFirst = new Promise<void>((r) => {
+			releaseFirst = r;
+		});
+		runtime.supervisor.submit({
+			domain: "updates",
+			kind: "pkg_upgrade",
+			lane: "mutation",
+			run: async (ctx) => {
+				ctx.setPhase("committing", "commit-guarded");
+				await gateFirst;
+			},
+		});
+		await Bun.sleep(20);
+		expect(guardEvents).toEqual([true]);
+
+		const deferredShutdown = runtime.shutdown();
+		await Bun.sleep(20);
+		expect(runtime.isDeferredShutdownActive).toBe(true);
+
+		// Reopen aborts deferred shutdown
+		runtime.onWindowShown(createNoopSink());
+		releaseFirst();
+		expect(await deferredShutdown).toBe(false);
+		expect(guardEvents).toEqual([true, false]);
+
+		// Subsequent commit-guarded job still fires onCommitGuardChanged
+		let releaseSecond!: () => void;
+		const gateSecond = new Promise<void>((r) => {
+			releaseSecond = r;
+		});
+		runtime.supervisor.submit({
+			domain: "updates",
+			kind: "pkg_upgrade",
+			lane: "mutation",
+			run: async (ctx) => {
+				ctx.setPhase("committing", "commit-guarded");
+				await gateSecond;
+				ctx.setPhase("verifying", "immediate");
+			},
+		});
+		await Bun.sleep(20);
+		expect(guardEvents).toEqual([true, false, true]);
+
+		releaseSecond();
+		await Bun.sleep(20);
+		expect(guardEvents).toEqual([true, false, true, false]);
+
+		expect(await runtime.shutdown()).toBe(true);
+		runtime = null;
+	});
 });

@@ -92,6 +92,7 @@ export interface BackendRuntimeDeps {
 	telemetryFs?: TelemetryFs;
 	startTelemetry?: boolean;
 	onSettingsUpdated?: (settings: SettingsDto) => void;
+	onCommitGuardChanged?: (active: boolean) => void;
 	now?: () => number;
 	retentionPruneIntervalMs?: number;
 }
@@ -144,6 +145,7 @@ export class BackendRuntime {
 	private deferredShutdownActive = false;
 	private shutdownInProgress = false;
 	private abortedByReopen = false;
+	private unsubscribeCommitGuard?: () => void;
 
 	private constructor(init: {
 		db: PruneDatabase;
@@ -163,6 +165,7 @@ export class BackendRuntime {
 		telemetryFs?: TelemetryFs;
 		startTelemetryEnabled: boolean;
 		onSettingsUpdated?: (settings: SettingsDto) => void;
+		onCommitGuardChanged?: (active: boolean) => void;
 		now: () => number;
 		retentionPruneIntervalMs: number;
 	}) {
@@ -238,6 +241,11 @@ export class BackendRuntime {
 		});
 
 		this.syncPrivilegeConfig();
+		if (init.onCommitGuardChanged) {
+			this.unsubscribeCommitGuard = this.supervisor.onCommitGuardChanged(
+				init.onCommitGuardChanged,
+			);
+		}
 		if (this.startTelemetryEnabled) {
 			this.telemetry.start();
 		}
@@ -297,6 +305,7 @@ export class BackendRuntime {
 			telemetryFs: deps.telemetryFs,
 			startTelemetryEnabled: deps.startTelemetry ?? true,
 			onSettingsUpdated: deps.onSettingsUpdated,
+			onCommitGuardChanged: deps.onCommitGuardChanged,
 			now: nowFn,
 			retentionPruneIntervalMs:
 				deps.retentionPruneIntervalMs ?? DEFAULT_RETENTION_PRUNE_INTERVAL_MS,
@@ -442,6 +451,8 @@ export class BackendRuntime {
 		await this.telemetry.stop();
 		this.bus.flushAll();
 		this.bus.attachSink(null);
+		this.unsubscribeCommitGuard?.();
+		this.unsubscribeCommitGuard = undefined;
 		this.db.close();
 		return true;
 	}

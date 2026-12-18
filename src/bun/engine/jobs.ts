@@ -67,6 +67,8 @@ export class JobSupervisor {
 	private readonly active = new Map<string, ActiveEntry>();
 	private readonly runningByLane = new Map<JobLane, Set<string>>();
 	private readonly commitWaiters: Array<() => void> = [];
+	private readonly commitGuardListeners = new Set<(active: boolean) => void>();
+	private lastCommitGuarded = false;
 
 	constructor(db: PruneDatabase, bus: EngineEventBus) {
 		this.db = db;
@@ -159,6 +161,13 @@ export class JobSupervisor {
 		return new Promise((resolve) => {
 			this.commitWaiters.push(resolve);
 		});
+	}
+
+	onCommitGuardChanged(listener: (active: boolean) => void): () => void {
+		this.commitGuardListeners.add(listener);
+		return () => {
+			this.commitGuardListeners.delete(listener);
+		};
 	}
 
 	async cancelJob(jobId: string): Promise<JobRecord> {
@@ -269,10 +278,18 @@ export class JobSupervisor {
 		}
 	}
 
-	private flushCommitWaiters(): void {
-		if (!this.hasActiveCommitGuardedJob()) {
+	private syncCommitGuardState(): void {
+		const guarded = this.hasActiveCommitGuardedJob();
+		const changed = guarded !== this.lastCommitGuarded;
+		this.lastCommitGuarded = guarded;
+		if (!guarded) {
 			while (this.commitWaiters.length > 0) {
 				this.commitWaiters.shift()?.();
+			}
+		}
+		if (changed) {
+			for (const listener of [...this.commitGuardListeners]) {
+				listener(guarded);
 			}
 		}
 	}
@@ -377,14 +394,15 @@ export class JobSupervisor {
 				}
 				this.persistStatus(record);
 				this.bus.publishJobUpdated({ ...record });
-				if (cancelMode && cancelMode !== "commit-guarded") {
-					this.flushCommitWaiters();
+				if (cancelMode) {
+					this.syncCommitGuardState();
 				}
 			},
 			deferCancel: () => {
 				revertCancelIfCommitGuarded();
 				this.persistStatus(record);
 				this.bus.publishJobUpdated({ ...record });
+				this.syncCommitGuardState();
 			},
 			markCommitted: () => {
 				committedSucceeded = true;
@@ -452,7 +470,7 @@ export class JobSupervisor {
 				} else {
 					this.pumpLane(record.lane);
 				}
-				this.flushCommitWaiters();
+				this.syncCommitGuardState();
 			});
 	}
 

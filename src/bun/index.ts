@@ -52,6 +52,7 @@ let quitRequested = false;
 
 const runtime = await BackendRuntime.create({
 	onSettingsUpdated: () => syncTray(),
+	onCommitGuardChanged: () => syncTray(),
 });
 
 const rpc = BrowserView.defineRPC<PruneRPCSchema>({
@@ -118,6 +119,13 @@ async function performFullExit(): Promise<void> {
 	process.exit(0);
 }
 
+function isCommitGuarded(): boolean {
+	return (
+		runtime.isDeferredShutdownActive ||
+		runtime.supervisor.hasActiveCommitGuardedJob()
+	);
+}
+
 function syncTray(): void {
 	const shouldShow =
 		runtime.db.getSettings().keepInTray || runtime.isDeferredShutdownActive;
@@ -134,7 +142,7 @@ function syncTray(): void {
 		activeTray.on("tray-clicked", (ev: unknown) => {
 			const action = (ev as { data?: { action?: string } })?.data?.action;
 			if (action === "quit") {
-				if (runtime.supervisor.hasActiveCommitGuardedJob()) return;
+				if (isCommitGuarded()) return;
 				quitRequested = true;
 				if (activeWindow) activeWindow.close();
 				else void performFullExit();
@@ -143,9 +151,7 @@ function syncTray(): void {
 			void ensureMainWindow();
 		});
 	}
-	const isGuarded =
-		runtime.isDeferredShutdownActive ||
-		runtime.supervisor.hasActiveCommitGuardedJob();
+	const isGuarded = isCommitGuarded();
 	activeTray.setTitle(
 		isGuarded ? "Prune — Commit in progress" : "Prune — Maintenance",
 	);
