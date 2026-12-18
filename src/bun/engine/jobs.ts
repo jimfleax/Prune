@@ -74,6 +74,7 @@ interface ActiveEntry {
 	logSeq: number;
 	cancelDeferred: boolean;
 	done: Promise<void>;
+	commitGuardWaiters: Set<() => void>;
 }
 
 export class JobSupervisor {
@@ -278,20 +279,47 @@ export class JobSupervisor {
 				}
 			}
 
-			const pendingDone = [...this.active.values()]
-				.filter((entry) => entry.record.cancelMode === "immediate")
-				.map((entry) => entry.done);
-			if (pendingDone.length > 0) {
-				await Promise.allSettled(pendingDone);
+			const pendingWaits = immediateEntries
+				.filter(
+					(entry) =>
+						this.active.get(entry.record.id) === entry &&
+						entry.record.cancelMode === "immediate",
+				)
+				.map((entry) => this.waitForEntryDoneOrCommitGuard(entry));
+			if (pendingWaits.length > 0) {
+				await Promise.allSettled(pendingWaits);
 			} else {
 				const hasMoreQueued = [...this.queues.values()].some(
 					(q) => q.length > 0,
 				);
-				if (!hasMoreQueued) {
+				const hasMoreImmediate = [...this.active.values()].some(
+					(entry) => entry.record.cancelMode === "immediate",
+				);
+				if (!hasMoreQueued && !hasMoreImmediate) {
 					break;
 				}
 			}
 		}
+	}
+
+	private waitForEntryDoneOrCommitGuard(entry: ActiveEntry): Promise<void> {
+		if (
+			this.active.get(entry.record.id) !== entry ||
+			entry.record.cancelMode !== "immediate"
+		) {
+			return Promise.resolve();
+		}
+		return new Promise<void>((resolve) => {
+			let settled = false;
+			const finish = () => {
+				if (settled) return;
+				settled = true;
+				entry.commitGuardWaiters.delete(finish);
+				resolve();
+			};
+			entry.commitGuardWaiters.add(finish);
+			void entry.done.then(finish, finish);
+		});
 	}
 
 	private syncCommitGuardState(): void {
@@ -364,6 +392,7 @@ export class JobSupervisor {
 			logSeq: 0,
 			cancelDeferred: false,
 			done: Promise.resolve(),
+			commitGuardWaiters: new Set(),
 		};
 
 		record.status = "running";
@@ -373,13 +402,19 @@ export class JobSupervisor {
 		runningSet.add(record.id);
 		this.bus.publishJobUpdated({ ...record });
 
-		const revertCancelIfCommitGuarded = () => {
+		const enterCommitGuarded = () => {
 			record.cancelMode = "commit-guarded";
 			if (record.status === "cancelling" || controller.signal.aborted) {
 				activeEntry.cancelDeferred = true;
 			}
 			if (record.status === "cancelling") {
 				record.status = "running";
+			}
+			this.persistStatus(record);
+			this.bus.publishJobUpdated({ ...record });
+			this.syncCommitGuardState();
+			for (const notify of [...activeEntry.commitGuardWaiters]) {
+				notify();
 			}
 		};
 
@@ -403,8 +438,10 @@ export class JobSupervisor {
 			setPhase: (phase, cancelMode) => {
 				record.phase = phase;
 				if (cancelMode === "commit-guarded") {
-					revertCancelIfCommitGuarded();
-				} else if (cancelMode) {
+					enterCommitGuarded();
+					return;
+				}
+				if (cancelMode) {
 					record.cancelMode = cancelMode;
 					if (activeEntry.cancelDeferred) {
 						activeEntry.cancelDeferred = false;
@@ -421,10 +458,7 @@ export class JobSupervisor {
 				}
 			},
 			deferCancel: () => {
-				revertCancelIfCommitGuarded();
-				this.persistStatus(record);
-				this.bus.publishJobUpdated({ ...record });
-				this.syncCommitGuardState();
+				enterCommitGuarded();
 			},
 			markCommitted: () => {
 				committedSucceeded = true;
