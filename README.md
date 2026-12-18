@@ -1,58 +1,65 @@
-# React + Tailwind + Vite Electrobun Template
+<div align="center">
+  <img src="dist/icons/icon-128.png" alt="Prune Logo" width="112" height="112" />
+  <h1>Prune</h1>
+  <p><strong>A sleek Linux system maintenance desktop utility.</strong></p>
 
-A fast Electrobun desktop app template with React, Tailwind CSS, and Vite for hot module replacement (HMR).
+  <p>
+    <img src="https://img.shields.io/badge/OS-Linux-FCC624?style=flat-square&logo=linux&logoColor=black" alt="Linux" />
+    <img src="https://img.shields.io/badge/Runtime-Electrobun_2.0-000000?style=flat-square" alt="Electrobun" />
+    <img src="https://img.shields.io/badge/UI-React_18-61DAFB?style=flat-square&logo=react&logoColor=black" alt="React 18" />
+    <img src="https://img.shields.io/badge/Styling-Tailwind_CSS_v4-06B6D4?style=flat-square&logo=tailwindcss&logoColor=white" alt="Tailwind CSS v4" />
+    <img src="https://img.shields.io/badge/Language-TypeScript-3178C6?style=flat-square&logo=typescript&logoColor=white" alt="TypeScript" />
+  </p>
+</div>
 
-## Getting Started
+---
 
-```bash
-# Install dependencies
-hutch run install
+## Overview
 
-# Development without HMR (uses bundled assets)
-hutch run dev
+**Prune** brings disk analysis, safe cache cleaning, live hardware telemetry, package updates, and firmware management together into a single native-feeling Linux desktop app. Built with **Electrobun** (Bun + WebKitGTK) and **React 18**, it keeps privileged operations isolated behind Polkit so everyday maintenance stays fast and predictable.
 
-# Development with HMR (recommended)
-hutch run dev:hmr
+## Features
 
-# Build for production
-hutch run build:canary
-```
-
-## How HMR Works
-
-When you run `hutch run dev:hmr`:
-
-1. **Vite dev server** starts on `http://localhost:5173` with HMR enabled
-2. **Electrobun** starts and detects the running Vite server
-3. The app loads from the Vite dev server instead of bundled assets
-4. Changes to React components update instantly without full page reload
-
-When you run `hutch run dev` (without HMR):
-
-1. Electrobun starts and loads from `views://mainview/index.html`
-2. Vite rebuilds the bundled assets before Electrobun starts
+- **Overview & One-Tap Optimize** — At-a-glance system health summary with a guided one-tap optimization workflow.
+- **Storage Explorer** — Interactive disk usage treemap across mounted filesystems with safe trash staging.
+- **System Cleaner** — Preview and clean user caches, thumbnails, logs, and browser-locked targets.
+- **Live Telemetry** — Real-time CPU, memory, disk I/O, network, and thermal monitoring.
+- **Package Updates** — Check and apply native Linux package manager and Flatpak updates.
+- **Firmware & Drivers** — Inspect PCI drivers and apply `fwupdmgr` firmware updates with AC power checks.
+- **Trash & History** — Review staged items and maintenance history with restore and purge controls.
 
 ## Project Structure
 
-```
+```text
+Prune/
 ├── src/
-│   ├── bun/
-│   │   └── index.ts        # Main process (Electrobun/Bun)
-│   └── mainview/
-│       ├── App.tsx         # React app component
-│       ├── main.tsx        # React entry point
-│       ├── index.html      # HTML template
-│       └── index.css       # Tailwind CSS
-├── electrobun.config.ts    # Electrobun configuration
-├── vite.config.ts          # Vite configuration
-├── tailwind.config.js      # Tailwind configuration
-└── package.json
+│   ├── shared/          # Shared RPC contracts, error types, and DTO schemas
+│   ├── bun/             # Electrobun main process (platform probes, engine, domain services)
+│   └── mainview/        # React 18 + Tailwind CSS v4 desktop UI
+├── ops/                 # Polkit policy, Python 3 privileged helper, and boundary scripts
+├── docs/                # Architecture, RPC, and component documentation
+├── LOCAL_SETUP_ENV.md   # Prerequisites, environment setup, and run commands
+└── CONTRIBUTOR_GUIDE.md # Onboarding, conventions, and testing workflow
 ```
 
-## Customizing
+## Quick Start
 
-- **React components**: Edit files in `src/mainview/`
-- **Tailwind theme**: Edit `tailwind.config.js`
-- **Vite settings**: Edit `vite.config.ts`
-- **Window settings**: Edit `src/bun/index.ts`
-- **App metadata**: Edit `electrobun.config.ts`
+```bash
+# Install dependencies
+bun install
+
+# Launch the desktop app in development mode
+bun run dev
+
+# Run typecheck, lint, boundary checks, and unit tests
+bun run check
+
+# Build for production
+bun run build
+```
+
+## Documentation
+
+- [Contributor Guide](./CONTRIBUTOR_GUIDE.md) — Project tour, conventions, and testing
+- [Local Setup & Environment](./LOCAL_SETUP_ENV.md) — Prerequisites and development commands
+- [Technical Docs Index](./docs/README.md) — Architecture, RPC mapping, and component catalog
