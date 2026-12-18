@@ -5,8 +5,14 @@ import type { PruneRequestHandlers } from "#shared/rpc.ts";
 import type { SystemCapabilities } from "#shared/schemas/system.ts";
 import { classifyDiskFreeSeverity } from "./probes";
 import { type TelemetryCadence, TelemetryService } from "./service";
+import type { TelemetryFs } from "./types";
 
-export { classifyDiskFreeSeverity, type TelemetryCadence, TelemetryService };
+export {
+	classifyDiskFreeSeverity,
+	type TelemetryCadence,
+	type TelemetryFs,
+	TelemetryService,
+};
 
 export type TelemetryRpcHandlers = PruneRequestHandlers<
 	"getTelemetryHistory" | "setTelemetryCadence"
@@ -18,6 +24,7 @@ export function createTelemetrySlice(deps: {
 	bus: EngineEventBus;
 	runner: CommandRunner;
 	getCapabilities: () => SystemCapabilities;
+	fs?: TelemetryFs;
 	now?: () => number;
 	systemdRefreshMs?: number;
 }): TelemetryService {

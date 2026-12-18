@@ -3,6 +3,7 @@ import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { EngineEventBus, PruneDatabase } from "#bun/engine/index.ts";
 import type { CommandRunner } from "#bun/platform/exec.ts";
+import { AppError } from "#shared/errors.ts";
 import type { SystemCapabilities } from "#shared/schemas/system.ts";
 import {
 	classifyDiskFreeSeverity,
@@ -502,8 +503,9 @@ describe("Telemetry probes & TelemetryService", () => {
 			expect(scheduledTimers.length).toBe(2);
 			expect(scheduledTimers[1]?.delay).toBe(10_000);
 
-			svc.stop();
+			const stopPromise = svc.stop();
 			expect(scheduledTimers[1]?.cleared).toBe(true);
+			await stopPromise;
 		} finally {
 			globalThis.setTimeout = origSetTimeout;
 			globalThis.clearTimeout = origClearTimeout;
@@ -596,6 +598,324 @@ describe("Telemetry probes & TelemetryService", () => {
 			"journalctl --disk-usage",
 		]) {
 			expect(telemetryBullet).toContain(token);
+		}
+	});
+
+	test("collectSystemdHealth aborts at entry (even !hasSystemd), mid-command, and post-probeJournalDiskUsage", async () => {
+		const preAborted = new AbortController();
+		preAborted.abort();
+		const noopRunner: CommandRunner = {
+			hasBinary: () => true,
+			async run() {
+				throw new Error("should not run when pre-aborted");
+			},
+			async stream() {
+				return { exitCode: 1, stdout: "", stderr: "" };
+			},
+		};
+
+		await expect(
+			collectSystemdHealth(noopRunner, false, false, preAborted.signal),
+		).rejects.toThrow(AppError);
+		try {
+			await collectSystemdHealth(noopRunner, false, false, preAborted.signal);
+		} catch (err) {
+			expect(err).toBeInstanceOf(AppError);
+			expect((err as AppError).code).toBe("Cancelled");
+		}
+
+		// Mid-command abort during systemctl --failed
+		const midController = new AbortController();
+		const commandsRun: string[] = [];
+		const midRunner: CommandRunner = {
+			hasBinary: () => true,
+			async run(argv, opts) {
+				commandsRun.push(argv.join(" "));
+				if (argv[0] === "systemctl") {
+					midController.abort();
+					return { exitCode: 130, stdout: "", stderr: "", cancelled: true };
+				}
+				expect(opts?.signal).toBe(midController.signal);
+				return { exitCode: 0, stdout: "", stderr: "" };
+			},
+			async stream() {
+				return { exitCode: 1, stdout: "", stderr: "" };
+			},
+		};
+
+		await expect(
+			collectSystemdHealth(midRunner, true, true, midController.signal),
+		).rejects.toMatchObject({ code: "Cancelled" });
+		expect(commandsRun).toEqual([
+			"systemctl --failed --output=json --no-pager",
+		]);
+
+		// Post-probeJournalDiskUsage abort (probeJournalDiskUsage returns 0 on cancel)
+		const journalController = new AbortController();
+		const journalRunner: CommandRunner = {
+			hasBinary: () => true,
+			async run(argv) {
+				if (argv[0] === "journalctl") {
+					journalController.abort();
+					return { exitCode: 130, stdout: "", stderr: "", cancelled: true };
+				}
+				if (argv[0] === "systemctl") {
+					return { exitCode: 0, stdout: "[]", stderr: "" };
+				}
+				return {
+					exitCode: 0,
+					stdout: "Startup finished in 1.2s = 1.2s",
+					stderr: "",
+				};
+			},
+			async stream() {
+				return { exitCode: 1, stdout: "", stderr: "" };
+			},
+		};
+
+		await expect(
+			collectSystemdHealth(journalRunner, true, true, journalController.signal),
+		).rejects.toMatchObject({ code: "Cancelled" });
+	});
+
+	test("sampleNow and getLatestSnapshot abort cleanly with 0 DB/bus writes and preserve procJiffiesState/lastSnapshot/lastSystemdAt", async () => {
+		let nowMs = 10_000;
+		const published: unknown[] = [];
+		bus.attachSink({
+			jobUpdated() {},
+			jobLogBatch() {},
+			storageTreeDelta() {},
+			telemetryTick(snap) {
+				published.push(snap);
+			},
+			privilegeStateChanged() {},
+			trashUpdated() {},
+			oneTapProgress() {},
+		});
+
+		const caps: SystemCapabilities = {
+			distroId: "fedora",
+			distroName: "Fedora",
+			distroFamily: "fedora",
+			packageManagers: [],
+			snapshotTools: [],
+			isImmutableOs: false,
+			hasSystemd: true,
+			hasPolkitAgent: false,
+			hasHelperInstalled: false,
+			hasFwupd: false,
+			hasPkexec: false,
+			hasJournalctl: false,
+			hasSensors: false,
+			mounts: [],
+			excludedMounts: [],
+		};
+
+		let procCpuJiffies = 100;
+		let totalCpuTicks = 1000;
+		const mockFs: TelemetryFs = {
+			listDir: async (p) => (p === "/proc" ? ["42"] : []),
+			readText: async (p, signal) => {
+				if (signal?.aborted) throw new AppError("Cancelled", "aborted");
+				if (p === "/proc/stat") {
+					return `cpu ${totalCpuTicks} 0 0 0 0 0 0 0\n`;
+				}
+				if (p === "/proc/loadavg") return "0.10 0.10 0.10 1/100 100\n";
+				if (p === "/proc/meminfo") {
+					return "MemTotal: 1000000 kB\nMemAvailable: 500000 kB\n";
+				}
+				if (p === "/proc/42/stat") {
+					return `42 (worker) S 1 1 1 0 -1 0 0 0 0 0 ${procCpuJiffies} 0 0 0 20 0 1 0 10 0 0 0`;
+				}
+				if (p === "/proc/42/statm") return "100 10 0 0 0 0 0\n";
+				if (p === "/proc/42/comm") return "worker\n";
+				return null;
+			},
+		};
+
+		let abortDuringSystemd = false;
+		const abortCtrl = new AbortController();
+		let systemdCalls = 0;
+		const runner: CommandRunner = {
+			hasBinary: () => true,
+			async run(argv) {
+				if (argv[0] === "systemctl") {
+					systemdCalls += 1;
+					if (abortDuringSystemd) {
+						abortCtrl.abort();
+						return { exitCode: 130, stdout: "", stderr: "", cancelled: true };
+					}
+					return { exitCode: 0, stdout: "[]", stderr: "" };
+				}
+				return {
+					exitCode: 0,
+					stdout: "Startup finished in 1.0s = 1.0s",
+					stderr: "",
+				};
+			},
+			async stream() {
+				return { exitCode: 1, stdout: "", stderr: "" };
+			},
+		};
+
+		const svc = new TelemetryService({
+			db,
+			bus,
+			runner,
+			getCapabilities: () => caps,
+			fs: mockFs,
+			now: () => nowMs,
+			systemdRefreshMs: 60_000,
+		});
+
+		// First sample succeeds: totalCpuTicks=1000, procCpuJiffies=100
+		const first = await svc.sampleNow(true);
+		expect(published.length).toBe(1);
+		expect(svc.getHistory("5m").length).toBe(1);
+		expect(systemdCalls).toBe(1);
+
+		// Second sample: readTopProcesses finishes with totalCpuTicks=2000, procCpuJiffies=200,
+		// then collectSystemdHealth aborts. procJiffiesState must NOT be mutated!
+		nowMs += 5000;
+		totalCpuTicks = 2000;
+		procCpuJiffies = 200;
+		abortDuringSystemd = true;
+		await expect(
+			svc.getLatestSnapshot(true, abortCtrl.signal),
+		).rejects.toMatchObject({ code: "Cancelled" });
+
+		expect(published.length).toBe(1);
+		expect(svc.getHistory("5m").length).toBe(1);
+		expect(await svc.getLatestSnapshot(false)).toBe(first);
+
+		// Third sample succeeds with totalCpuTicks=2000, procCpuJiffies=200:
+		// If procJiffiesState was preserved at (1000, 100), cpuPct = (200-100)/(2000-1000)*100 = 10.0%!
+		// If it had been corrupted to (2000, 200), cpuPct would be 0%!
+		abortDuringSystemd = false;
+		nowMs += 5000;
+		const third = await svc.sampleNow(true);
+		expect(third.topProcesses[0]?.cpuPct).toBe(10);
+		expect(published.length).toBe(2);
+		expect(svc.getHistory("5m").length).toBe(2);
+	});
+
+	test("stop() synchronously aborts in-flight sample, awaits full drain, and handles stop()->start()->setCadence('active') without double timers", async () => {
+		const nowMs = 1000;
+		const caps: SystemCapabilities = {
+			distroId: "fedora",
+			distroName: "Fedora",
+			distroFamily: "fedora",
+			packageManagers: [],
+			snapshotTools: [],
+			isImmutableOs: false,
+			hasSystemd: false,
+			hasPolkitAgent: false,
+			hasHelperInstalled: false,
+			hasFwupd: false,
+			hasPkexec: false,
+			hasJournalctl: false,
+			hasSensors: false,
+			mounts: [],
+			excludedMounts: [],
+		};
+
+		let inFlightReads = 0;
+		let observedSignal: AbortSignal | undefined;
+		let resolveBlockedRead: (() => void) | undefined;
+		let blockFirstStat = true;
+
+		const mockFs: TelemetryFs = {
+			listDir: async () => [],
+			readText: async (p, signal) => {
+				if (p === "/proc/stat") {
+					observedSignal = signal;
+					if (blockFirstStat) {
+						blockFirstStat = false;
+						inFlightReads += 1;
+						await new Promise<void>((resolve) => {
+							resolveBlockedRead = () => {
+								inFlightReads -= 1;
+								resolve();
+							};
+						});
+						if (signal?.aborted) {
+							throw new AppError("Cancelled", "aborted");
+						}
+					}
+					return "cpu 100 0 100 800 0 0 0 0\n";
+				}
+				return null;
+			},
+		};
+
+		const scheduledTimers: Array<{ delay: number; cleared: boolean }> = [];
+		const origSetTimeout = globalThis.setTimeout;
+		const origClearTimeout = globalThis.clearTimeout;
+		globalThis.setTimeout = ((_cb: () => void, delay?: number) => {
+			const entry = { delay: delay ?? 0, cleared: false };
+			scheduledTimers.push(entry);
+			return entry as unknown as ReturnType<typeof setTimeout>;
+		}) as unknown as typeof setTimeout;
+		globalThis.clearTimeout = ((id: ReturnType<typeof setTimeout>) => {
+			const entry = id as unknown as { cleared: boolean } | undefined;
+			if (entry && typeof entry === "object") entry.cleared = true;
+		}) as unknown as typeof clearTimeout;
+
+		try {
+			const svc = new TelemetryService({
+				db,
+				bus,
+				runner: {
+					hasBinary: () => false,
+					async run() {
+						return { exitCode: 1, stdout: "", stderr: "" };
+					},
+					async stream() {
+						return { exitCode: 1, stdout: "", stderr: "" };
+					},
+				},
+				getCapabilities: () => caps,
+				fs: mockFs,
+				now: () => nowMs,
+			});
+
+			svc.start();
+			await Bun.sleep(0);
+			expect(inFlightReads).toBe(1);
+			expect(observedSignal?.aborted).toBe(false);
+
+			let stopSettled = false;
+			const stopPromise = svc.stop().then(() => {
+				stopSettled = true;
+			});
+
+			// Signal must be aborted synchronously on stop()
+			expect(observedSignal?.aborted).toBe(true);
+			await Bun.sleep(0);
+			expect(stopSettled).toBe(false);
+
+			// Test stop() -> start() while cadence is hidden -> setCadence("active") during drain
+			svc.setCadence("hidden");
+			svc.start();
+			svc.setCadence("active");
+			// Prior loop is still draining, so no new timer should be scheduled yet
+			expect(scheduledTimers.length).toBe(0);
+
+			// Unblock prior sample; stopPromise settles, then chained restart runs single tick
+			resolveBlockedRead?.();
+			await stopPromise;
+			expect(stopSettled).toBe(true);
+			await Bun.sleep(0);
+			await Bun.sleep(0);
+
+			// Exactly one 2000ms active timer scheduled, no double timers
+			expect(scheduledTimers.length).toBe(1);
+			expect(scheduledTimers[0]?.delay).toBe(2000);
+
+			await svc.stop();
+		} finally {
+			globalThis.setTimeout = origSetTimeout;
+			globalThis.clearTimeout = origClearTimeout;
 		}
 	});
 });

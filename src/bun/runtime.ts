@@ -27,6 +27,7 @@ import {
 	createTelemetryHandlers,
 	createTelemetrySlice,
 	type TelemetryCadence,
+	type TelemetryFs,
 	type TelemetryService,
 } from "#bun/domains/telemetry/index.ts";
 import {
@@ -88,6 +89,7 @@ export interface BackendRuntimeDeps {
 	updatesEnv?: UpdatesEnvironment;
 	firmwareEnv?: FirmwareDriversEnvironment;
 	overviewEnv?: OverviewEnvironment;
+	telemetryFs?: TelemetryFs;
 	startTelemetry?: boolean;
 	onSettingsUpdated?: (settings: SettingsDto) => void;
 	now?: () => number;
@@ -158,6 +160,7 @@ export class BackendRuntime {
 		updatesEnv?: UpdatesEnvironment;
 		firmwareEnv?: FirmwareDriversEnvironment;
 		overviewEnv?: OverviewEnvironment;
+		telemetryFs?: TelemetryFs;
 		startTelemetryEnabled: boolean;
 		onSettingsUpdated?: (settings: SettingsDto) => void;
 		now: () => number;
@@ -202,6 +205,7 @@ export class BackendRuntime {
 			bus: this.bus,
 			runner: this.runner,
 			getCapabilities: getCaps,
+			fs: init.telemetryFs,
 			now: this.now,
 		});
 		this.updates = createUpdatesSlice({
@@ -290,6 +294,7 @@ export class BackendRuntime {
 			updatesEnv: deps.updatesEnv,
 			firmwareEnv: deps.firmwareEnv,
 			overviewEnv: deps.overviewEnv,
+			telemetryFs: deps.telemetryFs,
 			startTelemetryEnabled: deps.startTelemetry ?? true,
 			onSettingsUpdated: deps.onSettingsUpdated,
 			now: nowFn,
@@ -403,8 +408,8 @@ export class BackendRuntime {
 		if (this.shutdownInProgress) return false;
 		this.shutdownInProgress = true;
 		this.abortedByReopen = false;
-		this.telemetry.stop();
 		this.stopRetentionTimer();
+		await this.telemetry.stop();
 		await this.supervisor.cancelAllOnShutdown();
 
 		if (this.supervisor.hasActiveCommitGuardedJob()) {
@@ -434,6 +439,7 @@ export class BackendRuntime {
 		}
 
 		await this.privilegeSession.lock({ force: true });
+		await this.telemetry.stop();
 		this.bus.flushAll();
 		this.bus.attachSink(null);
 		this.db.close();

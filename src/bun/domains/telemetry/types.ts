@@ -5,8 +5,8 @@ export interface CpuTicksSample {
 }
 
 export interface TelemetryFs {
-	readText(path: string): Promise<string | null>;
-	listDir(path: string): Promise<string[]>;
+	readText(path: string, signal?: AbortSignal): Promise<string | null>;
+	listDir(path: string, signal?: AbortSignal): Promise<string[]>;
 }
 
 export interface SystemdHealthSummary {

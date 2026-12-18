@@ -1,7 +1,8 @@
 import { readdir, readFile } from "node:fs/promises";
 import { join } from "node:path";
-import type { CommandRunner } from "#bun/platform/exec.ts";
+import { type CommandRunner, throwIfAborted } from "#bun/platform/exec.ts";
 import { probeJournalDiskUsage } from "#bun/platform/probes.ts";
+import { AppError } from "#shared/errors.ts";
 import type { FanMetric, ProcessMetric } from "#shared/schemas/telemetry.ts";
 import type {
 	CpuTicksSample,
@@ -22,17 +23,31 @@ const PHYSICAL_DISK_RE = /^(sd[a-z]+|vd[a-z]+|hd[a-z]+|nvme\d+n\d+|mmcblk\d+)$/;
 
 export function createNodeTelemetryFs(): TelemetryFs {
 	return {
-		async readText(path: string): Promise<string | null> {
+		async readText(path: string, signal?: AbortSignal): Promise<string | null> {
+			throwIfAborted(signal);
 			try {
-				return await readFile(path, "utf8");
-			} catch {
+				const text = await readFile(path, { encoding: "utf8", signal });
+				throwIfAborted(signal);
+				return text;
+			} catch (error) {
+				throwIfAborted(signal);
+				if (error instanceof AppError && error.code === "Cancelled") {
+					throw error;
+				}
 				return null;
 			}
 		},
-		async listDir(path: string): Promise<string[]> {
+		async listDir(path: string, signal?: AbortSignal): Promise<string[]> {
+			throwIfAborted(signal);
 			try {
-				return await readdir(path);
-			} catch {
+				const entries = await readdir(path);
+				throwIfAborted(signal);
+				return entries;
+			} catch (error) {
+				throwIfAborted(signal);
+				if (error instanceof AppError && error.code === "Cancelled") {
+					throw error;
+				}
 				return [];
 			}
 		},
@@ -177,28 +192,38 @@ export function parseNetDev(raw: string): {
 	return { rxBytes, txBytes };
 }
 
-export async function readHwmonThermals(fs: TelemetryFs): Promise<{
+export async function readHwmonThermals(
+	fs: TelemetryFs,
+	signal?: AbortSignal,
+): Promise<{
 	tempMaxMc: number;
 	tempLimitMc: number | null;
 }> {
-	const hwmons = await fs.listDir("/sys/class/hwmon");
+	throwIfAborted(signal);
+	const hwmons = await fs.listDir("/sys/class/hwmon", signal);
+	throwIfAborted(signal);
 	let maxMc = 0;
 	let matchedCritMc: number | null = null;
 
 	for (const hw of hwmons) {
+		throwIfAborted(signal);
 		const dir = join("/sys/class/hwmon", hw);
-		const files = await fs.listDir(dir);
+		const files = await fs.listDir(dir, signal);
+		throwIfAborted(signal);
 		const inputs = files.filter((f) => /^temp\d+_input$/.test(f));
 
 		for (const inputFile of inputs) {
+			throwIfAborted(signal);
 			const prefix = inputFile.replace("_input", "");
-			const rawVal = await fs.readText(join(dir, inputFile));
+			const rawVal = await fs.readText(join(dir, inputFile), signal);
+			throwIfAborted(signal);
 			if (!rawVal) continue;
 			const mc = Number(rawVal.trim());
 			if (!Number.isFinite(mc)) continue;
 
-			const critRaw = await fs.readText(join(dir, `${prefix}_crit`));
-			const maxRaw = await fs.readText(join(dir, `${prefix}_max`));
+			const critRaw = await fs.readText(join(dir, `${prefix}_crit`), signal);
+			const maxRaw = await fs.readText(join(dir, `${prefix}_max`), signal);
+			throwIfAborted(signal);
 			const critMc = critRaw ? Number(critRaw.trim()) : null;
 			const limitMc =
 				critMc && Number.isFinite(critMc) && critMc > 0
@@ -221,30 +246,41 @@ export async function readHwmonThermals(fs: TelemetryFs): Promise<{
 	return { tempMaxMc: maxMc, tempLimitMc: matchedCritMc };
 }
 
-export async function readHwmonFans(fs: TelemetryFs): Promise<{
+export async function readHwmonFans(
+	fs: TelemetryFs,
+	signal?: AbortSignal,
+): Promise<{
 	fans: FanMetric[];
 	fanMaxRpm: number | null;
 }> {
-	const hwmons = await fs.listDir("/sys/class/hwmon");
+	throwIfAborted(signal);
+	const hwmons = await fs.listDir("/sys/class/hwmon", signal);
+	throwIfAborted(signal);
 	const fans: FanMetric[] = [];
 	let maxRpm = -1;
 
 	for (const hw of hwmons) {
+		throwIfAborted(signal);
 		const dir = join("/sys/class/hwmon", hw);
-		const files = await fs.listDir(dir);
+		const files = await fs.listDir(dir, signal);
+		throwIfAborted(signal);
 		const inputs = files.filter((f) => /^fan\d+_input$/.test(f));
 		const nameRaw =
-			inputs.length > 0 ? await fs.readText(join(dir, "name")) : null;
+			inputs.length > 0 ? await fs.readText(join(dir, "name"), signal) : null;
+		throwIfAborted(signal);
 		const chipName = nameRaw?.trim() || hw;
 
 		for (const inputFile of inputs) {
+			throwIfAborted(signal);
 			const prefix = inputFile.replace("_input", "");
-			const rawVal = await fs.readText(join(dir, inputFile));
+			const rawVal = await fs.readText(join(dir, inputFile), signal);
+			throwIfAborted(signal);
 			if (!rawVal) continue;
 			const rpm = Number(rawVal.trim());
 			if (!Number.isFinite(rpm) || rpm < 0 || rpm > 50_000) continue;
 
-			const labelRaw = await fs.readText(join(dir, `${prefix}_label`));
+			const labelRaw = await fs.readText(join(dir, `${prefix}_label`), signal);
+			throwIfAborted(signal);
 			const label = labelRaw?.trim() || `${chipName} ${prefix}`;
 			fans.push({ label, rpm: Math.round(rpm) });
 			if (rpm > maxRpm) maxRpm = Math.round(rpm);
@@ -268,8 +304,11 @@ export async function readTopProcesses(
 	limit = 15,
 	totalCpuJiffies = 0,
 	jiffiesState?: ProcessJiffiesState,
+	signal?: AbortSignal,
 ): Promise<ProcessMetric[]> {
-	const entries = await fs.listDir("/proc");
+	throwIfAborted(signal);
+	const entries = await fs.listDir("/proc", signal);
+	throwIfAborted(signal);
 	const procs: Array<ProcessMetric & { jiffies: number; key: string }> = [];
 	const pageSize = 4096;
 	const nextProcMap = new Map<string, number>();
@@ -282,13 +321,15 @@ export async function readTopProcesses(
 			: 0;
 
 	for (const entry of entries) {
+		throwIfAborted(signal);
 		if (!/^\d+$/.test(entry)) continue;
 		const pid = Number(entry);
 		const [statRaw, statmRaw, commRaw] = await Promise.all([
-			fs.readText(`/proc/${entry}/stat`),
-			fs.readText(`/proc/${entry}/statm`),
-			fs.readText(`/proc/${entry}/comm`),
+			fs.readText(`/proc/${entry}/stat`, signal),
+			fs.readText(`/proc/${entry}/statm`, signal),
+			fs.readText(`/proc/${entry}/comm`, signal),
 		]);
+		throwIfAborted(signal);
 		if (!statRaw || !statmRaw) continue;
 		const rparen = statRaw.lastIndexOf(")");
 		if (rparen === -1) continue;
@@ -332,6 +373,7 @@ export async function readTopProcesses(
 		});
 	}
 
+	throwIfAborted(signal);
 	if (jiffiesState) {
 		jiffiesState.prevTotalCpuJiffies = totalCpuJiffies;
 		jiffiesState.prevProcJiffies = nextProcMap;
@@ -355,7 +397,9 @@ export async function collectSystemdHealth(
 	runner: CommandRunner,
 	hasSystemd: boolean,
 	hasJournalctl: boolean,
+	signal?: AbortSignal,
 ): Promise<SystemdHealthSummary> {
+	throwIfAborted(signal);
 	if (!hasSystemd) {
 		return {
 			failedUnits: [],
@@ -369,8 +413,9 @@ export async function collectSystemdHealth(
 	const failedUnits: string[] = [];
 	const failedRes = await runner.run(
 		["systemctl", "--failed", "--output=json", "--no-pager"],
-		{ timeoutMs: 2500 },
+		{ timeoutMs: 2500, signal },
 	);
+	throwIfAborted(signal, failedRes.cancelled);
 	if (failedRes.exitCode === 0) {
 		try {
 			const parsed = JSON.parse(failedRes.stdout || "[]") as Array<{
@@ -390,7 +435,9 @@ export async function collectSystemdHealth(
 
 	const analyzeRes = await runner.run(["systemd-analyze", "time"], {
 		timeoutMs: 2500,
+		signal,
 	});
+	throwIfAborted(signal, analyzeRes.cancelled);
 	if (analyzeRes.exitCode === 0) {
 		bootState = "ready";
 		const match = analyzeRes.stdout.match(/=\s*([\d.]+)(ms|s|min)/);
@@ -407,8 +454,10 @@ export async function collectSystemdHealth(
 			["systemd-analyze", "blame", "--no-pager"],
 			{
 				timeoutMs: 2500,
+				signal,
 			},
 		);
+		throwIfAborted(signal, blameRes.cancelled);
 		if (blameRes.exitCode === 0) {
 			for (const line of blameRes.stdout.split("\n").slice(0, 10)) {
 				const bm = line.trim().match(/^([\d.]+)(ms|s)\s+(\S+)$/);
@@ -429,7 +478,9 @@ export async function collectSystemdHealth(
 
 	const journalUsageBytes = await probeJournalDiskUsage(runner, hasJournalctl, {
 		timeoutMs: 2000,
+		signal,
 	});
+	throwIfAborted(signal);
 
 	return {
 		failedUnits,

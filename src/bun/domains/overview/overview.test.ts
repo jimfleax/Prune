@@ -520,6 +520,50 @@ describe("OverviewService", () => {
 			expect(rec.status).toBe("cancelled");
 			expect(overview.getCachedOverview()).toBeNull();
 		});
+
+		test("startSmartScan forwards ctx.signal to telemetry.getLatestSnapshot and aborts cleanly on cancelJob", async () => {
+			const caps = createCaps();
+			let receivedSignal: AbortSignal | undefined;
+			let telemetryStartedResolve: (() => void) | undefined;
+			const telemetryStarted = new Promise<void>((resolve) => {
+				telemetryStartedResolve = resolve;
+			});
+
+			const { overview } = buildUnitOverview({
+				caps,
+				ports: {
+					telemetry: {
+						getLatestSnapshot: async (_refresh, signal) => {
+							receivedSignal = signal;
+							telemetryStartedResolve?.();
+							return await new Promise((_resolve, reject) => {
+								if (signal?.aborted) {
+									reject(new Error("aborted"));
+									return;
+								}
+								signal?.addEventListener(
+									"abort",
+									() => reject(new Error("aborted")),
+									{ once: true },
+								);
+							});
+						},
+					},
+				},
+			});
+
+			const job = overview.startSmartScan(caps);
+			await telemetryStarted;
+			expect(receivedSignal).toBeDefined();
+			expect(receivedSignal?.aborted).toBe(false);
+
+			await supervisor.cancelJob(job.jobId);
+			expect(receivedSignal?.aborted).toBe(true);
+
+			const rec = await waitForJobTerminal(db, job.jobId);
+			expect(rec.status).toBe("cancelled");
+			expect(overview.getCachedOverview()).toBeNull();
+		});
 	});
 
 	describe("startOneTapOptimize state machine & progress weights", () => {

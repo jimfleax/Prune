@@ -85,6 +85,7 @@ export interface OverviewCleanerPort {
 export interface OverviewTelemetryPort {
 	getLatestSnapshot(
 		refresh?: boolean,
+		signal?: AbortSignal,
 	): Promise<Pick<TelemetrySnapshot, "failedUnits">>;
 }
 
@@ -402,7 +403,7 @@ export class OverviewService {
 		const [cleanPreview, telemetrySnap, updateSummary, fwReport] =
 			await Promise.all([
 				trackProbe(this.cleaner.runPreviewNow(opts.signal, onProbeProgress)),
-				trackProbe(this.telemetry.getLatestSnapshot(true)),
+				trackProbe(this.telemetry.getLatestSnapshot(true, opts.signal)),
 				trackProbe(
 					this.updates.probeSummary(
 						opts.refreshUpdates,

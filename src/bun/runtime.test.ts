@@ -10,6 +10,7 @@ import {
 	writeFileSync,
 } from "node:fs";
 import { join } from "node:path";
+import type { TelemetryFs } from "#bun/domains/telemetry/index.ts";
 import {
 	EngineEventBus,
 	type EventBusSink,
@@ -1445,6 +1446,122 @@ describe("BackendRuntime (sandboxed)", () => {
 		const completed = await shutdownPromise;
 		expect(completed).toBe(true);
 		expect(runtime.isDeferredShutdownActive).toBe(false);
+		runtime = null;
+	});
+
+	test("shutdown aborts and drains active telemetry before db.close(), including after deferred-shutdown reopen and onWindowShown->onWindowHidden", async () => {
+		const { runner } = createMockRunner();
+		let dbClosed = false;
+		let postCloseRecordCalls = 0;
+		let readCount = 0;
+		let releaseFirstRead: (() => void) | undefined;
+		let releaseSecondRead: (() => void) | undefined;
+		let firstReadStartedResolve: (() => void) | undefined;
+		const firstReadStarted = new Promise<void>((resolve) => {
+			firstReadStartedResolve = resolve;
+		});
+		let secondReadStartedResolve: (() => void) | undefined;
+		const secondReadStarted = new Promise<void>((resolve) => {
+			secondReadStartedResolve = resolve;
+		});
+
+		const telemetryFs: TelemetryFs = {
+			listDir: async () => [],
+			readText: async (path, signal) => {
+				if (path === "/proc/stat") {
+					readCount += 1;
+					const idx = readCount;
+					if (idx === 1) {
+						firstReadStartedResolve?.();
+						await new Promise<void>((resolve) => {
+							releaseFirstRead = resolve;
+						});
+					} else if (idx === 2) {
+						secondReadStartedResolve?.();
+						await new Promise<void>((resolve) => {
+							releaseSecondRead = resolve;
+						});
+					}
+					if (signal?.aborted) {
+						throw new AppError("Cancelled", "aborted");
+					}
+					return "cpu 100 0 100 800 0 0 0 0\n";
+				}
+				return null;
+			},
+		};
+
+		const db = new PruneDatabase(join(sandboxDir, "prune.db"));
+		const origClose = db.close.bind(db);
+		const origRecord = db.recordTelemetrySample.bind(db);
+		db.close = () => {
+			dbClosed = true;
+			origClose();
+		};
+		db.recordTelemetrySample = (snap) => {
+			if (dbClosed) {
+				postCloseRecordCalls += 1;
+			}
+			origRecord(snap);
+		};
+
+		runtime = await BackendRuntime.create({
+			db,
+			dataDir: join(sandboxDir, "data"),
+			runner,
+			probeCapabilities: async () => createBaseCapabilities(),
+			telemetryFs,
+			startTelemetry: true,
+		});
+
+		await firstReadStarted;
+
+		// Commit-guarded job active during shutdown -> deferred
+		let releaseCommit!: () => void;
+		const commitGate = new Promise<void>((resolve) => {
+			releaseCommit = resolve;
+		});
+		runtime.supervisor.submit({
+			domain: "updates",
+			kind: "pkg_upgrade",
+			lane: "mutation",
+			run: async (ctx) => {
+				ctx.setPhase("committing", "commit-guarded");
+				await commitGate;
+			},
+		});
+		await Bun.sleep(20);
+
+		const firstShutdown = runtime.shutdown();
+		await Bun.sleep(10);
+		// shutdown() must await telemetry.stop() before entering deferred commit wait
+		expect(runtime.isDeferredShutdownActive).toBe(false);
+
+		// Unblock first telemetry read (which was aborted on shutdown)
+		releaseFirstRead?.();
+		await Bun.sleep(10);
+		expect(runtime.isDeferredShutdownActive).toBe(true);
+
+		// Reopen mid-commit restarts telemetry, then hide before commit finishes
+		runtime.onWindowShown(createNoopSink());
+		await secondReadStarted;
+		runtime.onWindowHidden();
+
+		// Finish commit; shutdown must still drain the second telemetry sample before db.close()
+		releaseCommit();
+		let shutdownDone = false;
+		const tracked = firstShutdown.then((res) => {
+			shutdownDone = true;
+			return res;
+		});
+		await Bun.sleep(20);
+		expect(shutdownDone).toBe(false);
+		expect(dbClosed).toBe(false);
+
+		releaseSecondRead?.();
+		expect(await tracked).toBe(true);
+		expect(dbClosed).toBe(true);
+		expect(postCloseRecordCalls).toBe(0);
 		runtime = null;
 	});
 });
