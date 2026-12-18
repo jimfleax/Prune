@@ -525,7 +525,7 @@ export class PrivilegeSessionManager {
 		}
 
 		const isUnlocked = this.activeHandle !== null;
-		const inUse = Boolean(this.activeWaiter || this.inTaskLease);
+		const inUse = isUnlocked && Boolean(this.activeWaiter || this.inTaskLease);
 		const remainingMs =
 			isUnlocked && !inUse && this.idleDeadlineMono !== null
 				? Math.max(0, Math.round(this.idleDeadlineMono - performance.now()))
@@ -534,7 +534,7 @@ export class PrivilegeSessionManager {
 		return {
 			state: isUnlocked ? "unlocked" : "locked",
 			scope: this.activeScope,
-			expiresAt: inUse ? null : this.expiresAt,
+			expiresAt: isUnlocked && !inUse ? this.expiresAt : null,
 			remainingMs,
 			helperInstalled: true,
 			helperPath: this.helperPath,
@@ -642,16 +642,7 @@ export class PrivilegeSessionManager {
 				return await fn();
 			} finally {
 				this.inTaskLease = false;
-				if (
-					scope === "firmware" ||
-					this.leaseTimeoutSetting === "after-task" ||
-					this.deferredLockPending
-				) {
-					this.deferredLockPending = false;
-					await this.lockInternal({ force: true });
-				} else {
-					this.scheduleIdleLock();
-				}
+				await this.finalizeLease(scope);
 			}
 		});
 	}
@@ -825,16 +816,7 @@ export class PrivilegeSessionManager {
 			});
 		} finally {
 			if (!this.inTaskLease) {
-				if (
-					scope === "firmware" ||
-					this.leaseTimeoutSetting === "after-task" ||
-					this.deferredLockPending
-				) {
-					this.deferredLockPending = false;
-					await this.lockInternal({ force: true });
-				} else {
-					this.scheduleIdleLock();
-				}
+				await this.finalizeLease(scope);
 			}
 		}
 
@@ -867,13 +849,7 @@ export class PrivilegeSessionManager {
 				"Cannot lock privilege session while a critical commit is in progress",
 			);
 		}
-		this.clearIdleTimer();
-		const handle = this.activeHandle;
-		this.activeHandle = null;
-		this.activeScope = null;
-		this.expiresAt = null;
-		this.idleDeadlineMono = null;
-		this.commitGuardedActive = false;
+		const handle = this.resetSessionState();
 
 		if (handle) {
 			try {
@@ -1057,11 +1033,7 @@ export class PrivilegeSessionManager {
 					if (aborted || this.activeHandle !== handle) return;
 
 					const waiter = this.activeWaiter;
-					this.activeHandle = null;
-					this.activeScope = null;
-					this.expiresAt = null;
-					this.idleDeadlineMono = null;
-					this.commitGuardedActive = false;
+					this.resetSessionState();
 					this.bus.publishPrivilegeState(this.getStatus());
 
 					if (waiter) {
@@ -1088,8 +1060,39 @@ export class PrivilegeSessionManager {
 		}
 	}
 
+	private resetSessionState(): HelperProcessHandle | null {
+		this.clearIdleTimer();
+		const handle = this.activeHandle;
+		this.activeHandle = null;
+		this.activeScope = null;
+		this.expiresAt = null;
+		this.idleDeadlineMono = null;
+		this.commitGuardedActive = false;
+		return handle;
+	}
+
+	private async finalizeLease(scope: HelperScope): Promise<void> {
+		if (
+			scope === "firmware" ||
+			this.leaseTimeoutSetting === "after-task" ||
+			this.deferredLockPending ||
+			this.activeHandle === null
+		) {
+			this.deferredLockPending = false;
+			await this.lockInternal({ force: true });
+		} else {
+			this.scheduleIdleLock();
+		}
+	}
+
 	private scheduleIdleLock(): void {
 		this.clearIdleTimer();
+		if (this.activeHandle === null) {
+			this.expiresAt = null;
+			this.idleDeadlineMono = null;
+			this.bus.publishPrivilegeState(this.getStatus());
+			return;
+		}
 		const ttl = Object.hasOwn(LEASE_MS, this.leaseTimeoutSetting)
 			? (LEASE_MS[this.leaseTimeoutSetting] ?? LEASE_MS["10m"])
 			: LEASE_MS["10m"];
@@ -1103,7 +1106,8 @@ export class PrivilegeSessionManager {
 		this.idleDeadlineMono = performance.now() + ttl;
 		this.bus.publishPrivilegeState(this.getStatus());
 		this.idleTimer = setTimeout(() => {
-			if (this.commitGuardedActive || this.activeWaiter) {
+			this.idleTimer = undefined;
+			if (this.commitGuardedActive || this.activeWaiter || this.inTaskLease) {
 				this.deferredLockPending = true;
 				return;
 			}
@@ -1111,6 +1115,7 @@ export class PrivilegeSessionManager {
 				// Ignore CommitGuarded rejection if race occurred right at timer boundary.
 			});
 		}, ttl);
+		this.idleTimer.unref?.();
 	}
 
 	private clearIdleTimer(): void {
