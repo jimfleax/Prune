@@ -8,14 +8,13 @@
 import NumberFlow, { type NumberFlowProps } from "@number-flow/react";
 import * as AccordionPrimitive from "@radix-ui/react-accordion";
 import * as CheckboxPrimitive from "@radix-ui/react-checkbox";
-import * as DialogPrimitive from "@radix-ui/react-dialog";
 import * as RadioGroupPrimitive from "@radix-ui/react-radio-group";
 import * as ScrollAreaPrimitive from "@radix-ui/react-scroll-area";
 import * as SeparatorPrimitive from "@radix-ui/react-separator";
 import * as SwitchPrimitive from "@radix-ui/react-switch";
 import * as TabsPrimitive from "@radix-ui/react-tabs";
 import * as TooltipPrimitive from "@radix-ui/react-tooltip";
-import { Check, ChevronDown, Copy, Terminal, X } from "lucide-react";
+import { Check, ChevronDown, Copy, Terminal } from "lucide-react";
 import { LayoutGroup, motion } from "motion/react";
 import type React from "react";
 import {
@@ -28,6 +27,14 @@ import {
 	useState,
 } from "react";
 import type { SettingsDto } from "#shared/schemas/system.ts";
+import {
+	Dialog,
+	DialogContent,
+	DialogDescription,
+	DialogFooter,
+	DialogHeader,
+	DialogTitle,
+} from "@/components/ui/dialog";
 import { useContextMenu } from "../ContextMenu";
 import { cn } from "../format";
 
@@ -1048,56 +1055,79 @@ export function ModalSheet({
 	onOpenChange,
 	title,
 	description,
+	icon,
+	tone = "default",
+	busy = false,
+	role = "dialog",
 	children,
 	footer,
 	maxWidthClass = "max-w-xl",
+	className,
 }: {
 	open: boolean;
 	onOpenChange: (open: boolean) => void;
 	title: string;
 	description?: string;
+	icon?: React.ReactNode;
+	tone?: "default" | "warn" | "danger";
+	busy?: boolean;
+	role?: "dialog" | "alertdialog";
 	children: React.ReactNode;
 	footer?: React.ReactNode;
 	maxWidthClass?: string;
+	className?: string;
 }) {
 	return (
-		<DialogPrimitive.Root open={open} onOpenChange={onOpenChange}>
-			<DialogPrimitive.Portal>
-				<DialogPrimitive.Overlay className="prune-window-overlay fixed inset-0 z-[var(--z-modal)] bg-[var(--surface-overlay)]" />
-				<div className="pointer-events-none fixed inset-0 z-[var(--z-modal)] flex items-center justify-center p-4">
-					<DialogPrimitive.Content
-						className={cn(
-							"pointer-events-auto w-[94vw] rounded-[var(--radius-sheet)] border border-[var(--border-default)] bg-[var(--surface-panel)] p-5 [box-shadow:var(--shadow-overlay)] focus-visible:outline-2 focus-visible:outline-[var(--border-focus)]",
-							maxWidthClass,
+		<Dialog
+			open={open}
+			onOpenChange={(nextOpen) => {
+				if (busy && !nextOpen) return;
+				onOpenChange(nextOpen);
+			}}
+		>
+			<DialogContent
+				role={role}
+				preventClose={busy}
+				{...(!description ? { "aria-describedby": undefined } : {})}
+				className={cn("gap-0 p-0 overflow-hidden", maxWidthClass, className)}
+			>
+				<DialogHeader className="px-5 pt-5 pb-3 pr-11">
+					<div className="flex items-center gap-2">
+						{icon && (
+							<span
+								aria-hidden="true"
+								className={cn(
+									"inline-flex h-4 w-4 shrink-0 items-center justify-center [&>svg]:h-4 [&>svg]:w-4",
+									tone === "warn" && "text-[var(--signal-warn)]",
+									tone === "danger" && "text-[var(--signal-danger)]",
+									tone === "default" && "text-[var(--accent-prune)]",
+								)}
+							>
+								{icon}
+							</span>
 						)}
-					>
-						<div className="flex items-start justify-between gap-3">
-							<div>
-								<DialogPrimitive.Title className="text-sm font-semibold text-[var(--ink-primary)]">
-									{title}
-								</DialogPrimitive.Title>
-								{description ? (
-									<DialogPrimitive.Description className="mt-1 text-xs text-[var(--ink-muted)] select-text">
-										{description}
-									</DialogPrimitive.Description>
-								) : null}
-							</div>
-							<DialogPrimitive.Close className="cursor-pointer rounded-[var(--radius-control)] p-1 text-[var(--ink-muted)] hover:bg-[var(--surface-hover)] hover:text-[var(--ink-primary)]">
-								<X className="h-4 w-4" />
-							</DialogPrimitive.Close>
-						</div>
-						<div className="mt-4 max-h-[65vh] overflow-y-auto pr-1">
-							{children}
-						</div>
-						{footer ? (
-							<div className="mt-4 flex items-center justify-end gap-2 border-t border-[var(--border-subtle)] pt-3">
-								{footer}
-							</div>
-						) : null}
-					</DialogPrimitive.Content>
+						<DialogTitle
+							className={cn(tone === "danger" && "text-[var(--signal-danger)]")}
+						>
+							{title}
+						</DialogTitle>
+					</div>
+					{description ? (
+						<DialogDescription>{description}</DialogDescription>
+					) : null}
+				</DialogHeader>
+				<div className="prune-context-menu-scroll max-h-[65vh] overflow-y-auto px-5 py-1">
+					{children}
 				</div>
-			</DialogPrimitive.Portal>
-		</DialogPrimitive.Root>
+				{footer ? (
+					<DialogFooter className="mt-4 border-t border-[var(--border-subtle)] px-5 py-3.5">
+						{footer}
+					</DialogFooter>
+				) : (
+					<div className="h-4" aria-hidden="true" />
+				)}
+			</DialogContent>
+		</Dialog>
 	);
 }
 

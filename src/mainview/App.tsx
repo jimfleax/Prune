@@ -4,7 +4,7 @@
  * @architecture Top-level UI orchestrator in `src/mainview/` connecting `createShellStore`, `AppShell`, `ContextMenuProvider`, and all feature panels.
  * @agent_note Preserves `MotionConfig` reduced-motion mapping and startup smart-scan triggers; do not bypass `PermissionGate` or `BootScreen`.
  */
-import { MotionConfig } from "motion/react";
+import { LayoutGroup, MotionConfig } from "motion/react";
 import {
 	useCallback,
 	useEffect,
@@ -216,97 +216,100 @@ function App() {
 		<MotionConfig reducedMotion={mapReducedMotion(initialReducedMotion)}>
 			<AppShellContext.Provider value={contextValue}>
 				<ContextMenuProvider getGlobalEntries={getGlobalEntries}>
-					{!bootComplete ? (
-						<BootScreen
-							capabilities={state.capabilities}
-							isMaximized={state.isMaximized}
-							onMaximizedChange={store.setMaximized}
-							onBootComplete={() => setBootComplete(true)}
-							onOpenAbout={() => setAboutOpen(true)}
-						/>
-					) : permissionGateState !== "ready" ? (
-						<PermissionGate
-							gateState={permissionGateState}
-							capabilities={state.capabilities}
-							installingHelper={state.installingHelper}
-							isMaximized={state.isMaximized}
-							alerts={state.alerts}
-							onMaximizedChange={store.setMaximized}
-							onEnablePermissions={() => void store.installPrivilegedHelper()}
-							onRefreshCapabilities={() => void store.refreshCapabilities()}
-							onOpenAbout={() => setAboutOpen(true)}
-						/>
-					) : (
-						<>
-							<AppShell onOpenAbout={() => setAboutOpen(true)}>
-								{state.activeTab === "overview" && <OverviewPanel />}
-								{state.activeTab === "storage" && <StoragePanel />}
-								{state.activeTab === "cleaner" && <CleanerPanel />}
-								{state.activeTab === "telemetry" && <TelemetryPanel />}
-								{state.activeTab === "updates" && <UpdatesPanel />}
-								{state.activeTab === "firmware-drivers" && (
-									<FirmwareDriversPanel />
-								)}
-								{state.activeTab === "trash-history" && <TrashHistoryPanel />}
-								{state.activeTab === "settings" && <SettingsPanel />}
-							</AppShell>
-
-							<CommandPalette
-								open={state.paletteOpen}
-								onOpenChange={store.setPaletteOpen}
-								onSelectTab={store.navigate}
-								onRunSmartScan={() => void store.runSmartScan()}
-								onToggleInspector={store.toggleInspector}
-								onToggleJobDrawer={store.toggleJobDrawer}
-								onLockPrivilege={() => void store.lockPrivilege()}
-								onRefreshCapabilities={() => void store.refreshCapabilities()}
-								onOpenHelperSetup={store.openHelperSetup}
-								canLockPrivilege={canLock}
-								canInstallHelper={canInstallHelper}
+					<LayoutGroup id="prune-startup">
+						{!bootComplete ? (
+							<BootScreen
+								capabilities={state.capabilities}
+								isMaximized={state.isMaximized}
+								onMaximizedChange={store.setMaximized}
+								onBootComplete={() => setBootComplete(true)}
+								onOpenAbout={() => setAboutOpen(true)}
 							/>
+						) : permissionGateState !== "ready" ? (
+							<PermissionGate
+								gateState={permissionGateState}
+								capabilities={state.capabilities}
+								installingHelper={state.installingHelper}
+								isMaximized={state.isMaximized}
+								alerts={state.alerts}
+								onMaximizedChange={store.setMaximized}
+								onEnablePermissions={() => void store.installPrivilegedHelper()}
+								onRefreshCapabilities={() => void store.refreshCapabilities()}
+								onOpenAbout={() => setAboutOpen(true)}
+							/>
+						) : (
+							<>
+								<AppShell onOpenAbout={() => setAboutOpen(true)}>
+									{state.activeTab === "overview" && <OverviewPanel />}
+									{state.activeTab === "storage" && <StoragePanel />}
+									{state.activeTab === "cleaner" && <CleanerPanel />}
+									{state.activeTab === "telemetry" && <TelemetryPanel />}
+									{state.activeTab === "updates" && <UpdatesPanel />}
+									{state.activeTab === "firmware-drivers" && (
+										<FirmwareDriversPanel />
+									)}
+									{state.activeTab === "trash-history" && <TrashHistoryPanel />}
+									{state.activeTab === "settings" && <SettingsPanel />}
+								</AppShell>
 
-							<ModalSheet
-								open={state.helperSetupOpen}
-								onOpenChange={store.setHelperSetupOpen}
-								title={
-									state.capabilities?.hasHelperInstalled
-										? "Update Admin Permissions"
-										: "Allow Admin Permissions"
-								}
-								description="Prune needs your permission to run system cleanup and updates safely."
-								maxWidthClass="max-w-md"
-								footer={
-									<>
-										<Button
-											variant="secondary"
-											disabled={state.installingHelper}
-											onClick={() => store.setHelperSetupOpen(false)}
-										>
-											Cancel
-										</Button>
-										<Button
-											variant="primary"
-											disabled={
-												state.installingHelper ||
-												Boolean(state.capabilities?.isImmutableOs)
-											}
-											onClick={() => void store.installPrivilegedHelper()}
-										>
-											{state.installingHelper
-												? "Waiting for Password..."
-												: state.capabilities?.hasHelperInstalled
-													? "Update Permissions"
-													: "Allow Admin Permissions"}
-										</Button>
-									</>
-								}
-							>
-								<PermissionPromptBody
-									isUpdate={Boolean(state.capabilities?.hasHelperInstalled)}
+								<CommandPalette
+									open={state.paletteOpen}
+									onOpenChange={store.setPaletteOpen}
+									onSelectTab={store.navigate}
+									onRunSmartScan={() => void store.runSmartScan()}
+									onToggleInspector={store.toggleInspector}
+									onToggleJobDrawer={store.toggleJobDrawer}
+									onLockPrivilege={() => void store.lockPrivilege()}
+									onRefreshCapabilities={() => void store.refreshCapabilities()}
+									onOpenHelperSetup={store.openHelperSetup}
+									canLockPrivilege={canLock}
+									canInstallHelper={canInstallHelper}
 								/>
-							</ModalSheet>
-						</>
-					)}
+
+								<ModalSheet
+									open={state.helperSetupOpen}
+									onOpenChange={store.setHelperSetupOpen}
+									busy={state.installingHelper}
+									title={
+										state.capabilities?.hasHelperInstalled
+											? "Update Admin Permissions"
+											: "Allow Admin Permissions"
+									}
+									description="Prune needs your permission to run system cleanup and updates safely."
+									maxWidthClass="max-w-md"
+									footer={
+										<>
+											<Button
+												variant="secondary"
+												disabled={state.installingHelper}
+												onClick={() => store.setHelperSetupOpen(false)}
+											>
+												Cancel
+											</Button>
+											<Button
+												variant="primary"
+												disabled={
+													state.installingHelper ||
+													Boolean(state.capabilities?.isImmutableOs)
+												}
+												onClick={() => void store.installPrivilegedHelper()}
+											>
+												{state.installingHelper
+													? "Waiting for Password..."
+													: state.capabilities?.hasHelperInstalled
+														? "Update Permissions"
+														: "Allow Admin Permissions"}
+											</Button>
+										</>
+									}
+								>
+									<PermissionPromptBody
+										isUpdate={Boolean(state.capabilities?.hasHelperInstalled)}
+									/>
+								</ModalSheet>
+							</>
+						)}
+					</LayoutGroup>
 					<AboutModal
 						open={aboutOpen}
 						onOpenChange={setAboutOpen}

@@ -412,6 +412,9 @@ export function FirmwareDriversPanel() {
 				onOpenChange={(open) => {
 					if (!open) setSelectedFw(null);
 				}}
+				busy={applying}
+				maxWidthClass="max-w-lg"
+				icon={<ShieldCheck />}
 				title={`Install Firmware Update: ${selectedFw?.deviceName ?? ""}`}
 				description="Requires AC power and your password. Once installation starts, do not turn off your computer and wait for it to finish."
 				footer={

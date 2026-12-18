@@ -51,7 +51,7 @@ function CommandDialog({
 			<DialogContent
 				showCloseButton={false}
 				className={cn(
-					"top-[16vh] translate-y-0 w-[92vw] max-w-[560px] overflow-hidden rounded-[14px] border border-[var(--border-default)] bg-[var(--surface-panel)] p-0 [box-shadow:var(--shadow-overlay)]",
+					"mt-[14vh] w-[92vw] max-w-[560px] self-start overflow-hidden rounded-[var(--radius-sheet)] border border-[var(--border-default)] bg-[var(--surface-panel)] p-0 [box-shadow:var(--shadow-overlay)]",
 					contentClassName,
 				)}
 			>

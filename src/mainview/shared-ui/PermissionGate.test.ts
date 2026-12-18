@@ -7,7 +7,12 @@
 
 import { describe, expect, test } from "bun:test";
 import type { SystemCapabilities } from "#shared/schemas/system.ts";
-import { resolvePermissionGateState } from "./PermissionGate";
+import {
+	PERMISSION_MARK_SCALE,
+	PERMISSION_MARK_SIZE_PX,
+	resolvePermissionGateState,
+} from "./PermissionGate";
+import { PRUNE_MARK_SIZE_PX } from "./PruneMark";
 
 function makeCapabilities(
 	overrides: Partial<SystemCapabilities> = {},
@@ -58,5 +63,16 @@ describe("resolvePermissionGateState", () => {
 				makeCapabilities({ isImmutableOs: true, hasHelperInstalled: false }),
 			),
 		).toBe("ready");
+	});
+});
+
+describe("PermissionGate emblem scaling", () => {
+	test("scales the boot-formed Prune mark slightly smaller for the permission screen", () => {
+		expect(PERMISSION_MARK_SCALE).toBeGreaterThan(0);
+		expect(PERMISSION_MARK_SCALE).toBeLessThan(1);
+		expect(PERMISSION_MARK_SIZE_PX).toBe(
+			Math.round(PRUNE_MARK_SIZE_PX * PERMISSION_MARK_SCALE),
+		);
+		expect(PERMISSION_MARK_SIZE_PX).toBeLessThan(PRUNE_MARK_SIZE_PX);
 	});
 });

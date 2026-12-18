@@ -1120,22 +1120,22 @@ export function StoragePanel() {
 				title="Skipped & External Drives"
 				description="System virtual folders, network drives, Snap packages, and FUSE drives are skipped during automatic scans so scans stay fast and accurate."
 			>
-				<div className="space-y-2">
-					{(shell.capabilities?.excludedMounts ?? []).length === 0 ? (
-						<p className="text-xs text-[var(--ink-muted)]">
-							No skipped drives found.
-						</p>
-					) : (
-						(shell.capabilities?.excludedMounts ?? []).map((m) => (
+				{(shell.capabilities?.excludedMounts ?? []).length === 0 ? (
+					<p className="text-xs text-[var(--ink-muted)]">
+						No skipped drives found.
+					</p>
+				) : (
+					<div className="divide-y divide-[var(--border-subtle)] rounded-[var(--radius-card)] border border-[var(--border-subtle)] bg-[var(--surface-recessed)]">
+						{(shell.capabilities?.excludedMounts ?? []).map((m) => (
 							<div
 								key={`${m.mountPoint}-${m.fsType}`}
-								className="prune-row flex items-center justify-between gap-2 rounded-[var(--radius-control)] border border-[var(--border-subtle)] bg-[var(--surface-recessed)] p-2.5 text-xs"
+								className="prune-row flex items-center justify-between gap-3 px-3 py-2.5 text-xs"
 							>
 								<div className="min-w-0 select-text">
 									<div className="font-mono font-medium text-[var(--ink-primary)]">
 										{m.mountPoint}
 									</div>
-									<div className="flex flex-wrap items-center gap-x-2.5 gap-y-0.5 text-xs text-[var(--ink-muted)]">
+									<div className="mt-0.5 flex flex-wrap items-center gap-x-2.5 gap-y-0.5 text-xs text-[var(--ink-muted)]">
 										<span>{m.fsType}</span>
 										<span>
 											{m.classification === "manual-fuse"
@@ -1158,9 +1158,9 @@ export function StoragePanel() {
 									</Button>
 								)}
 							</div>
-						))
-					)}
-				</div>
+						))}
+					</div>
+				)}
 			</ModalSheet>
 
 			{/* Btrfs Subvolume Inspector Modal */}
@@ -1179,11 +1179,11 @@ export function StoragePanel() {
 						No Btrfs subvolumes found.
 					</p>
 				) : (
-					<div className="space-y-1.5">
+					<div className="divide-y divide-[var(--border-subtle)] rounded-[var(--radius-card)] border border-[var(--border-subtle)] bg-[var(--surface-recessed)]">
 						{subvolumes.map((sv) => (
 							<div
 								key={sv.id}
-								className="prune-row flex items-center justify-between rounded-[var(--radius-control)] border border-[var(--border-subtle)] bg-[var(--surface-recessed)] px-3 py-1.5 text-xs"
+								className="prune-row flex items-center justify-between gap-3 px-3 py-2 text-xs"
 							>
 								<div className="font-mono text-[var(--ink-primary)] select-text">
 									ID {sv.id}: {sv.path}
@@ -1203,6 +1203,10 @@ export function StoragePanel() {
 				onOpenChange={(open) => {
 					if (!open) setExdevConfirm(null);
 				}}
+				busy={staging}
+				tone="warn"
+				icon={<AlertTriangle />}
+				maxWidthClass="max-w-md"
 				title="Confirm Moving Large Files Across Drives"
 				description="These items are on a different drive or partition than Prune Trash, so they will be safely copied to Trash before removing the originals."
 				footer={

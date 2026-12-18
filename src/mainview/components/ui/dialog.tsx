@@ -1,8 +1,8 @@
 /**
  * @file dialog.tsx
- * @description Radix UI modal dialog primitives styled with Prune's surface, border, and z-index tokens.
- * @architecture UI primitive layer in `src/mainview/components/ui/` used by `CommandDialog` and modal sheets.
- * @agent_note Uses `--z-modal` and `--surface-overlay` CSS variables; keep `DialogTitle` accessible.
+ * @description Radix UI modal dialog primitives styled with Prune's surface, border, radius, and z-index tokens.
+ * @architecture UI primitive layer in `src/mainview/components/ui/` used by `CommandDialog`, `ModalSheet`, and feature dialogs.
+ * @agent_note Uses `--z-modal` and `--surface-overlay` CSS variables; keep `DialogTitle` accessible and preserve focus-visible rings.
  */
 import * as DialogPrimitive from "@radix-ui/react-dialog";
 import { X } from "lucide-react";
@@ -11,7 +11,11 @@ import { cn } from "@/shared-ui/format";
 
 const Dialog = DialogPrimitive.Root;
 
+const DialogTrigger = DialogPrimitive.Trigger;
+
 const DialogPortal = DialogPrimitive.Portal;
+
+const DialogClose = DialogPrimitive.Close;
 
 const DialogOverlay = React.forwardRef<
 	React.ElementRef<typeof DialogPrimitive.Overlay>,
@@ -20,7 +24,7 @@ const DialogOverlay = React.forwardRef<
 	<DialogPrimitive.Overlay
 		ref={ref}
 		className={cn(
-			"prune-window-overlay fixed inset-0 z-[var(--z-modal)] bg-[var(--surface-overlay)]",
+			"prune-window-overlay fixed inset-0 z-[var(--z-modal)] bg-[var(--surface-overlay)] transition-opacity duration-150 motion-reduce:transition-none",
 			className,
 		)}
 		{...props}
@@ -32,29 +36,91 @@ const DialogContent = React.forwardRef<
 	React.ElementRef<typeof DialogPrimitive.Content>,
 	React.ComponentPropsWithoutRef<typeof DialogPrimitive.Content> & {
 		showCloseButton?: boolean;
+		preventClose?: boolean;
 	}
->(({ className, children, showCloseButton = true, ...props }, ref) => (
-	<DialogPortal>
-		<DialogOverlay />
-		<DialogPrimitive.Content
-			ref={ref}
+>(
+	(
+		{
+			className,
+			children,
+			showCloseButton = true,
+			preventClose = false,
+			onEscapeKeyDown,
+			onPointerDownOutside,
+			onInteractOutside,
+			...props
+		},
+		ref,
+	) => (
+		<DialogPortal>
+			<DialogOverlay />
+			<div className="pointer-events-none fixed inset-0 z-[var(--z-modal)] flex items-center justify-center p-4">
+				<DialogPrimitive.Content
+					ref={ref}
+					onEscapeKeyDown={(event) => {
+						if (preventClose) event.preventDefault();
+						onEscapeKeyDown?.(event);
+					}}
+					onPointerDownOutside={(event) => {
+						if (preventClose) event.preventDefault();
+						onPointerDownOutside?.(event);
+					}}
+					onInteractOutside={(event) => {
+						if (preventClose) event.preventDefault();
+						onInteractOutside?.(event);
+					}}
+					className={cn(
+						"pointer-events-auto relative grid w-[94vw] max-w-lg gap-4 rounded-[var(--radius-sheet)] border border-[var(--border-default)] bg-[var(--surface-panel)] p-5 text-[var(--ink-primary)] [box-shadow:var(--shadow-overlay)] focus-visible:outline-2 focus-visible:outline-[var(--border-focus)]",
+						className,
+					)}
+					{...props}
+				>
+					{children}
+					{showCloseButton && (
+						<DialogPrimitive.Close
+							disabled={preventClose}
+							aria-label="Close"
+							className="absolute right-4 top-4 cursor-pointer rounded-[var(--radius-control)] p-1 text-[var(--ink-muted)] transition-colors hover:bg-[var(--surface-hover)] hover:text-[var(--ink-primary)] focus-visible:outline-2 focus-visible:outline-[var(--border-focus)] disabled:pointer-events-none disabled:opacity-45"
+						>
+							<X className="h-4 w-4" />
+							<span className="sr-only">Close</span>
+						</DialogPrimitive.Close>
+					)}
+				</DialogPrimitive.Content>
+			</div>
+		</DialogPortal>
+	),
+);
+DialogContent.displayName = DialogPrimitive.Content.displayName;
+
+function DialogHeader({
+	className,
+	...props
+}: React.HTMLAttributes<HTMLDivElement>) {
+	return (
+		<div
+			className={cn("flex flex-col gap-1.5 text-left", className)}
+			{...props}
+		/>
+	);
+}
+DialogHeader.displayName = "DialogHeader";
+
+function DialogFooter({
+	className,
+	...props
+}: React.HTMLAttributes<HTMLDivElement>) {
+	return (
+		<div
 			className={cn(
-				"fixed left-[50%] top-[50%] z-[var(--z-modal)] grid w-full max-w-lg translate-x-[-50%] translate-y-[-50%] gap-4 rounded-[14px] border border-[var(--border-default)] bg-[var(--surface-panel)] p-6 text-[var(--ink-primary)] [box-shadow:var(--shadow-overlay)] outline-none focus:outline-none focus-visible:outline-none",
+				"flex flex-col-reverse gap-2 sm:flex-row sm:justify-end",
 				className,
 			)}
 			{...props}
-		>
-			{children}
-			{showCloseButton && (
-				<DialogPrimitive.Close className="absolute right-4 top-4 rounded-[8px] p-1 text-[var(--ink-muted)] transition-colors hover:bg-[var(--surface-hover)] hover:text-[var(--ink-primary)] focus:outline-none disabled:pointer-events-none">
-					<X className="h-4 w-4" />
-					<span className="sr-only">Close</span>
-				</DialogPrimitive.Close>
-			)}
-		</DialogPrimitive.Content>
-	</DialogPortal>
-));
-DialogContent.displayName = DialogPrimitive.Content.displayName;
+		/>
+	);
+}
+DialogFooter.displayName = "DialogFooter";
 
 const DialogTitle = React.forwardRef<
 	React.ElementRef<typeof DialogPrimitive.Title>,
@@ -63,7 +129,7 @@ const DialogTitle = React.forwardRef<
 	<DialogPrimitive.Title
 		ref={ref}
 		className={cn(
-			"text-base font-semibold leading-none tracking-tight text-[var(--ink-primary)]",
+			"text-sm font-semibold leading-snug tracking-tight text-[var(--ink-primary)]",
 			className,
 		)}
 		{...props}
@@ -77,10 +143,24 @@ const DialogDescription = React.forwardRef<
 >(({ className, ...props }, ref) => (
 	<DialogPrimitive.Description
 		ref={ref}
-		className={cn("text-sm text-[var(--ink-muted)]", className)}
+		className={cn(
+			"text-xs leading-relaxed text-[var(--ink-muted)] select-text",
+			className,
+		)}
 		{...props}
 	/>
 ));
 DialogDescription.displayName = DialogPrimitive.Description.displayName;
 
-export { Dialog, DialogContent, DialogDescription, DialogTitle };
+export {
+	Dialog,
+	DialogClose,
+	DialogContent,
+	DialogDescription,
+	DialogFooter,
+	DialogHeader,
+	DialogOverlay,
+	DialogPortal,
+	DialogTitle,
+	DialogTrigger,
+};

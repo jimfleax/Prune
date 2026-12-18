@@ -21,6 +21,7 @@ import type {
 	CleanupRiskTier,
 	CleanupTargetId,
 } from "#shared/schemas/cleaner.ts";
+import { Input } from "@/components/ui/input";
 import { rpc, subscribeJobUpdates } from "../../rpc-client";
 import { useAppShell } from "../../shared-ui/AppContext";
 import { useContextMenu } from "../../shared-ui/ContextMenu";
@@ -574,8 +575,10 @@ export function CleanerPanel() {
 			<ModalSheet
 				open={sheetOpen}
 				onOpenChange={setSheetOpen}
+				busy={applying}
+				tone={hasHighFriction ? "danger" : "default"}
 				title="Confirm Cleanup"
-				description="If any selected items require admin permission, Prune asks for your password first—cancelling leaves all files untouched."
+				description="If any selected items require admin permission, Prune asks for your password first. Cancelling leaves all files untouched."
 				footer={
 					<>
 						<Button
@@ -614,43 +617,79 @@ export function CleanerPanel() {
 				}
 			>
 				<div className="space-y-3 text-xs">
-					<div className="space-y-1.5">
+					<div className="divide-y divide-[var(--border-subtle)] rounded-[var(--radius-card)] border border-[var(--border-subtle)] bg-[var(--surface-recessed)]">
 						{selectedItems.map((item) => (
 							<div
 								key={item.id}
-								className="prune-row flex items-center justify-between rounded-[var(--radius-control)] border border-[var(--border-subtle)] bg-[var(--surface-recessed)] px-3 py-1.5"
+								className="prune-row flex items-center justify-between gap-3 px-3 py-2"
 							>
-								<span>{item.title}</span>
-								<span className="tabular font-mono text-[var(--ink-muted)]">
+								<div className="flex min-w-0 items-center gap-2">
+									<span className="truncate font-medium text-[var(--ink-primary)]">
+										{item.title}
+									</span>
+									{item.requiresPrivilege && (
+										<span className="inline-flex shrink-0 items-center gap-1 text-[11px] text-[var(--ink-muted)]">
+											<Lock className="h-3 w-3" aria-hidden="true" />
+											Admin
+										</span>
+									)}
+								</div>
+								<span className="tabular shrink-0 font-mono text-[var(--ink-muted)]">
 									{formatBytes(item.estimatedBytes)}
 								</span>
 							</div>
 						))}
+						<div className="flex items-center justify-between gap-3 px-3 py-2 font-medium text-[var(--ink-primary)]">
+							<span>
+								Total ({selectedItems.length}{" "}
+								{selectedItems.length === 1 ? "item" : "items"})
+							</span>
+							<span className="tabular font-mono text-[var(--accent-prune)]">
+								{formatBytes(totalSelectedBytes)}
+							</span>
+						</div>
 					</div>
 
-					<KiboCodeBlock
-						label="Items & Commands"
-						lines={selectedItems.map(
-							(i) =>
-								`${i.id}: ${i.inspector.argv?.join(" ") ?? `${i.candidatePaths?.length ?? 0} user path(s)`}`,
-						)}
-					/>
+					<details className="group rounded-[var(--radius-control)] border border-[var(--border-subtle)] bg-[var(--surface-recessed)]/50">
+						<summary className="cursor-pointer select-none px-3 py-2 text-xs font-medium text-[var(--ink-muted)] transition-colors hover:text-[var(--ink-primary)]">
+							Command details
+						</summary>
+						<div className="border-t border-[var(--border-subtle)] p-2.5">
+							<KiboCodeBlock
+								label="Items & Commands"
+								lines={selectedItems.map(
+									(i) =>
+										`${i.id}: ${i.inspector.argv?.join(" ") ?? `${i.candidatePaths?.length ?? 0} user path(s)`}`,
+								)}
+							/>
+						</div>
+					</details>
 
 					{exdevConfirmRequired && (
-						<div className="rounded-[var(--radius-control)] border border-[var(--signal-warn)]/50 bg-[var(--signal-warn-soft)] p-3 text-xs select-text">
-							<strong>Moving Over 1 GB Across Drives:</strong> Old Downloads
-							(&gt;1 GB) are on a different drive/partition than Prune Trash and
-							will be copied safely before removal. Click &ldquo;Confirm Large
-							Move (&gt;1 GB) &amp; Clean&rdquo; below to proceed.
+						<div className="flex items-start gap-2.5 rounded-[var(--radius-control)] border border-[var(--signal-warn)]/40 bg-[var(--signal-warn-soft)] p-3 text-xs select-text">
+							<AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-[var(--signal-warn)]" />
+							<div>
+								<div className="font-medium text-[var(--ink-primary)]">
+									Moving Over 1 GB Across Drives
+								</div>
+								<p className="mt-0.5 text-[var(--ink-muted)]">
+									Old Downloads (&gt;1 GB) are on a different drive or partition
+									than Prune Trash and will be copied safely before removal.
+								</p>
+							</div>
 						</div>
 					)}
 
 					{hasHighFriction && (
-						<div className="rounded-[var(--radius-control)] border border-[var(--signal-danger)]/50 bg-[var(--signal-danger-soft)] p-3 space-y-2">
-							<div className="font-semibold text-[var(--signal-danger)]">
-								Permanent Deletion Confirmation
+						<div className="space-y-2.5 rounded-[var(--radius-control)] border border-[var(--signal-danger)]/40 bg-[var(--signal-danger-soft)] p-3">
+							<div className="flex items-center gap-1.5 font-semibold text-[var(--signal-danger)]">
+								<AlertTriangle className="h-4 w-4 shrink-0" />
+								<span>Permanent Deletion Confirmation</span>
 							</div>
-							<p className="text-xs text-[var(--ink-primary)] select-text">
+							<p
+								id="cleaner-purge-help"
+								className="text-xs text-[var(--ink-primary)] select-text"
+							>
 								Type <code className="font-mono font-bold">PURGE</code> below to
 								permanently delete the selected Trash items. This cannot be
 								undone.
@@ -662,13 +701,16 @@ export function CleanerPanel() {
 								>
 									Confirmation phrase
 								</label>
-								<input
+								<Input
 									id="cleaner-purge-confirm"
 									type="text"
+									autoComplete="off"
+									spellCheck={false}
+									aria-describedby="cleaner-purge-help"
 									value={highFrictionPhrase}
 									onChange={(e) => setHighFrictionPhrase(e.target.value)}
 									placeholder="Type PURGE"
-									className="w-full rounded-[var(--radius-control)] border border-[var(--border-strong)] bg-[var(--surface-panel)] px-2.5 py-1.5 font-mono text-xs text-[var(--ink-primary)] focus:border-[var(--border-focus)] focus-visible:outline-2 focus-visible:outline-[var(--border-focus)]"
+									className="font-mono"
 								/>
 							</div>
 						</div>

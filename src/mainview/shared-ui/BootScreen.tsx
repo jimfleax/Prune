@@ -10,14 +10,22 @@ import { AnimatePresence, motion } from "motion/react";
 import { useEffect, useRef, useState } from "react";
 import type { SystemCapabilities } from "#shared/schemas/system.ts";
 import { cn } from "./format";
+import {
+	PRUNE_MARK_EASE,
+	PRUNE_MARK_FORMED_POSITIONS,
+	PRUNE_MARK_LAYOUT_ID,
+	PRUNE_MARK_LINED_UP_POSITIONS,
+	PRUNE_MARK_SIZE_PX,
+	PRUNE_MARK_SQUARES,
+	PRUNE_MARK_TILE_PITCH_PX,
+	PRUNE_MARK_TILE_SIZE_PX,
+} from "./PruneMark";
 import { useReducedMotionPreference } from "./primitives";
 import { TitleBar } from "./TitleBar";
 
 export type BootAnimationPhase = "lined-up" | "rearranging" | "formed";
 
-const BOOT_TILE_SIZE_PX = 32;
-const BOOT_TILE_GAP_PX = 6;
-export const BOOT_TILE_PITCH_PX = BOOT_TILE_SIZE_PX + BOOT_TILE_GAP_PX;
+export const BOOT_TILE_PITCH_PX = PRUNE_MARK_TILE_PITCH_PX;
 
 const BOOT_INITIAL_HOLD_MS = 450;
 const BOOT_REARRANGE_DURATION_SEC = 1.05;
@@ -25,21 +33,8 @@ const BOOT_STAGGER_SEC = 0.06;
 export const BOOT_POST_FORM_HOLD_MS = 1300;
 const BOOT_REDUCED_HOLD_MS = 400;
 
-export const BOOT_LINED_UP_POSITIONS = {
-	topLeft: { x: -1.5 * BOOT_TILE_PITCH_PX, y: 0 },
-	bottomLeft: { x: -0.5 * BOOT_TILE_PITCH_PX, y: 0 },
-	topRight: { x: 0.5 * BOOT_TILE_PITCH_PX, y: 0 },
-	gear: { x: 1.5 * BOOT_TILE_PITCH_PX, y: 0 },
-} as const;
-
-export const BOOT_FORMED_POSITIONS = {
-	topLeft: { x: -0.5 * BOOT_TILE_PITCH_PX, y: -0.5 * BOOT_TILE_PITCH_PX },
-	bottomLeft: { x: -0.5 * BOOT_TILE_PITCH_PX, y: 0.5 * BOOT_TILE_PITCH_PX },
-	topRight: { x: 0.5 * BOOT_TILE_PITCH_PX, y: -0.5 * BOOT_TILE_PITCH_PX },
-	gear: { x: 0.5 * BOOT_TILE_PITCH_PX, y: 0.5 * BOOT_TILE_PITCH_PX },
-} as const;
-
-const BOOT_EASE = [0.22, 1, 0.36, 1] as const;
+export const BOOT_LINED_UP_POSITIONS = PRUNE_MARK_LINED_UP_POSITIONS;
+export const BOOT_FORMED_POSITIONS = PRUNE_MARK_FORMED_POSITIONS;
 
 /**
  * Determines whether the boot sequence has finished both its post-form hold and capability check.
@@ -178,177 +173,121 @@ export function BootScreen({
 						aria-label="Prune starting up"
 						className="relative flex h-24 w-44 items-center justify-center"
 					>
-						{/* Top-left square of the P */}
 						<motion.div
-							initial={
-								reduced
-									? {
-											x: BOOT_FORMED_POSITIONS.topLeft.x,
-											y: BOOT_FORMED_POSITIONS.topLeft.y,
-											opacity: 0,
-										}
-									: {
-											x: BOOT_LINED_UP_POSITIONS.topLeft.x,
-											y: BOOT_LINED_UP_POSITIONS.topLeft.y,
-											opacity: 0,
-											scale: 0.88,
-										}
-							}
-							animate={{
-								x: positions.topLeft.x,
-								y: positions.topLeft.y,
-								opacity: 1,
-								scale: 1,
-							}}
+							layoutId={PRUNE_MARK_LAYOUT_ID}
 							transition={{
-								duration: reduced
-									? 0.15
-									: isRearranging
-										? BOOT_REARRANGE_DURATION_SEC
-										: 0.3,
-								delay: isRearranging && !reduced ? 0 : 0,
-								ease: BOOT_EASE,
+								layout: {
+									duration: reduced ? 0.1 : 0.45,
+									ease: PRUNE_MARK_EASE,
+								},
 							}}
 							style={{
-								width: BOOT_TILE_SIZE_PX,
-								height: BOOT_TILE_SIZE_PX,
-								marginLeft: -BOOT_TILE_SIZE_PX / 2,
-								marginTop: -BOOT_TILE_SIZE_PX / 2,
-								backgroundColor: "var(--accent-prune)",
+								width: PRUNE_MARK_SIZE_PX,
+								height: PRUNE_MARK_SIZE_PX,
 							}}
-							className="absolute left-1/2 top-1/2 rounded-[8px] shadow-[inset_0_1px_0_rgba(255,255,255,0.3)]"
-						/>
-
-						{/* Bottom-left square of the P (stacked vertically under top-left) */}
-						<motion.div
-							initial={
-								reduced
-									? {
-											x: BOOT_FORMED_POSITIONS.bottomLeft.x,
-											y: BOOT_FORMED_POSITIONS.bottomLeft.y,
-											opacity: 0,
-										}
-									: {
-											x: BOOT_LINED_UP_POSITIONS.bottomLeft.x,
-											y: BOOT_LINED_UP_POSITIONS.bottomLeft.y,
-											opacity: 0,
-											scale: 0.88,
-										}
-							}
-							animate={{
-								x: positions.bottomLeft.x,
-								y: positions.bottomLeft.y,
-								opacity: 1,
-								scale: 1,
-							}}
-							transition={{
-								duration: reduced
-									? 0.15
-									: isRearranging
-										? BOOT_REARRANGE_DURATION_SEC
-										: 0.3,
-								delay: isRearranging && !reduced ? BOOT_STAGGER_SEC : 0.04,
-								ease: BOOT_EASE,
-							}}
-							style={{
-								width: BOOT_TILE_SIZE_PX,
-								height: BOOT_TILE_SIZE_PX,
-								marginLeft: -BOOT_TILE_SIZE_PX / 2,
-								marginTop: -BOOT_TILE_SIZE_PX / 2,
-								backgroundColor: "var(--greeting-via)",
-							}}
-							className="absolute left-1/2 top-1/2 rounded-[8px] opacity-95 shadow-[inset_0_1px_0_rgba(255,255,255,0.25)]"
-						/>
-
-						{/* Top-right square of the P (to the right of top-left square) */}
-						<motion.div
-							initial={
-								reduced
-									? {
-											x: BOOT_FORMED_POSITIONS.topRight.x,
-											y: BOOT_FORMED_POSITIONS.topRight.y,
-											opacity: 0,
-										}
-									: {
-											x: BOOT_LINED_UP_POSITIONS.topRight.x,
-											y: BOOT_LINED_UP_POSITIONS.topRight.y,
-											opacity: 0,
-											scale: 0.88,
-										}
-							}
-							animate={{
-								x: positions.topRight.x,
-								y: positions.topRight.y,
-								opacity: 1,
-								scale: 1,
-							}}
-							transition={{
-								duration: reduced
-									? 0.15
-									: isRearranging
-										? BOOT_REARRANGE_DURATION_SEC
-										: 0.3,
-								delay: isRearranging && !reduced ? BOOT_STAGGER_SEC * 2 : 0.08,
-								ease: BOOT_EASE,
-							}}
-							style={{
-								width: BOOT_TILE_SIZE_PX,
-								height: BOOT_TILE_SIZE_PX,
-								marginLeft: -BOOT_TILE_SIZE_PX / 2,
-								marginTop: -BOOT_TILE_SIZE_PX / 2,
-								backgroundColor: "var(--greeting-from)",
-							}}
-							className="absolute left-1/2 top-1/2 rounded-[8px] opacity-90 shadow-[inset_0_1px_0_rgba(255,255,255,0.25)]"
-						/>
-
-						{/* Gear icon (same size as squares; placed to the right of bottom-left square) */}
-						<motion.div
-							initial={
-								reduced
-									? {
-											x: BOOT_FORMED_POSITIONS.gear.x,
-											y: BOOT_FORMED_POSITIONS.gear.y,
-											opacity: 0,
-											rotate: 0,
-										}
-									: {
-											x: BOOT_LINED_UP_POSITIONS.gear.x,
-											y: BOOT_LINED_UP_POSITIONS.gear.y,
-											opacity: 0,
-											scale: 0.88,
-											rotate: 0,
-										}
-							}
-							animate={{
-								x: positions.gear.x,
-								y: positions.gear.y,
-								opacity: 1,
-								scale: 1,
-								rotate: reduced ? 0 : phase === "lined-up" ? 0 : 180,
-							}}
-							transition={{
-								duration: reduced
-									? 0.15
-									: isRearranging
-										? BOOT_REARRANGE_DURATION_SEC
-										: 0.3,
-								delay: isRearranging && !reduced ? BOOT_STAGGER_SEC * 3 : 0.12,
-								ease: BOOT_EASE,
-							}}
-							onAnimationComplete={() => {
-								if (phase === "rearranging") {
-									setPhase("formed");
-								}
-							}}
-							style={{
-								width: BOOT_TILE_SIZE_PX,
-								height: BOOT_TILE_SIZE_PX,
-								marginLeft: -BOOT_TILE_SIZE_PX / 2,
-								marginTop: -BOOT_TILE_SIZE_PX / 2,
-							}}
-							className="absolute left-1/2 top-1/2 flex items-center justify-center text-[var(--accent-prune)]"
+							className="relative shrink-0"
 						>
-							<Cog className="h-8 w-8 stroke-[1.75]" />
+							{PRUNE_MARK_SQUARES.map((square) => {
+								const formedPos = BOOT_FORMED_POSITIONS[square.key];
+								const linedPos = BOOT_LINED_UP_POSITIONS[square.key];
+								const targetPos = positions[square.key];
+								return (
+									<motion.div
+										key={square.key}
+										initial={
+											reduced
+												? {
+														x: formedPos.x,
+														y: formedPos.y,
+														opacity: 0,
+													}
+												: {
+														x: linedPos.x,
+														y: linedPos.y,
+														opacity: 0,
+														scale: 0.88,
+													}
+										}
+										animate={{
+											x: targetPos.x,
+											y: targetPos.y,
+											opacity: 1,
+											scale: 1,
+										}}
+										transition={{
+											duration: reduced
+												? 0.15
+												: isRearranging
+													? BOOT_REARRANGE_DURATION_SEC
+													: 0.3,
+											delay:
+												isRearranging && !reduced
+													? BOOT_STAGGER_SEC * square.rearrangeStaggerIndex
+													: square.initialDelaySec,
+											ease: PRUNE_MARK_EASE,
+										}}
+										style={{
+											width: PRUNE_MARK_TILE_SIZE_PX,
+											height: PRUNE_MARK_TILE_SIZE_PX,
+											marginLeft: -PRUNE_MARK_TILE_SIZE_PX / 2,
+											marginTop: -PRUNE_MARK_TILE_SIZE_PX / 2,
+											backgroundColor: square.backgroundColor,
+										}}
+										className={`absolute left-1/2 top-1/2 ${square.className}`}
+									/>
+								);
+							})}
+
+							{/* Gear icon (same size as squares; placed to the right of bottom-left square) */}
+							<motion.div
+								initial={
+									reduced
+										? {
+												x: BOOT_FORMED_POSITIONS.gear.x,
+												y: BOOT_FORMED_POSITIONS.gear.y,
+												opacity: 0,
+												rotate: 0,
+											}
+										: {
+												x: BOOT_LINED_UP_POSITIONS.gear.x,
+												y: BOOT_LINED_UP_POSITIONS.gear.y,
+												opacity: 0,
+												scale: 0.88,
+												rotate: 0,
+											}
+								}
+								animate={{
+									x: positions.gear.x,
+									y: positions.gear.y,
+									opacity: 1,
+									scale: 1,
+									rotate: reduced ? 0 : phase === "lined-up" ? 0 : 180,
+								}}
+								transition={{
+									duration: reduced
+										? 0.15
+										: isRearranging
+											? BOOT_REARRANGE_DURATION_SEC
+											: 0.3,
+									delay:
+										isRearranging && !reduced ? BOOT_STAGGER_SEC * 3 : 0.12,
+									ease: PRUNE_MARK_EASE,
+								}}
+								onAnimationComplete={() => {
+									if (phase === "rearranging") {
+										setPhase("formed");
+									}
+								}}
+								style={{
+									width: PRUNE_MARK_TILE_SIZE_PX,
+									height: PRUNE_MARK_TILE_SIZE_PX,
+									marginLeft: -PRUNE_MARK_TILE_SIZE_PX / 2,
+									marginTop: -PRUNE_MARK_TILE_SIZE_PX / 2,
+								}}
+								className="absolute left-1/2 top-1/2 flex items-center justify-center text-[var(--accent-prune)]"
+							>
+								<Cog className="h-8 w-8 stroke-[1.75]" />
+							</motion.div>
 						</motion.div>
 					</div>
 
@@ -363,7 +302,7 @@ export function BootScreen({
 									exit={{ opacity: 0 }}
 									transition={{
 										duration: reduced ? 0.1 : 0.35,
-										ease: BOOT_EASE,
+										ease: PRUNE_MARK_EASE,
 									}}
 									className="flex flex-col items-center gap-1"
 								>

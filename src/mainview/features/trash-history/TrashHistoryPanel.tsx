@@ -18,6 +18,16 @@ import {
 import { useCallback, useEffect, useState } from "react";
 import type { ActionHistoryDto, TrashItemDto } from "#shared/schemas/system.ts";
 import {
+	AlertDialog,
+	AlertDialogAction,
+	AlertDialogCancel,
+	AlertDialogContent,
+	AlertDialogDescription,
+	AlertDialogFooter,
+	AlertDialogHeader,
+	AlertDialogTitle,
+} from "@/components/ui/alert-dialog";
+import {
 	rpc,
 	subscribeJobUpdates,
 	subscribeTrashUpdates,
@@ -35,7 +45,6 @@ import {
 	Button,
 	Checkbox,
 	KiboCodeBlock,
-	ModalSheet,
 	PanelCard,
 	StatusIndicator,
 	Tabs,
@@ -469,41 +478,53 @@ export function TrashHistoryPanel() {
 			</Tabs>
 
 			{/* Permanent Purge Preview Confirmation */}
-			<ModalSheet
+			<AlertDialog
 				open={purgeConfirmOpen}
-				onOpenChange={setPurgeConfirmOpen}
-				title="Permanently Delete Selected Files?"
-				description="This permanently deletes only the selected items from Prune Trash. This cannot be undone."
-				footer={
-					<>
-						<Button
-							variant="secondary"
-							disabled={submittingAction === "purge"}
-							onClick={() => setPurgeConfirmOpen(false)}
-						>
+				onOpenChange={(open) => {
+					if (submittingAction === "purge" && !open) return;
+					setPurgeConfirmOpen(open);
+				}}
+			>
+				<AlertDialogContent busy={submittingAction === "purge"}>
+					<AlertDialogHeader>
+						<div className="flex items-center gap-2">
+							<AlertTriangle
+								aria-hidden="true"
+								className="h-4 w-4 shrink-0 text-[var(--signal-danger)]"
+							/>
+							<AlertDialogTitle className="text-[var(--signal-danger)]">
+								Permanently Delete Selected Files?
+							</AlertDialogTitle>
+						</div>
+						<AlertDialogDescription>
+							This permanently deletes only the selected items from Prune Trash.
+							This cannot be undone.
+						</AlertDialogDescription>
+					</AlertDialogHeader>
+
+					<div className="rounded-[var(--radius-control)] border border-[var(--signal-danger)]/40 bg-[var(--signal-danger-soft)] p-3 text-xs text-[var(--ink-primary)] select-text">
+						Deleting {selectedItems.length}{" "}
+						{selectedItems.length === 1 ? "item" : "items"} frees{" "}
+						<strong className="font-mono">{formatBytes(selectedBytes)}</strong>{" "}
+						permanently. Your desktop Trash will not be touched.
+					</div>
+
+					<AlertDialogFooter>
+						<AlertDialogCancel disabled={submittingAction === "purge"}>
 							Cancel
-						</Button>
-						<Button
+						</AlertDialogCancel>
+						<AlertDialogAction
 							variant="danger"
 							disabled={submittingAction === "purge"}
 							onClick={() => void handlePurgeSelected()}
 						>
 							{submittingAction === "purge"
 								? "Deleting..."
-								: `Delete ${selectedItems.length} Item(s) (${formatBytes(selectedBytes)})`}
-						</Button>
-					</>
-				}
-			>
-				<div className="flex items-start gap-2 rounded-[var(--radius-control)] border border-[var(--signal-danger)]/50 bg-[var(--signal-danger-soft)] p-3 text-xs">
-					<AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-[var(--signal-danger)]" />
-					<span>
-						Deleting {selectedItems.length} item(s) frees{" "}
-						<strong className="font-mono">{formatBytes(selectedBytes)}</strong>{" "}
-						permanently. Your desktop Trash will not be touched.
-					</span>
-				</div>
-			</ModalSheet>
+								: `Delete ${selectedItems.length} ${selectedItems.length === 1 ? "Item" : "Items"} (${formatBytes(selectedBytes)})`}
+						</AlertDialogAction>
+					</AlertDialogFooter>
+				</AlertDialogContent>
+			</AlertDialog>
 		</div>
 	);
 }

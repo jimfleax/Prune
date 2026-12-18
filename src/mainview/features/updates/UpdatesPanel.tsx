@@ -621,6 +621,8 @@ export function UpdatesPanel() {
 			<ModalSheet
 				open={previewOpen}
 				onOpenChange={setPreviewOpen}
+				busy={applying}
+				maxWidthClass="max-w-lg"
 				title={`Confirm ${activeSource ?? ""} Updates`}
 				description="Prune verifies the exact list of updates before starting and locks other changes until installation finishes."
 				footer={
@@ -656,10 +658,10 @@ export function UpdatesPanel() {
 								>
 									Create Restore Snapshot
 								</label>
-								<div className="text-xs text-[var(--ink-muted)]">
+								<div className="mt-0.5 text-xs text-[var(--ink-muted)]">
 									{summary?.snapshotConfigured
 										? `Automatically saves a ${shell.capabilities?.snapshotTools[0]} restore point before and after updating.`
-										: "No snapshot tool (Snapper/Timeshift) is set up — updates won't create an automatic restore point."}
+										: "No snapshot tool (Snapper or Timeshift) is set up. Updates will run without an automatic restore point."}
 								</div>
 							</div>
 							{summary?.snapshotConfigured && (
@@ -673,7 +675,7 @@ export function UpdatesPanel() {
 					)}
 
 					{summary?.batteryLow && (
-						<div className="rounded-[var(--radius-control)] border border-[var(--signal-warn)]/50 bg-[var(--signal-warn-soft)] p-3 space-y-2">
+						<div className="space-y-2 rounded-[var(--radius-control)] border border-[var(--signal-warn)]/40 bg-[var(--signal-warn-soft)] p-3">
 							<div className="flex items-center gap-1.5 font-medium text-[var(--signal-warn)]">
 								<BatteryWarning className="h-4 w-4" />
 								<span>Battery Is Low (Under 30%)</span>
@@ -695,7 +697,7 @@ export function UpdatesPanel() {
 					)}
 
 					{allowWithoutSnapshot && (
-						<div className="rounded-[var(--radius-control)] border border-[var(--signal-warn)]/50 bg-[var(--signal-warn-soft)] p-3 space-y-1.5">
+						<div className="space-y-1.5 rounded-[var(--radius-control)] border border-[var(--signal-warn)]/40 bg-[var(--signal-warn-soft)] p-3">
 							<div className="flex items-center gap-1.5 font-medium text-[var(--signal-warn)]">
 								<AlertTriangle className="h-4 w-4" />
 								<span>Low Disk Space for Snapshot (Under 5 GB)</span>
@@ -707,14 +709,21 @@ export function UpdatesPanel() {
 						</div>
 					)}
 
-					<KiboCodeBlock
-						label="Update Verification Details"
-						lines={[
-							`action: pkg_upgrade (manager=${activeSource})`,
-							`expected_count: ${filteredItems.length}`,
-							`preview_digest: ${activeDigest ?? "none"}`,
-						]}
-					/>
+					<details className="group rounded-[var(--radius-control)] border border-[var(--border-subtle)] bg-[var(--surface-recessed)]/50">
+						<summary className="cursor-pointer select-none px-3 py-2 text-xs font-medium text-[var(--ink-muted)] transition-colors hover:text-[var(--ink-primary)]">
+							Verification details
+						</summary>
+						<div className="border-t border-[var(--border-subtle)] p-2.5">
+							<KiboCodeBlock
+								label="Update Verification Details"
+								lines={[
+									`action: pkg_upgrade (manager=${activeSource})`,
+									`expected_count: ${filteredItems.length}`,
+									`preview_digest: ${activeDigest ?? "none"}`,
+								]}
+							/>
+						</div>
+					</details>
 				</div>
 			</ModalSheet>
 		</div>
