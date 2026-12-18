@@ -70,6 +70,25 @@ function writePowerSupply(
 	writeFileSync(join(powerDir, "BAT0", "capacity"), "65\n");
 }
 
+function writeHardwareFixtures(baseDir: string): {
+	pciDir: string;
+	efiDir: string;
+} {
+	const pciDir = join(baseDir, "pci");
+	mkdirSync(join(pciDir, "0000:01:00.0"), { recursive: true });
+	writeFileSync(
+		join(pciDir, "0000:01:00.0", "uevent"),
+		"DRIVER=amdgpu\nPCI_CLASS=030000\nPCI_ID=1002:744C\n",
+	);
+	const efiDir = join(baseDir, "efivars");
+	mkdirSync(efiDir, { recursive: true });
+	writeFileSync(
+		join(efiDir, "SecureBoot-8be4df61-93ca-11d2-aa0d-00e098032b8c"),
+		Buffer.from([6, 0, 0, 0, 1]),
+	);
+	return { pciDir, efiDir };
+}
+
 describe("FirmwareDriversService & hardware probes", () => {
 	let sandboxDir: string;
 	let db: PruneDatabase;
@@ -243,18 +262,7 @@ describe("FirmwareDriversService & hardware probes", () => {
 	test("computes deterministic previewDigest in probeReportNow matching startApply digest", async () => {
 		const powerDir = join(sandboxDir, "power-ac");
 		writePowerSupply(powerDir, "ac");
-		const pciDir = join(sandboxDir, "pci");
-		mkdirSync(join(pciDir, "0000:01:00.0"), { recursive: true });
-		writeFileSync(
-			join(pciDir, "0000:01:00.0", "uevent"),
-			"DRIVER=amdgpu\nPCI_CLASS=030000\nPCI_ID=1002:744C\n",
-		);
-		const efiDir = join(sandboxDir, "efivars");
-		mkdirSync(efiDir, { recursive: true });
-		writeFileSync(
-			join(efiDir, "SecureBoot-8be4df61-93ca-11d2-aa0d-00e098032b8c"),
-			Buffer.from([6, 0, 0, 0, 1]),
-		);
+		const { pciDir, efiDir } = writeHardwareFixtures(sandboxDir);
 
 		const fwupdPayload = (reverse: boolean) => {
 			const devices = [
@@ -880,5 +888,73 @@ describe("FirmwareDriversService & hardware probes", () => {
 		expect(db.getJob(job2.jobId)?.status).toBe("cancelled");
 		const h2 = db.getActionHistory().find((h) => h.jobId === job2.jobId);
 		expect(h2?.status).toBe("cancelled");
+	});
+
+	test("probeReportNow uses /sys PCI uevent probes and only runs fwupdmgr get-updates --json when hasFwupd is true", async () => {
+		const powerDir = join(sandboxDir, "power-ac");
+		writePowerSupply(powerDir, "ac");
+		const { pciDir, efiDir } = writeHardwareFixtures(sandboxDir);
+
+		const runCalls: string[][] = [];
+		const streamCalls: string[][] = [];
+		const runner: CommandRunner = {
+			hasBinary: () => true,
+			async run(argv) {
+				runCalls.push(argv);
+				return {
+					exitCode: 0,
+					stdout: JSON.stringify({ Devices: [] }),
+					stderr: "",
+				};
+			},
+			async stream(argv) {
+				streamCalls.push(argv);
+				return { exitCode: 1, stdout: "", stderr: "" };
+			},
+		};
+
+		let hasFwupd = true;
+		const priv = new PrivilegeSessionManager(bus);
+		const svc = new FirmwareDriversService({
+			supervisor,
+			db,
+			runner,
+			privilegeSession: priv,
+			getCapabilities: () => createTestCaps(hasFwupd),
+			env: {
+				sysPowerPath: powerDir,
+				sysPciPath: pciDir,
+				efiVarsDir: efiDir,
+			},
+		});
+
+		const reportWithFwupd = await svc.probeReportNow();
+		expect(runCalls).toEqual([["fwupdmgr", "get-updates", "--json"]]);
+		expect(streamCalls).toHaveLength(0);
+		for (const argv of runCalls) {
+			expect(["lspci", "lsmod", "modinfo"]).not.toContain(argv[0]);
+		}
+		expect(reportWithFwupd.drivers).toHaveLength(1);
+		expect(reportWithFwupd.drivers[0]?.kernelDriver).toBe("amdgpu");
+		expect(reportWithFwupd.inspector.paths).toEqual([pciDir, efiDir]);
+		expect(reportWithFwupd.inspector.argv).toEqual([
+			"fwupdmgr",
+			"get-updates",
+			"--json",
+		]);
+		expect(reportWithFwupd.lastRefreshedAt).not.toBeNull();
+
+		runCalls.length = 0;
+		streamCalls.length = 0;
+		hasFwupd = false;
+
+		const reportWithoutFwupd = await svc.probeReportNow();
+		expect(runCalls).toHaveLength(0);
+		expect(streamCalls).toHaveLength(0);
+		expect(reportWithoutFwupd.drivers).toHaveLength(1);
+		expect(reportWithoutFwupd.drivers[0]?.kernelDriver).toBe("amdgpu");
+		expect(reportWithoutFwupd.inspector.paths).toEqual([pciDir, efiDir]);
+		expect(reportWithoutFwupd.inspector.argv).toEqual([]);
+		expect(reportWithoutFwupd.lastRefreshedAt).toBeNull();
 	});
 });
