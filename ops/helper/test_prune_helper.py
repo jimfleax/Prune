@@ -1280,6 +1280,359 @@ class TestPruneHelperCore(unittest.TestCase):
                             pass
             self._cleanup_sandbox(sandbox)
 
+    def test_cancel_queued_request_in_subprocess(self):
+        import time
+
+        sandbox = self._create_sandbox()
+        helper_proc = None
+        try:
+            bin_dir = os.path.join(sandbox, "bin")
+            os.makedirs(bin_dir, exist_ok=True)
+            started_flag = os.path.join(sandbox, "started_1")
+            release_flag = os.path.join(sandbox, "release_1")
+            ran_second_flag = os.path.join(sandbox, "ran_2")
+
+            journal_shim = os.path.join(bin_dir, "journalctl")
+            with open(journal_shim, "w", encoding="utf-8") as fh:
+                fh.write(
+                    "#!/usr/bin/env python3\n"
+                    "import os, sys, time\n"
+                    "if '--vacuum-time=14d' in sys.argv:\n"
+                    f"    with open({ran_second_flag!r}, 'w', encoding='utf-8') as f:\n"
+                    "        f.write('1')\n"
+                    "    raise SystemExit(0)\n"
+                    f"with open({started_flag!r}, 'w', encoding='utf-8') as f:\n"
+                    "    f.write('1')\n"
+                    "deadline = time.monotonic() + 5.0\n"
+                    f"while not os.path.exists({release_flag!r}) and time.monotonic() < deadline:\n"
+                    "    time.sleep(0.02)\n"
+                    "print('DONE_1', flush=True)\n"
+                )
+            os.chmod(journal_shim, 0o755)
+
+            helper_env = dict(os.environ)
+            helper_env["PRUNE_HELPER_TEST_SANDBOX"] = sandbox
+            helper_proc = subprocess.Popen(
+                [
+                    sys.executable,
+                    "-u",
+                    "-c",
+                    f"import sys; sys.path.insert(0, {os.path.dirname(os.path.abspath(__file__))!r}); import prune_helper_core as c; c.main('session')",
+                ],
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                bufsize=0,
+                env=helper_env,
+            )
+            assert helper_proc.stdin and helper_proc.stdout
+            stdout_buf = bytearray()
+
+            def read_frame(timeout_sec: float = 2.0) -> dict:
+                import select
+
+                deadline_ts = time.monotonic() + timeout_sec
+                while True:
+                    nl = stdout_buf.find(b"\n")
+                    if nl != -1:
+                        raw = bytes(stdout_buf[: nl + 1])
+                        del stdout_buf[: nl + 1]
+                        return json.loads(raw.decode("utf-8"))
+                    remaining = deadline_ts - time.monotonic()
+                    if remaining <= 0:
+                        self.fail("Timed out waiting for helper frame")
+                    ready_fds, _, _ = select.select(
+                        [helper_proc.stdout], [], [], remaining
+                    )
+                    if not ready_fds:
+                        self.fail("Timed out waiting for helper frame")
+                    chunk = os.read(helper_proc.stdout.fileno(), 4096)
+                    if not chunk:
+                        self.fail("Helper stdout closed unexpectedly")
+                    stdout_buf.extend(chunk)
+
+            def send_frame(payload: dict) -> None:
+                helper_proc.stdin.write(
+                    (json.dumps(payload) + "\n").encode("utf-8")
+                )
+                helper_proc.stdin.flush()
+
+            ready = read_frame()
+            self.assertEqual(ready["type"], "ready")
+
+            send_frame(
+                {
+                    "id": "req_1",
+                    "action": "journal_vacuum",
+                    "params": {"retention": "7d"},
+                }
+            )
+
+            deadline = time.monotonic() + 3.0
+            while not os.path.exists(started_flag) and time.monotonic() < deadline:
+                time.sleep(0.02)
+            self.assertTrue(os.path.exists(started_flag))
+
+            send_frame(
+                {
+                    "id": "req_2",
+                    "action": "journal_vacuum",
+                    "params": {"retention": "14d"},
+                }
+            )
+            send_frame(
+                {
+                    "id": "req_cancel_2",
+                    "action": "cancel",
+                    "target_id": "req_2",
+                }
+            )
+
+            cancel_ack = None
+            req2_err = None
+            while cancel_ack is None or req2_err is None:
+                frame = read_frame(timeout_sec=2.0)
+                if frame.get("id") == "req_cancel_2" and frame.get("type") == "result":
+                    cancel_ack = frame
+                elif frame.get("id") == "req_2" and frame.get("type") == "error":
+                    req2_err = frame
+            self.assertTrue(cancel_ack["data"]["cancelled"])
+            self.assertEqual(req2_err["code"], "Cancelled")
+
+            with open(release_flag, "w", encoding="utf-8") as fh:
+                fh.write("go\n")
+
+            req1_res = None
+            while req1_res is None:
+                frame = read_frame(timeout_sec=3.0)
+                if frame.get("id") == "req_1" and frame.get("type") == "result":
+                    req1_res = frame
+            self.assertTrue(req1_res["ok"])
+
+            send_frame({"id": "req_shut", "action": "shutdown"})
+            self.assertEqual(helper_proc.wait(timeout=3), 0)
+            self.assertFalse(os.path.exists(ran_second_flag))
+        finally:
+            if helper_proc is not None:
+                if helper_proc.poll() is None:
+                    helper_proc.kill()
+                    helper_proc.wait(timeout=2)
+                for pipe in (helper_proc.stdin, helper_proc.stdout, helper_proc.stderr):
+                    if pipe:
+                        try:
+                            pipe.close()
+                        except Exception:
+                            pass
+            self._cleanup_sandbox(sandbox)
+
+    def test_in_process_cancel_during_validate_and_build_argv(self):
+        r_fd, w_fd = os.pipe()
+        w_closed = False
+        r_buf = os.fdopen(r_fd, "rb")
+        fake_stdin = mock.MagicMock()
+        fake_stdin.buffer = r_buf
+
+        frames: list[dict] = []
+        cancel_acked = threading.Event()
+
+        def record_emit(frame: dict) -> None:
+            frames.append(frame)
+            if frame.get("id") == "req_cancel" and frame.get("type") == "result":
+                cancel_acked.set()
+
+        def validate_with_cancel(mode: str, action: str, params: dict):
+            os.write(
+                w_fd,
+                (
+                    json.dumps(
+                        {
+                            "id": "req_cancel",
+                            "action": "cancel",
+                            "target_id": "req_val_race",
+                        }
+                    )
+                    + "\n"
+                ).encode("utf-8"),
+            )
+            self.assertTrue(cancel_acked.wait(timeout=2.0))
+            return ["journalctl", "--vacuum-time=7d"], False
+
+        try:
+            os.write(
+                w_fd,
+                (
+                    json.dumps(
+                        {
+                            "id": "req_val_race",
+                            "action": "journal_vacuum",
+                            "params": {"retention": "7d"},
+                        }
+                    )
+                    + "\n"
+                ).encode("utf-8"),
+            )
+
+            def emit_and_close_on_done(frame: dict) -> None:
+                nonlocal w_closed
+                record_emit(frame)
+                if frame.get("id") == "req_val_race" and frame.get("type") == "error":
+                    if not w_closed:
+                        os.close(w_fd)
+                        w_closed = True
+
+            with (
+                mock.patch.object(core.sys, "stdin", fake_stdin),
+                mock.patch.object(core, "install_pdeathsig"),
+                mock.patch.object(core.signal, "signal"),
+                mock.patch.object(core, "emit", side_effect=emit_and_close_on_done),
+                mock.patch.object(
+                    core, "validate_and_build_argv", side_effect=validate_with_cancel
+                ),
+                mock.patch.object(core.subprocess, "Popen") as popen_mock,
+            ):
+                rc = core.main("session")
+            self.assertEqual(rc, 0)
+            popen_mock.assert_not_called()
+            cancel_res = [
+                f for f in frames if f.get("id") == "req_cancel" and f.get("type") == "result"
+            ]
+            self.assertEqual(len(cancel_res), 1)
+            self.assertTrue(cancel_res[0]["data"]["cancelled"])
+            val_errs = [
+                f for f in frames if f.get("id") == "req_val_race" and f.get("type") == "error"
+            ]
+            self.assertEqual(len(val_errs), 1)
+            self.assertEqual(val_errs[0]["code"], "Cancelled")
+        finally:
+            if not w_closed:
+                os.close(w_fd)
+            r_buf.close()
+
+    def test_active_child_state_and_multiplexed_pre_cancel(self):
+        orig_stop = threading.Event()
+        req_stop = threading.Event()
+        state = core._ActiveChildState(stop_event=orig_stop)
+
+        prev = state.begin_request("req_a", req_stop)
+        self.assertIs(prev, orig_stop)
+        self.assertEqual(state.req_id, "req_a")
+        self.assertFalse(state.cancelled)
+        self.assertFalse(state.is_aborted("req_a", req_stop))
+
+        cancelled_now, deferred = state.request_cancel("req_a")
+        self.assertTrue(cancelled_now)
+        self.assertFalse(deferred)
+        self.assertIn("req_a", state.cancelled_ids)
+        self.assertTrue(state.is_aborted("req_a", req_stop))
+
+        frames: list[dict] = []
+        with (
+            mock.patch.object(core, "emit", side_effect=frames.append),
+            mock.patch.object(core.subprocess, "Popen") as popen_mock,
+        ):
+            core._run_subcommand_multiplexed(
+                "req_a",
+                "journal_vacuum",
+                {"retention": "7d"},
+                ["journalctl", "--vacuum-time=7d"],
+                False,
+                state,
+                stop_event=req_stop,
+            )
+        popen_mock.assert_not_called()
+        self.assertEqual(len(frames), 1)
+        self.assertEqual(frames[0]["type"], "error")
+        self.assertEqual(frames[0]["code"], "Cancelled")
+        self.assertIsNone(state.req_id)
+        self.assertFalse(state.cancelled)
+        self.assertNotIn("req_a", state.cancelled_ids)
+
+        state.finish_request("req_a", orig_stop)
+        self.assertIs(state.stop_event, orig_stop)
+
+    def test_unknown_target_id_and_validation_error_race(self):
+        state = core._ActiveChildState()
+        state.begin_request("req_active")
+        cancelled_now, deferred = state.request_cancel("req_unknown")
+        self.assertFalse(cancelled_now)
+        self.assertFalse(deferred)
+        self.assertNotIn("req_unknown", state.cancelled_ids)
+        self.assertFalse(state.cancelled)
+        self.assertEqual(state.req_id, "req_active")
+        state.finish_request("req_active")
+        self.assertIsNone(state.req_id)
+
+        r_fd, w_fd = os.pipe()
+        w_closed = False
+        r_buf = os.fdopen(r_fd, "rb")
+        fake_stdin = mock.MagicMock()
+        fake_stdin.buffer = r_buf
+        frames: list[dict] = []
+        created_states: list[core._ActiveChildState] = []
+        orig_cls = core._ActiveChildState
+
+        def capture_state(*args, **kwargs):
+            inst = orig_cls(*args, **kwargs)
+            created_states.append(inst)
+            return inst
+
+        def emit_check(frame: dict) -> None:
+            nonlocal w_closed
+            frames.append(frame)
+            if frame.get("id") == "req_bad_val" and frame.get("type") == "error":
+                self.assertIsNone(created_states[0].req_id)
+                self.assertNotIn("req_bad_val", created_states[0].cancelled_ids)
+                os.write(
+                    w_fd,
+                    (
+                        json.dumps(
+                            {
+                                "id": "req_cancel_after",
+                                "action": "cancel",
+                                "target_id": "req_bad_val",
+                            }
+                        )
+                        + "\n"
+                    ).encode("utf-8"),
+                )
+            elif frame.get("id") == "req_cancel_after" and frame.get("type") == "result":
+                if not w_closed:
+                    os.close(w_fd)
+                    w_closed = True
+
+        try:
+            os.write(
+                w_fd,
+                (
+                    json.dumps(
+                        {
+                            "id": "req_bad_val",
+                            "action": "journal_vacuum",
+                            "params": {"retention": "bad"},
+                        }
+                    )
+                    + "\n"
+                ).encode("utf-8"),
+            )
+            with (
+                mock.patch.object(core, "_ActiveChildState", side_effect=capture_state),
+                mock.patch.object(core.sys, "stdin", fake_stdin),
+                mock.patch.object(core, "install_pdeathsig"),
+                mock.patch.object(core.signal, "signal"),
+                mock.patch.object(core, "emit", side_effect=emit_check),
+            ):
+                rc = core.main("session")
+            self.assertEqual(rc, 0)
+            val_err = [f for f in frames if f.get("id") == "req_bad_val"]
+            self.assertEqual(val_err[0]["code"], "ValidationError")
+            cancel_res = [f for f in frames if f.get("id") == "req_cancel_after"]
+            self.assertFalse(cancel_res[0]["data"]["cancelled"])
+            self.assertEqual(created_states[0].cancelled_ids, set())
+        finally:
+            if not w_closed:
+                os.close(w_fd)
+            r_buf.close()
+
 
 if __name__ == "__main__":
     unittest.main()
