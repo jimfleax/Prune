@@ -219,6 +219,9 @@ def _is_action_blocked_by_immutable_os(action: str, params: dict[str, Any]) -> b
     return False
 
 
+_UNSET: Any = object()
+
+
 class _ActiveChildState:
     def __init__(self, stop_event: threading.Event | None = None) -> None:
         self.lock = threading.RLock()
@@ -227,6 +230,55 @@ class _ActiveChildState:
         self.proc: subprocess.Popen[str] | None = None
         self.commit_guarded: bool = False
         self.cancelled: bool = False
+        self.cancelled_ids: set[str] = set()
+
+    def begin_request(
+        self, req_id: str, stop_event: threading.Event | None = None
+    ) -> threading.Event | None:
+        with self.lock:
+            prev_stop_event = self.stop_event
+            if stop_event is not None:
+                self.stop_event = stop_event
+            self.req_id = req_id
+            self.proc = None
+            self.commit_guarded = False
+            self.cancelled = req_id in self.cancelled_ids
+            return prev_stop_event
+
+    def finish_request(
+        self, req_id: str, stop_event: Any = _UNSET
+    ) -> None:
+        with self.lock:
+            if self.req_id == req_id:
+                self.proc = None
+                self.req_id = None
+                self.commit_guarded = False
+                self.cancelled = False
+            self.cancelled_ids.discard(req_id)
+            if stop_event is not _UNSET:
+                self.stop_event = stop_event
+
+    def is_aborted(
+        self,
+        req_id: str | None = None,
+        stop_event: threading.Event | None = None,
+        *,
+        check_stop_event: bool = True,
+    ) -> bool:
+        with self.lock:
+            effective_stop = stop_event if stop_event is not None else self.stop_event
+            cancelled_for_req = (
+                (req_id is not None and req_id in self.cancelled_ids)
+                or (
+                    self.cancelled
+                    and (req_id is None or self.req_id == req_id)
+                )
+            )
+            return cancelled_for_req or (
+                check_stop_event
+                and effective_stop is not None
+                and effective_stop.is_set()
+            )
 
     def _is_aborted_locked(
         self,
@@ -240,21 +292,32 @@ class _ActiveChildState:
             and effective_stop.is_set()
         )
 
+    def _begin_cancel_locked(
+        self, target_id: str | None = None
+    ) -> tuple[bool, bool, subprocess.Popen[str] | None]:
+        """Mark active non-guarded operation cancelled while lock is held.
+
+        Returns (cancelled_now, deferred_due_to_commit_guard, proc_to_terminate).
+        Never adds unknown target_id values to cancelled_ids.
+        """
+        if not self.req_id or (target_id is not None and self.req_id != target_id):
+            return False, False, None
+        if self.commit_guarded:
+            return False, True, None
+        self.cancelled = True
+        self.cancelled_ids.add(self.req_id)
+        return True, False, self.proc
+
     def request_cancel(self, target_id: str | None = None) -> tuple[bool, bool]:
         """
         Mark active non-guarded operation cancelled even if still in 'preparing' before proc spawns.
         Returns (cancelled_now, deferred_due_to_commit_guard).
         """
         with self.lock:
-            if not self.req_id or (target_id is not None and self.req_id != target_id):
-                return False, False
-            if self.commit_guarded:
-                return False, True
-            self.cancelled = True
-            proc = self.proc
+            cancelled_now, deferred, proc = self._begin_cancel_locked(target_id)
         if proc and proc.poll() is None:
             self._terminate_proc_group(proc)
-        return True, False
+        return cancelled_now, deferred
 
     def kill_group(self, grace_sec: float = 1.5) -> bool:
         with self.lock:
@@ -264,9 +327,12 @@ class _ActiveChildState:
             if not proc or proc.poll() is not None:
                 if self.req_id:
                     self.cancelled = True
+                    self.cancelled_ids.add(self.req_id)
                     return True
                 return False
             self.cancelled = True
+            if self.req_id:
+                self.cancelled_ids.add(self.req_id)
         self._terminate_proc_group(proc, grace_sec)
         return True
 
@@ -1353,11 +1419,24 @@ def _run_subcommand_multiplexed(
 ) -> None:
     effective_stop = stop_event if stop_event is not None else active_state.stop_event
     aborted_early = False
+    prev_stop_event: threading.Event | None = None
     with active_state.lock:
-        if effective_stop is not None and effective_stop.is_set():
+        prev_stop_event = active_state.stop_event
+        already_cancelled = (
+            (active_state.req_id == req_id and active_state.cancelled)
+            or (req_id in active_state.cancelled_ids)
+        )
+        if already_cancelled or (
+            effective_stop is not None and effective_stop.is_set()
+        ):
             aborted_early = True
+            if active_state.req_id == req_id:
+                active_state.proc = None
+                active_state.req_id = None
+                active_state.commit_guarded = False
+                active_state.cancelled = False
+            active_state.cancelled_ids.discard(req_id)
         else:
-            prev_stop_event = active_state.stop_event
             if stop_event is not None:
                 active_state.stop_event = stop_event
             active_state.req_id = req_id
@@ -1478,10 +1557,14 @@ def _run_subcommand_multiplexed(
         exit_code = proc.wait()
         proc_waited = True
         with active_state.lock:
-            was_cancelled = active_state.cancelled
+            was_cancelled = active_state.cancelled or (
+                req_id in active_state.cancelled_ids
+            )
             active_state.proc = None
             active_state.req_id = None
             active_state.commit_guarded = False
+            active_state.cancelled = False
+            active_state.cancelled_ids.discard(req_id)
 
         if was_cancelled:
             raise HelperValidationError("Cancelled", "Command cancelled")
@@ -1547,11 +1630,7 @@ def _run_subcommand_multiplexed(
                             pipe.close()
                         except Exception:
                             pass
-        with active_state.lock:
-            active_state.proc = None
-            active_state.req_id = None
-            active_state.commit_guarded = False
-            active_state.stop_event = prev_stop_event
+        active_state.finish_request(req_id, prev_stop_event)
 
 
 def main(mode: str) -> int:
@@ -1559,7 +1638,7 @@ def main(mode: str) -> int:
     stop_event = threading.Event()
     active_state = _ActiveChildState(stop_event=stop_event)
     work_queue: collections.deque[dict[str, Any]] = collections.deque()
-    queue_cond = threading.Condition()
+    queue_cond = threading.Condition(active_state.lock)
 
     def on_sigterm(_signum: int, _frame: Any) -> None:
         stop_event.set()
@@ -1666,7 +1745,36 @@ def main(mode: str) -> int:
                         }
                     )
                     continue
-                cancelled_now, deferred = active_state.request_cancel(target_id)
+                dequeued_ids: list[str] = []
+                cancelled_now = False
+                deferred = False
+                proc_to_terminate: subprocess.Popen[str] | None = None
+                with queue_cond:
+                    kept: list[dict[str, Any]] = []
+                    for queued_req in work_queue:
+                        if queued_req.get("id") == target_id:
+                            dequeued_ids.append(target_id)
+                        else:
+                            kept.append(queued_req)
+                    if dequeued_ids:
+                        work_queue.clear()
+                        work_queue.extend(kept)
+                        cancelled_now = True
+                    else:
+                        cancelled_now, deferred, proc_to_terminate = (
+                            active_state._begin_cancel_locked(target_id)
+                        )
+                if proc_to_terminate and proc_to_terminate.poll() is None:
+                    active_state._terminate_proc_group(proc_to_terminate)
+                for cancelled_id in dequeued_ids:
+                    emit(
+                        {
+                            "type": "error",
+                            "id": cancelled_id,
+                            "code": "Cancelled",
+                            "message": "Cancelled while queued",
+                        }
+                    )
                 if deferred:
                     emit(
                         {
@@ -1747,6 +1855,7 @@ def main(mode: str) -> int:
                 break
             if work_queue:
                 req_to_run = work_queue.popleft()
+                active_state.begin_request(req_to_run["id"])
 
         if req_to_run is None:
             continue
@@ -1762,6 +1871,7 @@ def main(mode: str) -> int:
                     req_id, action, params, argv, guarded, active_state, stop_event
                 )
         except HelperValidationError as exc:
+            active_state.finish_request(req_id, stop_event)
             emit(
                 {
                     "type": "error",
@@ -1771,6 +1881,7 @@ def main(mode: str) -> int:
                 }
             )
         except Exception as exc:
+            active_state.finish_request(req_id, stop_event)
             emit(
                 {
                     "type": "error",
@@ -1779,5 +1890,7 @@ def main(mode: str) -> int:
                     "message": str(exc),
                 }
             )
+        finally:
+            active_state.finish_request(req_id, stop_event)
 
     return 0
