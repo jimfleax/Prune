@@ -7,6 +7,7 @@ import {
 	mkdtempSync,
 	readFileSync,
 	realpathSync,
+	renameSync,
 	rmSync,
 	symlinkSync,
 	utimesSync,
@@ -18,6 +19,7 @@ import {
 	EngineEventBus,
 	type HelperProcessHandle,
 	type HelperTransport,
+	type JobExecutionContext,
 	JobSupervisor,
 	PrivilegeSessionManager,
 	PruneDatabase,
@@ -29,7 +31,10 @@ import {
 	type TestSandbox,
 } from "#bun/platform/test-shim.ts";
 import { AppError } from "#shared/errors.ts";
-import type { SystemCapabilities } from "#shared/schemas/system.ts";
+import type {
+	SystemCapabilities,
+	TrashItemDto,
+} from "#shared/schemas/system.ts";
 import {
 	cleanDirectoryContentsUnprivileged,
 	measureDirTree,
@@ -2141,6 +2146,571 @@ describe("CleanerService (sandboxed)", () => {
 		expect(db.getJob(job.jobId)?.status).toBe("succeeded");
 		expect(() => lstatSync(danglingSameFs)).toThrow();
 		expect(db.listTrashItems(false)).toHaveLength(1);
+	});
+
+	const makeEmptyCaps = (): SystemCapabilities => ({
+		distroId: "fedora",
+		distroName: "Fedora",
+		distroFamily: "fedora",
+		packageManagers: [],
+		snapshotTools: [],
+		isImmutableOs: false,
+		hasSystemd: false,
+		hasPolkitAgent: false,
+		hasHelperInstalled: false,
+		hasFwupd: false,
+		hasPkexec: false,
+		hasJournalctl: false,
+		hasSensors: false,
+		mounts: [],
+		excludedMounts: [],
+	});
+
+	const makeTestCtx = (
+		jobId: string,
+		signal: AbortSignal,
+	): JobExecutionContext => {
+		db.insertJob({
+			id: jobId,
+			domain: "cleaner",
+			kind: "cleanup_apply",
+			lane: "mutation",
+			status: "running",
+			cancelMode: "immediate",
+			progressPct: 0,
+			argvPreview: [],
+			createdAt: Date.now(),
+		});
+		return {
+			jobId,
+			signal,
+			log: () => {},
+			setPhase: () => {},
+		};
+	};
+
+	const seedTestJob = (jobId: string) => {
+		db.insertJob({
+			id: jobId,
+			domain: "cleaner",
+			kind: "cleanup_apply",
+			lane: "mutation",
+			status: "running",
+			cancelMode: "immediate",
+			progressPct: 0,
+			argvPreview: [],
+			createdAt: Date.now(),
+		});
+	};
+
+	const expectPreviewDrifted = (fn: () => unknown) => {
+		let caught: unknown;
+		try {
+			fn();
+		} catch (err) {
+			caught = err;
+		}
+		expect(caught).toBeInstanceOf(AppError);
+		expect((caught as AppError).code).toBe("PreviewDrifted");
+	};
+
+	test("downloads_old mid-loop Cancelled via applyTargets invalidates preview and DB snapshot", async () => {
+		const downloadsDir = join(env.homeDir, "Downloads");
+		mkdirSync(downloadsDir, { recursive: true });
+		const dl1 = join(downloadsDir, "old-1.iso");
+		const dl2 = join(downloadsDir, "old-2.iso");
+		writeFileSync(dl1, "A".repeat(4096));
+		writeFileSync(dl2, "B".repeat(4096));
+
+		const ac = new AbortController();
+		let renameCalls = 0;
+		const probeTrash = new TrashService(db, bus, {
+			rename: (oldPath, newPath) => {
+				renameSync(oldPath, newPath);
+				renameCalls += 1;
+				if (renameCalls === 1) {
+					ac.abort();
+				}
+			},
+		});
+		const futureEnv: CleanerEnvironment = {
+			...env,
+			nowMs: () => Date.now() + 95 * 24 * 60 * 60 * 1000,
+		};
+		const cleaner = new CleanerService({
+			supervisor,
+			db,
+			runner: createMockRunner(),
+			privilegeSession: new PrivilegeSessionManager(bus),
+			trashService: probeTrash,
+			getCapabilities: makeEmptyCaps,
+			env: futureEnv,
+		});
+
+		const preview = await cleaner.runPreviewNow();
+		expect(db.countScanSnapshots("cleaner-preview", "system")).toBe(1);
+
+		let caught: unknown;
+		try {
+			await cleaner.applyTargets(
+				makeTestCtx("job-dl-cancel", ac.signal),
+				["downloads_old"],
+				{ previewItems: preview.items },
+			);
+		} catch (err) {
+			caught = err;
+		}
+		expect(caught).toBeInstanceOf(AppError);
+		expect((caught as AppError).code).toBe("Cancelled");
+
+		expect(db.listTrashItems(false)).toHaveLength(1);
+		expect([dl1, dl2].filter((p) => existsSync(p))).toHaveLength(1);
+
+		const hist = db
+			.getActionHistory(10)
+			.filter((h) => h.jobId === "job-dl-cancel");
+		expect(
+			hist.filter(
+				(h) => h.actionType === "trash_stage" && h.status === "cancelled",
+			),
+		).toHaveLength(1);
+		expect(hist.filter((h) => h.actionType === "cleanup_apply")).toHaveLength(
+			0,
+		);
+
+		expect(cleaner.getLatestPreview()).toEqual({ items: [], previewHash: "" });
+		expect(db.countScanSnapshots("cleaner-preview", "system")).toBe(0);
+		expectPreviewDrifted(() =>
+			cleaner.startApply(["downloads_old"], {
+				expectedHash: preview.previewHash,
+			}),
+		);
+	});
+
+	test("downloads_old mid-loop FS error via startApply invalidates preview and DB snapshot", async () => {
+		const downloadsDir = join(env.homeDir, "Downloads");
+		mkdirSync(downloadsDir, { recursive: true });
+		const dl1 = join(downloadsDir, "old-1.iso");
+		const dl2 = join(downloadsDir, "old-2.iso");
+		writeFileSync(dl1, "A".repeat(4096));
+		writeFileSync(dl2, "B".repeat(4096));
+
+		let renameCalls = 0;
+		const probeTrash = new TrashService(db, bus, {
+			rename: (oldPath, newPath) => {
+				renameCalls += 1;
+				if (renameCalls === 2) {
+					const err = new Error(
+						"EACCES: permission denied",
+					) as NodeJS.ErrnoException;
+					err.code = "EACCES";
+					throw err;
+				}
+				renameSync(oldPath, newPath);
+			},
+		});
+		const futureEnv: CleanerEnvironment = {
+			...env,
+			nowMs: () => Date.now() + 95 * 24 * 60 * 60 * 1000,
+		};
+		const cleaner = new CleanerService({
+			supervisor,
+			db,
+			runner: createMockRunner(),
+			privilegeSession: new PrivilegeSessionManager(bus),
+			trashService: probeTrash,
+			getCapabilities: makeEmptyCaps,
+			env: futureEnv,
+		});
+
+		const preview = await cleaner.runPreviewNow();
+		const sub = cleaner.startApply(["downloads_old"], {
+			expectedHash: preview.previewHash,
+		});
+		const job = await waitForCleanerJob(db, sub.jobId);
+		expect(job.status).toBe("failed");
+
+		expect(db.listTrashItems(false)).toHaveLength(1);
+		expect([dl1, dl2].filter((p) => existsSync(p))).toHaveLength(1);
+
+		const hist = db.getActionHistory(10).filter((h) => h.jobId === sub.jobId);
+		expect(
+			hist.filter(
+				(h) => h.actionType === "trash_stage" && h.status === "failed",
+			),
+		).toHaveLength(1);
+		expect(cleaner.getLatestPreview()).toEqual({ items: [], previewHash: "" });
+		expect(db.countScanSnapshots("cleaner-preview", "system")).toBe(0);
+		expectPreviewDrifted(() =>
+			cleaner.startApply(["downloads_old"], {
+				expectedHash: preview.previewHash,
+			}),
+		);
+	});
+
+	test("prune_staging_trash mid-loop Cancelled via applyTargets invalidates preview and DB snapshot", async () => {
+		const seedDir = join(env.homeDir, "seed");
+		mkdirSync(seedDir, { recursive: true });
+		const f1 = join(seedDir, "staged-1.bin");
+		const f2 = join(seedDir, "staged-2.bin");
+		writeFileSync(f1, "A".repeat(4096));
+		writeFileSync(f2, "B".repeat(4096));
+		seedTestJob("seed-job");
+		trashService.stagePaths("seed-job", "cleaner", [f1, f2]);
+
+		const ac = new AbortController();
+		let rmCalls = 0;
+		const probeTrash = new TrashService(db, bus, {
+			rm: (p, opts) => {
+				rmSync(p, opts);
+				rmCalls += 1;
+				if (rmCalls === 1) {
+					ac.abort();
+				}
+			},
+		});
+		const cleaner = new CleanerService({
+			supervisor,
+			db,
+			runner: createMockRunner(),
+			privilegeSession: new PrivilegeSessionManager(bus),
+			trashService: probeTrash,
+			getCapabilities: makeEmptyCaps,
+			env,
+		});
+
+		const preview = await cleaner.runPreviewNow();
+		expect(db.countScanSnapshots("cleaner-preview", "system")).toBe(1);
+
+		let caught: unknown;
+		try {
+			await cleaner.applyTargets(
+				makeTestCtx("job-purge-cancel", ac.signal),
+				["prune_staging_trash"],
+				{ previewItems: preview.items },
+			);
+		} catch (err) {
+			caught = err;
+		}
+		expect(caught).toBeInstanceOf(AppError);
+		expect((caught as AppError).code).toBe("Cancelled");
+
+		expect(db.listTrashItems(false)).toHaveLength(1);
+		const hist = db
+			.getActionHistory(10)
+			.filter((h) => h.jobId === "job-purge-cancel");
+		expect(
+			hist.filter(
+				(h) => h.actionType === "trash_purge" && h.status === "cancelled",
+			),
+		).toHaveLength(1);
+		expect(hist.filter((h) => h.actionType === "cleanup_apply")).toHaveLength(
+			0,
+		);
+
+		expect(cleaner.getLatestPreview()).toEqual({ items: [], previewHash: "" });
+		expect(db.countScanSnapshots("cleaner-preview", "system")).toBe(0);
+		expectPreviewDrifted(() =>
+			cleaner.startApply(["prune_staging_trash"], {
+				confirmHighFriction: true,
+				expectedHash: preview.previewHash,
+			}),
+		);
+	});
+
+	test("prune_staging_trash mid-loop FS error via startApply invalidates preview and DB snapshot", async () => {
+		const seedDir = join(env.homeDir, "seed");
+		mkdirSync(seedDir, { recursive: true });
+		const f1 = join(seedDir, "staged-1.bin");
+		const f2 = join(seedDir, "staged-2.bin");
+		writeFileSync(f1, "A".repeat(4096));
+		writeFileSync(f2, "B".repeat(4096));
+		seedTestJob("seed-job");
+		trashService.stagePaths("seed-job", "cleaner", [f1, f2]);
+
+		let rmCalls = 0;
+		const probeTrash = new TrashService(db, bus, {
+			rm: (p, opts) => {
+				rmCalls += 1;
+				if (rmCalls === 2) {
+					const err = new Error(
+						"EPERM: operation not permitted",
+					) as NodeJS.ErrnoException;
+					err.code = "EPERM";
+					throw err;
+				}
+				rmSync(p, opts);
+			},
+		});
+		const cleaner = new CleanerService({
+			supervisor,
+			db,
+			runner: createMockRunner(),
+			privilegeSession: new PrivilegeSessionManager(bus),
+			trashService: probeTrash,
+			getCapabilities: makeEmptyCaps,
+			env,
+		});
+
+		const preview = await cleaner.runPreviewNow();
+		const sub = cleaner.startApply(["prune_staging_trash"], {
+			confirmHighFriction: true,
+			expectedHash: preview.previewHash,
+		});
+		const job = await waitForCleanerJob(db, sub.jobId);
+		expect(job.status).toBe("failed");
+
+		expect(db.listTrashItems(false)).toHaveLength(1);
+		const hist = db.getActionHistory(10).filter((h) => h.jobId === sub.jobId);
+		expect(
+			hist.filter(
+				(h) => h.actionType === "trash_purge" && h.status === "failed",
+			),
+		).toHaveLength(1);
+
+		expect(cleaner.getLatestPreview()).toEqual({ items: [], previewHash: "" });
+		expect(db.countScanSnapshots("cleaner-preview", "system")).toBe(0);
+		expectPreviewDrifted(() =>
+			cleaner.startApply(["prune_staging_trash"], {
+				confirmHighFriction: true,
+				expectedHash: preview.previewHash,
+			}),
+		);
+	});
+
+	test("EXDEV partial dir rm failure still fires onItemStaged and invalidates preview", async () => {
+		const downloadsDir = join(env.homeDir, "Downloads");
+		const oldDir = join(downloadsDir, "old-dir");
+		mkdirSync(oldDir, { recursive: true });
+		writeFileSync(join(oldDir, "nested.bin"), "N".repeat(4096));
+
+		const probeTrash = new TrashService(db, bus, {
+			rename: () => {
+				const err = new Error(
+					"EXDEV: cross-device link",
+				) as NodeJS.ErrnoException;
+				err.code = "EXDEV";
+				throw err;
+			},
+			rm: () => {
+				const err = new Error(
+					"EACCES: permission denied",
+				) as NodeJS.ErrnoException;
+				err.code = "EACCES";
+				throw err;
+			},
+		});
+		const futureEnv: CleanerEnvironment = {
+			...env,
+			nowMs: () => Date.now() + 95 * 24 * 60 * 60 * 1000,
+		};
+		const cleaner = new CleanerService({
+			supervisor,
+			db,
+			runner: createMockRunner(),
+			privilegeSession: new PrivilegeSessionManager(bus),
+			trashService: probeTrash,
+			getCapabilities: makeEmptyCaps,
+			env: futureEnv,
+		});
+
+		const preview = await cleaner.runPreviewNow();
+		const sub = cleaner.startApply(["downloads_old"], {
+			expectedHash: preview.previewHash,
+		});
+		const job = await waitForCleanerJob(db, sub.jobId);
+		expect(job.status).toBe("failed");
+
+		expect(db.listTrashItems(false)).toHaveLength(1);
+		expect(cleaner.getLatestPreview()).toEqual({ items: [], previewHash: "" });
+		expect(db.countScanSnapshots("cleaner-preview", "system")).toBe(0);
+	});
+
+	test("item-1 failure preserves preview & snapshot, and TrashService callbacks emit exact DTOs including 0-byte items", async () => {
+		// 1. Item-1 EACCES on downloads_old preserves preview & snapshot
+		const downloadsDir = join(env.homeDir, "Downloads");
+		mkdirSync(downloadsDir, { recursive: true });
+		const dl1 = join(downloadsDir, "fail-first.iso");
+		writeFileSync(dl1, "F".repeat(4096));
+
+		const failStageTrash = new TrashService(db, bus, {
+			rename: () => {
+				const err = new Error(
+					"EACCES: permission denied",
+				) as NodeJS.ErrnoException;
+				err.code = "EACCES";
+				throw err;
+			},
+		});
+		const futureEnv: CleanerEnvironment = {
+			...env,
+			nowMs: () => Date.now() + 95 * 24 * 60 * 60 * 1000,
+		};
+		const cleaner1 = new CleanerService({
+			supervisor,
+			db,
+			runner: createMockRunner(),
+			privilegeSession: new PrivilegeSessionManager(bus),
+			trashService: failStageTrash,
+			getCapabilities: makeEmptyCaps,
+			env: futureEnv,
+		});
+		const preview1 = await cleaner1.runPreviewNow();
+		const sub1 = cleaner1.startApply(["downloads_old"], {
+			expectedHash: preview1.previewHash,
+		});
+		expect((await waitForCleanerJob(db, sub1.jobId)).status).toBe("failed");
+		expect(cleaner1.getLatestPreview().previewHash).toBe(preview1.previewHash);
+		expect(db.countScanSnapshots("cleaner-preview", "system")).toBe(1);
+
+		// 2. Item-1 EPERM on prune_staging_trash preserves preview & snapshot
+		const seedDir = join(env.homeDir, "seed");
+		mkdirSync(seedDir, { recursive: true });
+		const s1 = join(seedDir, "staged-fail.bin");
+		writeFileSync(s1, "S".repeat(4096));
+		seedTestJob("seed-job-1");
+		trashService.stagePaths("seed-job-1", "cleaner", [s1]);
+
+		const failPurgeTrash = new TrashService(db, bus, {
+			rm: () => {
+				const err = new Error(
+					"EPERM: operation not permitted",
+				) as NodeJS.ErrnoException;
+				err.code = "EPERM";
+				throw err;
+			},
+		});
+		const cleaner2 = new CleanerService({
+			supervisor,
+			db,
+			runner: createMockRunner(),
+			privilegeSession: new PrivilegeSessionManager(bus),
+			trashService: failPurgeTrash,
+			getCapabilities: makeEmptyCaps,
+			env,
+		});
+		const preview2 = await cleaner2.runPreviewNow();
+		const snapshotsBefore2 = db.countScanSnapshots("cleaner-preview", "system");
+		const sub2 = cleaner2.startApply(["prune_staging_trash"], {
+			confirmHighFriction: true,
+			expectedHash: preview2.previewHash,
+		});
+		expect((await waitForCleanerJob(db, sub2.jobId)).status).toBe("failed");
+		expect(cleaner2.getLatestPreview().previewHash).toBe(preview2.previewHash);
+		expect(db.countScanSnapshots("cleaner-preview", "system")).toBe(
+			snapshotsBefore2,
+		);
+
+		// 3. Direct TrashService.stagePaths callback (0-byte item + partial fail on item 2)
+		const zeroFile = join(seedDir, "zero.bin");
+		const secondFile = join(seedDir, "second.bin");
+		writeFileSync(zeroFile, "");
+		writeFileSync(secondFile, "X".repeat(4096));
+
+		let stageRenameCalls = 0;
+		const cbStageTrash = new TrashService(db, bus, {
+			rename: (oldPath, newPath) => {
+				stageRenameCalls += 1;
+				if (stageRenameCalls === 2) {
+					const err = new Error(
+						"EACCES: permission denied",
+					) as NodeJS.ErrnoException;
+					err.code = "EACCES";
+					throw err;
+				}
+				renameSync(oldPath, newPath);
+			},
+		});
+		const expectedZeroOriginal = realpathSync(zeroFile);
+		const stagedEvents: TrashItemDto[] = [];
+		seedTestJob("cb-stage-job");
+		expect(() =>
+			cbStageTrash.stagePaths(
+				"cb-stage-job",
+				"cleaner",
+				[zeroFile, secondFile],
+				{
+					onItemStaged: (item) => stagedEvents.push(item),
+				},
+			),
+		).toThrow();
+		expect(stagedEvents).toHaveLength(1);
+		expect(stagedEvents[0]).toMatchObject({
+			jobId: "cb-stage-job",
+			originalPath: expectedZeroOriginal,
+			sizeBytes: 0,
+			isDir: false,
+			itemCount: 1,
+			status: "staged",
+			resolvedAt: null,
+		});
+
+		// 4. Direct TrashService.purgeItems callback (partial fail on item 2)
+		const activeIds = db.listTrashItems(false).map((t) => t.id);
+		expect(activeIds).toHaveLength(2);
+		let purgeRmCalls = 0;
+		const cbPurgeTrash = new TrashService(db, bus, {
+			rm: (p, opts) => {
+				purgeRmCalls += 1;
+				if (purgeRmCalls === 2) {
+					const err = new Error(
+						"EPERM: operation not permitted",
+					) as NodeJS.ErrnoException;
+					err.code = "EPERM";
+					throw err;
+				}
+				rmSync(p, opts);
+			},
+		});
+		const purgedEvents: TrashItemDto[] = [];
+		seedTestJob("cb-purge-job");
+		expect(() =>
+			cbPurgeTrash.purgeItems("cb-purge-job", activeIds, {
+				onItemPurged: (item) => purgedEvents.push(item),
+			}),
+		).toThrow();
+		expect(purgedEvents).toHaveLength(1);
+		expect(purgedEvents[0]).toMatchObject({
+			status: "purged",
+			resolvedAt: expect.any(Number),
+		});
+
+		// 5. 0-byte downloads_old item followed by item-2 failure still invalidates preview (record(0, 1))
+		const zeroDl = join(downloadsDir, "zero-dl.bin");
+		writeFileSync(zeroDl, "");
+		let zeroStageCalls = 0;
+		const zeroStageTrash = new TrashService(db, bus, {
+			rename: (oldPath, newPath) => {
+				zeroStageCalls += 1;
+				if (zeroStageCalls === 2) {
+					const err = new Error(
+						"EACCES: permission denied",
+					) as NodeJS.ErrnoException;
+					err.code = "EACCES";
+					throw err;
+				}
+				renameSync(oldPath, newPath);
+			},
+		});
+		const cleanerZero = new CleanerService({
+			supervisor,
+			db,
+			runner: createMockRunner(),
+			privilegeSession: new PrivilegeSessionManager(bus),
+			trashService: zeroStageTrash,
+			getCapabilities: makeEmptyCaps,
+			env: futureEnv,
+		});
+		const previewZero = await cleanerZero.runPreviewNow();
+		const subZero = cleanerZero.startApply(["downloads_old"], {
+			expectedHash: previewZero.previewHash,
+		});
+		expect((await waitForCleanerJob(db, subZero.jobId)).status).toBe("failed");
+		expect(cleanerZero.getLatestPreview()).toEqual({
+			items: [],
+			previewHash: "",
+		});
+		expect(db.countScanSnapshots("cleaner-preview", "system")).toBe(0);
 	});
 });
 

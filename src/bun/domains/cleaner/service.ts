@@ -82,6 +82,35 @@ function createApplyAccumulator(): ApplyAccumulator {
 	};
 }
 
+function createTargetMutationTracker(
+	acc: ApplyAccumulator,
+	targetId: CleanupTargetId,
+	includeHistory: boolean,
+): {
+	markMutated: () => void;
+	record: (freedBytes: number, stagedCount?: number) => void;
+} {
+	let pushed = false;
+	const markMutated = (): void => {
+		if (!pushed) {
+			pushed = true;
+			acc.applied.push(targetId);
+			if (includeHistory) {
+				acc.historyApplied.push(targetId);
+			}
+		}
+	};
+	const record = (freedBytes: number, stagedCount = 0): void => {
+		acc.freedBytes += freedBytes;
+		acc.stagedCount += stagedCount;
+		if (includeHistory) {
+			acc.historyFreedBytes += freedBytes;
+		}
+		markMutated();
+	};
+	return { markMutated, record };
+}
+
 export function planSafeTargets(
 	items: CleanupPreviewItem[],
 	caps: SystemCapabilities,
@@ -352,10 +381,7 @@ export class CleanerService {
 					caps,
 				);
 				if (result.applied) {
-					acc.applied.push(pid);
-					acc.freedBytes += result.freedBytes;
-					acc.historyApplied.push(pid);
-					acc.historyFreedBytes += result.freedBytes;
+					createTargetMutationTracker(acc, pid, true).record(result.freedBytes);
 				}
 			} catch (err) {
 				if (!opts.continueOnError || isFatalPrivilegeOrCancelError(err)) {
@@ -501,47 +527,30 @@ export class CleanerService {
 			logEntries?: boolean;
 		},
 	): void {
-		let targetRemoved = 0;
-		let pushed = false;
+		const tracker = createTargetMutationTracker(acc, targetId, true);
 
-		const markAppliedIfRemoved = () => {
-			if (!pushed && targetRemoved > 0) {
-				pushed = true;
-				acc.applied.push(targetId);
-				acc.historyApplied.push(targetId);
+		for (const dir of dirs) {
+			if (ctx.signal.aborted) {
+				throw new AppError("Cancelled", "Cleanup cancelled");
 			}
-		};
-
-		try {
-			for (const dir of dirs) {
-				if (ctx.signal.aborted) {
-					throw new AppError("Cancelled", "Cleanup cancelled");
-				}
-				const header = opts?.logHeader?.(dir);
-				if (header) {
-					ctx.log("meta", header);
-				}
-				const res = cleanDirectoryContentsUnprivileged(dir, {
-					signal: ctx.signal,
-					onRemoveEntry: opts?.logEntries
-						? (entryPath) => {
-								ctx.log("meta", `Removing ${entryPath}`);
-							}
-						: undefined,
-					onEntryFreed: (freed) => {
-						targetRemoved += 1;
-						acc.freedBytes += freed;
-						acc.historyFreedBytes += freed;
-						markAppliedIfRemoved();
-					},
-				});
-				if (res.removedCount > 0 && targetRemoved === 0) {
-					targetRemoved += res.removedCount;
-					markAppliedIfRemoved();
-				}
+			const header = opts?.logHeader?.(dir);
+			if (header) {
+				ctx.log("meta", header);
 			}
-		} finally {
-			markAppliedIfRemoved();
+			const res = cleanDirectoryContentsUnprivileged(dir, {
+				signal: ctx.signal,
+				onRemoveEntry: opts?.logEntries
+					? (entryPath) => {
+							ctx.log("meta", `Removing ${entryPath}`);
+						}
+					: undefined,
+				onEntryFreed: (freed) => {
+					tracker.record(freed);
+				},
+			});
+			if (res.removedCount > 0) {
+				tracker.markMutated();
+			}
 		}
 	}
 
@@ -605,31 +614,21 @@ export class CleanerService {
 			} else if (id === "downloads_old") {
 				const candidates = filterPresentPaths(preview.candidatePaths ?? []);
 				if (candidates.length > 0) {
-					const staged = this.trashService.stagePaths(
-						ctx.jobId,
-						"cleaner",
-						candidates,
-						{
-							confirmLargeCrossFs: opts.confirmLargeCrossFs,
-							signal: ctx.signal,
-						},
-					);
-					if (staged.stagedItems.length > 0) {
-						acc.stagedCount += staged.stagedItems.length;
-						acc.freedBytes += staged.totalBytes;
-						acc.applied.push(id);
-					}
+					const tracker = createTargetMutationTracker(acc, id, false);
+					this.trashService.stagePaths(ctx.jobId, "cleaner", candidates, {
+						confirmLargeCrossFs: opts.confirmLargeCrossFs,
+						signal: ctx.signal,
+						onItemStaged: (item) => tracker.record(item.sizeBytes, 1),
+					});
 				}
 			} else if (id === "prune_staging_trash") {
 				const activeIds = this.db.listTrashItems(false).map((t) => t.id);
 				if (activeIds.length > 0) {
-					const purged = this.trashService.purgeItems(ctx.jobId, activeIds, {
+					const tracker = createTargetMutationTracker(acc, id, false);
+					this.trashService.purgeItems(ctx.jobId, activeIds, {
 						signal: ctx.signal,
+						onItemPurged: (item) => tracker.record(item.sizeBytes),
 					});
-					if (purged.purgedCount > 0) {
-						acc.freedBytes += purged.purgedBytes;
-						acc.applied.push(id);
-					}
 				}
 			}
 		}
