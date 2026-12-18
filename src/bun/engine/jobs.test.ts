@@ -148,4 +148,117 @@ describe("JobSupervisor lockScope & markCommitted", () => {
 		expect(finalRecord?.status).toBe("succeeded");
 		expect(finalRecord?.progressPct).toBe(100);
 	});
+
+	test("onCommitGuardChanged emits edge-deduped transitions across setPhase, deferCancel, throw, unsubscribe, and overlapping multi-lane jobs", async () => {
+		const events: boolean[] = [];
+		const unsub = supervisor.onCommitGuardChanged((active) => {
+			events.push(active);
+		});
+
+		let releasePhase!: () => void;
+		const phaseGate = new Promise<void>((r) => {
+			releasePhase = r;
+		});
+
+		// 1) setPhase("committing", "commit-guarded") -> setProgress (no emit) -> setPhase("verifying", "immediate")
+		supervisor.submit({
+			domain: "updates",
+			kind: "pkg_upgrade",
+			lane: "mutation",
+			run: async (ctx) => {
+				ctx.setPhase("committing", "commit-guarded");
+				ctx.setProgress(50);
+				await phaseGate;
+				ctx.setPhase("verifying", "immediate");
+			},
+		});
+
+		await Bun.sleep(20);
+		expect(events).toEqual([true]);
+
+		releasePhase();
+		await Bun.sleep(20);
+		expect(events).toEqual([true, false]);
+
+		// 2) deferCancel() + throw (.finally() clears guard)
+		let releaseThrow!: () => void;
+		const throwGate = new Promise<void>((r) => {
+			releaseThrow = r;
+		});
+		supervisor.submit({
+			domain: "cleaner",
+			kind: "pkg_clean",
+			lane: "mutation",
+			run: async (ctx) => {
+				ctx.deferCancel();
+				await throwGate;
+				throw new Error("boom during commit");
+			},
+		});
+
+		await Bun.sleep(20);
+		expect(events).toEqual([true, false, true]);
+
+		releaseThrow();
+		await Bun.sleep(20);
+		expect(events).toEqual([true, false, true, false]);
+
+		// 3) 2 overlapping multi-lane commit-guarded jobs
+		let releaseLane1!: () => void;
+		let releaseLane2!: () => void;
+		const gate1 = new Promise<void>((r) => {
+			releaseLane1 = r;
+		});
+		const gate2 = new Promise<void>((r) => {
+			releaseLane2 = r;
+		});
+
+		supervisor.submit({
+			domain: "updates",
+			kind: "pkg_upgrade",
+			lane: "mutation",
+			run: async (ctx) => {
+				ctx.setPhase("committing", "commit-guarded");
+				await gate1;
+			},
+		});
+		await Bun.sleep(15);
+		expect(events).toEqual([true, false, true, false, true]);
+
+		supervisor.submit({
+			domain: "firmware-drivers",
+			kind: "fw_probe_commit",
+			lane: "probe",
+			run: async (ctx) => {
+				ctx.setPhase("committing", "commit-guarded");
+				await gate2;
+			},
+		});
+		await Bun.sleep(15);
+		// Second commit-guarded job must not re-emit true
+		expect(events).toEqual([true, false, true, false, true]);
+
+		releaseLane1();
+		await Bun.sleep(15);
+		// First job finishing while second is still guarded must not emit false
+		expect(events).toEqual([true, false, true, false, true]);
+
+		releaseLane2();
+		await Bun.sleep(15);
+		expect(events).toEqual([true, false, true, false, true, false]);
+
+		// 4) unsubscribe stops further notifications
+		unsub();
+		supervisor.submit({
+			domain: "updates",
+			kind: "pkg_upgrade",
+			lane: "mutation",
+			run: async (ctx) => {
+				ctx.setPhase("committing", "commit-guarded");
+				ctx.setPhase("verifying", "immediate");
+			},
+		});
+		await Bun.sleep(20);
+		expect(events).toEqual([true, false, true, false, true, false]);
+	});
 });
