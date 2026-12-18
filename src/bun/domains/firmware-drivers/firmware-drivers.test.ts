@@ -737,4 +737,148 @@ describe("FirmwareDriversService & hardware probes", () => {
 			]),
 		);
 	});
+
+	test("marks startApply committed after fwupd_update resolves despite deferred-cancel + shutdown race, while CommandFailed stays cancelled", async () => {
+		let frameCb: ((f: Record<string, unknown>) => void) | undefined;
+		let exitCb: ((code: number, stderr: string) => void) | undefined;
+		let activeReqId: string | null = null;
+		let resolveUpdateStarted!: () => void;
+		const updateStarted = new Promise<void>((r) => {
+			resolveUpdateStarted = r;
+		});
+		let resolveDeferred!: () => void;
+		const deferredSent = new Promise<void>((r) => {
+			resolveDeferred = r;
+		});
+		let resolveShutdownReceived!: () => void;
+		const shutdownReceived = new Promise<void>((r) => {
+			resolveShutdownReceived = r;
+		});
+		let mode: "commit-then-shutdown-race" | "command-failed-after-cancel" =
+			"commit-then-shutdown-race";
+
+		const transport: HelperTransport = {
+			async spawn(): Promise<HelperProcessHandle> {
+				setTimeout(() => {
+					frameCb?.({ type: "ready", protocol: 1, mode: "firmware", pid: 904 });
+				}, 5);
+				return {
+					sendLine: (line) => {
+						const req = JSON.parse(line) as {
+							id: string;
+							action: string;
+							target_id?: string;
+						};
+						if (req.action === "fwupd_update") {
+							activeReqId = req.id;
+							frameCb?.({
+								type: "phase",
+								id: req.id,
+								phase: "preparing",
+								cancel_mode: "immediate",
+							});
+							resolveUpdateStarted();
+						} else if (req.action === "cancel" && req.target_id) {
+							if (mode === "commit-then-shutdown-race") {
+								frameCb?.({
+									type: "cancel_deferred",
+									id: req.target_id,
+								});
+								resolveDeferred();
+							} else {
+								frameCb?.({
+									type: "error",
+									id: req.target_id,
+									code: "CommandFailed",
+									message: "fwupdmgr aborted with error",
+								});
+							}
+						} else if (req.action === "shutdown") {
+							resolveShutdownReceived();
+						}
+					},
+					onFrame: (cb) => {
+						frameCb = cb;
+					},
+					onExit: (cb) => {
+						exitCb = cb;
+					},
+					close: () => {
+						exitCb?.(0, "");
+					},
+				};
+			},
+		};
+
+		const priv = new PrivilegeSessionManager(bus, transport);
+		priv.configure({
+			helperInstalled: true,
+			helperPath: "/usr/lib/prune/prune-helper-session",
+			polkitAgentDetected: true,
+			leaseTimeout: "10m",
+		});
+
+		const powerDir = join(sandboxDir, "power-ac");
+		writePowerSupply(powerDir, "ac");
+		const svc = new FirmwareDriversService({
+			supervisor,
+			db,
+			runner: createNoopRunner(),
+			privilegeSession: priv,
+			getCapabilities: () => createTestCaps(true),
+			env: { sysPowerPath: powerDir },
+		});
+
+		// 1. Commit-guarded deferred cancel + shutdown race -> job 'succeeded'
+		const job1 = svc.startApply(["dev_a"], {
+			expectedVersions: { dev_a: "2.1" },
+		});
+		await updateStarted;
+		await supervisor.cancelJob(job1.jobId);
+		await deferredSent;
+		await Bun.sleep(10);
+		expect(db.getJob(job1.jobId)?.status).toBe("running");
+		expect(db.getJob(job1.jobId)?.cancelMode).toBe("commit-guarded");
+
+		// Transition to verifying/immediate as update finishes, then emit result
+		frameCb?.({
+			type: "phase",
+			id: activeReqId,
+			phase: "verifying",
+			cancel_mode: "immediate",
+		});
+		frameCb?.({
+			type: "result",
+			id: activeReqId,
+			ok: true,
+			data: { exitCode: 0 },
+		});
+
+		// Wait for helper shutdown to begin, then race cancelJob during shutdown
+		await shutdownReceived;
+		await supervisor.cancelJob(job1.jobId);
+		exitCb?.(0, "");
+		await Bun.sleep(40);
+
+		expect(db.getJob(job1.jobId)?.status).toBe("succeeded");
+		const h1 = db.getActionHistory().find((h) => h.jobId === job1.jobId);
+		expect(h1?.status).toBe("succeeded");
+
+		// 2. CommandFailed after cancel -> job 'cancelled' (markCommitted never called in catch)
+		mode = "command-failed-after-cancel";
+		const updateStarted2 = new Promise<void>((r) => {
+			resolveUpdateStarted = r;
+		});
+		const job2 = svc.startApply(["dev_b"], {
+			expectedVersions: { dev_b: "1.5" },
+		});
+		await updateStarted2;
+		await supervisor.cancelJob(job2.jobId);
+		exitCb?.(0, "");
+		await Bun.sleep(40);
+
+		expect(db.getJob(job2.jobId)?.status).toBe("cancelled");
+		const h2 = db.getActionHistory().find((h) => h.jobId === job2.jobId);
+		expect(h2?.status).toBe("cancelled");
+	});
 });
