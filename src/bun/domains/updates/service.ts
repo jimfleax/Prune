@@ -14,7 +14,7 @@ import {
 	throwIfAborted,
 } from "#bun/platform/exec.ts";
 import { probeOrphanPackages, probePowerSupply } from "#bun/platform/probes.ts";
-import { AppError } from "#shared/errors.ts";
+import { AppError, isFatalPrivilegeOrCancelError } from "#shared/errors.ts";
 import type {
 	JobSubmitResult,
 	PackageManagerId,
@@ -311,7 +311,7 @@ export class UpdatesService {
 
 	private evaluateSourcePolicy(
 		source: PackageManagerId,
-		createSnapshot?: boolean,
+		options?: { createSnapshot?: boolean; allowWithoutSnapshot?: boolean },
 	): SourcePolicyResult {
 		const caps = this.getCapabilities();
 		if (source === "zypper" || source === "snap") {
@@ -333,10 +333,10 @@ export class UpdatesService {
 		}
 
 		const settings = this.db.getSettings();
-		const wantsSnapshot =
+		let wantsSnapshot =
 			caps.snapshotTools.length > 0 &&
 			source !== "flatpak" &&
-			(createSnapshot ?? settings.snapshotsDefaultOn);
+			(options?.createSnapshot ?? settings.snapshotsDefaultOn);
 
 		if (wantsSnapshot) {
 			try {
@@ -344,12 +344,16 @@ export class UpdatesService {
 				const sfs = readStatfs("/");
 				const avail = Number(sfs.bavail) * Number(sfs.bsize);
 				if (avail < FIVE_GB) {
-					return {
-						allowed: false,
-						code: "LowSpace",
-						message: `Root filesystem has under 5 GB free (${avail} bytes); free space or proceed without snapshot`,
-						skipReason: "Under 5 GB free for pre-update snapshot",
-					};
+					if (options?.allowWithoutSnapshot) {
+						wantsSnapshot = false;
+					} else {
+						return {
+							allowed: false,
+							code: "LowSpace",
+							message: `Root filesystem has under 5 GB free (${avail} bytes); free space or proceed without snapshot`,
+							skipReason: "Under 5 GB free for pre-update snapshot",
+						};
+					}
 				}
 			} catch {
 				// Ignore statfs error; helper re-checks before snapshot_create_pre.
@@ -483,7 +487,10 @@ export class UpdatesService {
 	}
 
 	private validateApplyOptions(opts: ApplyUpdateOptions) {
-		const policy = this.evaluateSourcePolicy(opts.source, opts.createSnapshot);
+		const policy = this.evaluateSourcePolicy(opts.source, {
+			createSnapshot: opts.createSnapshot,
+			allowWithoutSnapshot: opts.allowWithoutSnapshot,
+		});
 		if (!policy.allowed) {
 			throw new AppError(policy.code, policy.message);
 		}
@@ -525,7 +532,12 @@ export class UpdatesService {
 					preSnapshotId = String(preRes.snapshotId);
 				}
 			} catch (snapErr) {
-				if (!opts.allowWithoutSnapshot) {
+				if (
+					!opts.allowWithoutSnapshot ||
+					isFatalPrivilegeOrCancelError(snapErr) ||
+					ctx.signal.aborted ||
+					(snapErr instanceof Error && snapErr.name === "AbortError")
+				) {
 					throw snapErr;
 				}
 				ctx.log(
