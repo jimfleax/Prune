@@ -1,6 +1,7 @@
 import { BrowserView, BrowserWindow, Tray, Updater } from "electrobun/main";
 import type { EventBusSink } from "#bun/engine/index.ts";
 import { acquireInstanceLock } from "#bun/engine/index.ts";
+import { createFullExitHandler } from "#bun/full-exit.ts";
 import { log } from "#bun/platform/logger.ts";
 import { BackendRuntime } from "#bun/runtime.ts";
 import { ok } from "#shared/errors.ts";
@@ -104,20 +105,17 @@ function createBusSink(): EventBusSink {
 	};
 }
 
-async function performFullExit(): Promise<void> {
-	const closed = await runtime.shutdown({
-		onCommitDeferred: () => syncTray(),
-		shouldAbortAfterCommit: () => activeWindow !== null && !quitRequested,
-	});
-	if (!closed) {
-		syncTray();
-		return;
-	}
-	activeTray?.remove();
-	activeTray = null;
-	await instanceLock.release();
-	process.exit(0);
-}
+const performFullExit = createFullExitHandler({
+	shutdown: (opts) => runtime.shutdown(opts),
+	syncTray,
+	removeTray: () => {
+		activeTray?.remove();
+		activeTray = null;
+	},
+	releaseLock: () => instanceLock.release(),
+	exit: (code) => process.exit(code),
+	shouldAbortAfterCommit: () => activeWindow !== null && !quitRequested,
+});
 
 function isCommitGuarded(): boolean {
 	return (
@@ -216,7 +214,7 @@ async function ensureMainWindow(): Promise<void> {
 	win.on("close", () => {
 		if (activeWindow === win) activeWindow = null;
 		runtime.onWindowHidden();
-		if (runtime.db.getSettings().keepInTray && !quitRequested) {
+		if (!quitRequested && runtime.db.getSettings().keepInTray) {
 			syncTray();
 			return;
 		}
