@@ -487,6 +487,39 @@ describe("OverviewService", () => {
 			expect(refreshArgs).toEqual([true, true]);
 			expect(overview.getCachedOverview()?.failedUnitsCount).toBe(0);
 		});
+
+		test("startSmartScan slow telemetry abort leaves getCachedOverview() null", async () => {
+			const caps = createCaps();
+			let telemetryStartedResolve: (() => void) | undefined;
+			const telemetryStarted = new Promise<void>((resolve) => {
+				telemetryStartedResolve = resolve;
+			});
+			let unblockTelemetry: (() => void) | undefined;
+
+			const { overview } = buildUnitOverview({
+				caps,
+				ports: {
+					telemetry: {
+						getLatestSnapshot: async () => {
+							telemetryStartedResolve?.();
+							await new Promise<void>((resolve) => {
+								unblockTelemetry = resolve;
+							});
+							return { failedUnits: ["cups.service"] };
+						},
+					},
+				},
+			});
+
+			const job = overview.startSmartScan(caps);
+			await telemetryStarted;
+			await supervisor.cancelJob(job.jobId);
+			unblockTelemetry?.();
+
+			const rec = await waitForJobTerminal(db, job.jobId);
+			expect(rec.status).toBe("cancelled");
+			expect(overview.getCachedOverview()).toBeNull();
+		});
 	});
 
 	describe("startOneTapOptimize state machine & progress weights", () => {
@@ -1418,6 +1451,117 @@ describe("OverviewService", () => {
 			expect(unprivStep?.status).toBe("cancelled");
 			expect(unprivStep?.detail).toBeUndefined();
 			expect(cancelReport?.skippedCount).toBe(1);
+		});
+
+		test("startOneTapOptimize verify_health slow telemetry abort preserves initial snapshot and marks verify_health cancelled", async () => {
+			const caps = createCaps({ hasHelperInstalled: false });
+			let telemetryCalls = 0;
+			let verifyTelemetryStartedResolve: (() => void) | undefined;
+			const verifyTelemetryStarted = new Promise<void>((resolve) => {
+				verifyTelemetryStartedResolve = resolve;
+			});
+			let unblockVerifyTelemetry: (() => void) | undefined;
+
+			const { overview } = buildUnitOverview({
+				caps,
+				ports: {
+					telemetry: {
+						getLatestSnapshot: async () => {
+							telemetryCalls += 1;
+							if (telemetryCalls === 1) {
+								return { failedUnits: [] };
+							}
+							verifyTelemetryStartedResolve?.();
+							await new Promise<void>((resolve) => {
+								unblockVerifyTelemetry = resolve;
+							});
+							return { failedUnits: ["broken.service"] };
+						},
+					},
+				},
+			});
+
+			const job = overview.startOneTapOptimize(caps, { networkOnline: true });
+			await verifyTelemetryStarted;
+			const initialCached = overview.getCachedOverview();
+			expect(initialCached).not.toBeNull();
+			expect(initialCached?.failedUnitsCount).toBe(0);
+
+			await supervisor.cancelJob(job.jobId);
+			unblockVerifyTelemetry?.();
+
+			const rec = await waitForJobTerminal(db, job.jobId);
+			expect(rec.status).toBe("cancelled");
+
+			const report = overview.getLatestOneTapReport();
+			expect(report?.phase).toBe("cancelled");
+			expect(report?.steps.find((s) => s.id === "verify_health")?.status).toBe(
+				"cancelled",
+			);
+			expect(overview.getCachedOverview()?.scannedAt).toBe(
+				initialCached?.scannedAt,
+			);
+			expect(overview.getCachedOverview()?.failedUnitsCount).toBe(0);
+		});
+
+		test("pre-entry abort during checkNetworkOnline leaves probes at 0", async () => {
+			const caps = createCaps({ hasHelperInstalled: false });
+			let probeCalls = 0;
+			let onlineStartedResolve: (() => void) | undefined;
+			const onlineStarted = new Promise<void>((resolve) => {
+				onlineStartedResolve = resolve;
+			});
+			let unblockOnline: (() => void) | undefined;
+
+			const { overview } = buildUnitOverview({
+				caps,
+				env: {
+					checkNetworkOnline: async () => {
+						onlineStartedResolve?.();
+						await new Promise<void>((resolve) => {
+							unblockOnline = resolve;
+						});
+						return true;
+					},
+				},
+				ports: {
+					cleaner: {
+						runPreviewNow: async () => {
+							probeCalls += 1;
+							return { items: [] };
+						},
+						getOneTapSafeTargets: safeTargetsFromItems,
+					},
+					telemetry: {
+						getLatestSnapshot: async () => {
+							probeCalls += 1;
+							return { failedUnits: [] };
+						},
+					},
+					updates: {
+						probeSummary: async () => {
+							probeCalls += 1;
+							return makeUpdateSummary();
+						},
+					},
+					firmware: {
+						probeReportNow: async () => {
+							probeCalls += 1;
+							return { firmwareUpdates: [] };
+						},
+					},
+				},
+			});
+
+			const job = overview.startOneTapOptimize(caps);
+			await onlineStarted;
+			await supervisor.cancelJob(job.jobId);
+			unblockOnline?.();
+
+			const rec = await waitForJobTerminal(db, job.jobId);
+			expect(rec.status).toBe("cancelled");
+			expect(probeCalls).toBe(0);
+			expect(overview.getCachedOverview()).toBeNull();
 		});
 	});
 
