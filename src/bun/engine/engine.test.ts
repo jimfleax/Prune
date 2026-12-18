@@ -1715,7 +1715,7 @@ describe("PruneDatabase & JobSupervisor", () => {
 				argvPreview: [],
 				createdAt: clock,
 			});
-			const staged = seeder.stagePaths("job_res_exdev", "storage", [f1, f2]);
+			const staged = seeder.stagePaths("job_res_exdev", "storage", [f2, f1]);
 			const item1 = staged.stagedItems.find((i) => i.originalPath === f1);
 			const item2 = staged.stagedItems.find((i) => i.originalPath === f2);
 			if (!item1 || !item2) throw new Error("Expected 2 items");
@@ -1723,12 +1723,10 @@ describe("PruneDatabase & JobSupervisor", () => {
 			trashUpdates.length = 0;
 			clock += 100;
 
-			let renameCalls = 0;
 			const restoreService = new TrashService(db, bus, {
 				now: () => clock,
 				rename: (oldPath, newPath) => {
-					renameCalls += 1;
-					if (renameCalls === 2) {
+					if (oldPath === item2.stagedPath) {
 						const err = new Error("EXDEV") as NodeJS.ErrnoException;
 						err.code = "EXDEV";
 						throw err;
