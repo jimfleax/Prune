@@ -890,6 +890,105 @@ describe("FirmwareDriversService & hardware probes", () => {
 		expect(h2?.status).toBe("cancelled");
 	});
 
+	test("startApply with cancel_deferred + CommandFailed (no verifying) sets both jobs.status and action_history.status to failed", async () => {
+		let frameCb: ((frame: Record<string, unknown>) => void) | undefined;
+		let exitCb: ((code: number, stderr: string) => void) | undefined;
+		let activeReqId = "";
+		let resolveStarted!: () => void;
+		const started = new Promise<void>((r) => {
+			resolveStarted = r;
+		});
+
+		const transport: HelperTransport = {
+			async spawn(): Promise<HelperProcessHandle> {
+				setTimeout(() => {
+					frameCb?.({
+						type: "ready",
+						protocol: 1,
+						mode: "session",
+						pid: 9301,
+					});
+				}, 5);
+				return {
+					sendLine: (line) => {
+						const req = JSON.parse(line) as {
+							id: string;
+							action: string;
+							target_id?: string;
+						};
+						if (req.action === "shutdown") {
+							exitCb?.(0, "");
+							return;
+						}
+						if (req.action === "fwupd_update") {
+							activeReqId = req.id;
+							frameCb?.({
+								type: "phase",
+								id: req.id,
+								phase: "preparing",
+								cancel_mode: "immediate",
+							});
+							resolveStarted();
+						} else if (req.action === "cancel" && req.target_id) {
+							frameCb?.({
+								type: "cancel_deferred",
+								id: req.target_id,
+							});
+							frameCb?.({
+								type: "error",
+								id: activeReqId,
+								code: "CommandFailed",
+								message: "flash failed mid-commit",
+							});
+						}
+					},
+					onFrame: (cb) => {
+						frameCb = cb;
+					},
+					onExit: (cb) => {
+						exitCb = cb;
+					},
+					close: () => {},
+				};
+			},
+		};
+
+		const priv = new PrivilegeSessionManager(bus, transport);
+		priv.configure({
+			helperInstalled: true,
+			helperPath: "/usr/lib/prune/prune-helper-session",
+			polkitAgentDetected: true,
+			leaseTimeout: "10m",
+		});
+
+		const powerDir = join(sandboxDir, "power-ac");
+		writePowerSupply(powerDir, "ac");
+		const svc = new FirmwareDriversService({
+			supervisor,
+			db,
+			runner: createNoopRunner(),
+			privilegeSession: priv,
+			getCapabilities: () => createTestCaps(true),
+			env: {
+				sysPowerPath: powerDir,
+				sysPciPath: join(sandboxDir, "missing-pci"),
+				efiVarsDir: join(sandboxDir, "missing-efivars"),
+			},
+		});
+
+		const job = svc.startApply(["dev_deferred_fail"], {
+			expectedVersions: { dev_deferred_fail: "2.0" },
+		});
+		await started;
+		await supervisor.cancelJob(job.jobId);
+		await Bun.sleep(50);
+
+		expect(db.getJob(job.jobId)?.status).toBe("failed");
+		const history = db.getActionHistory().find((h) => h.jobId === job.jobId);
+		expect(history?.status).toBe("failed");
+		expect(history?.summary).toContain("Failed firmware update");
+	});
+
 	test("probeReportNow uses /sys PCI uevent probes and only runs fwupdmgr get-updates --json when hasFwupd is true", async () => {
 		const powerDir = join(sandboxDir, "power-ac");
 		writePowerSupply(powerDir, "ac");

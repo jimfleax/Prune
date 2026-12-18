@@ -2,10 +2,11 @@ import { createHash, randomUUID } from "node:crypto";
 import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { release } from "node:os";
 import { join } from "node:path";
-import type {
-	JobSupervisor,
-	PrivilegeSessionManager,
-	PruneDatabase,
+import {
+	isJobCancelled,
+	type JobSupervisor,
+	type PrivilegeSessionManager,
+	type PruneDatabase,
 } from "#bun/engine/index.ts";
 import { type CommandRunner, throwIfAborted } from "#bun/platform/exec.ts";
 import { probePowerSupply } from "#bun/platform/probes.ts";
@@ -379,8 +380,7 @@ export class FirmwareDriversService {
 					ctx.setProgress(100);
 				} catch (err) {
 					const isCancelled =
-						ctx.signal.aborted ||
-						(err instanceof AppError && err.code === "Cancelled") ||
+						isJobCancelled(ctx, err) ||
 						(err instanceof Error && err.name === "AbortError");
 					const reason = err instanceof Error ? err.message : String(err);
 
