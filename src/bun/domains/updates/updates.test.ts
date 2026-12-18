@@ -14,6 +14,7 @@ import {
 	EngineEventBus,
 	type HelperProcessHandle,
 	type HelperTransport,
+	type JobExecutionContext,
 	JobSupervisor,
 	PrivilegeSessionManager,
 	PruneDatabase,
@@ -979,6 +980,380 @@ describe("Updates parsers & UpdatesService", () => {
 			code: "Cancelled",
 		});
 		expect(orphanAbortSvc.getCachedSummary()?.lastCheckedAt).toBe(1000);
+	});
+
+	test("allowWithoutSnapshot skips snapshot under LowSpace while preserving ValidationError and ImmutableOs", async () => {
+		const createMockTransport = (actions: string[]): HelperTransport => ({
+			async spawn(): Promise<HelperProcessHandle> {
+				let frameCb: ((f: Record<string, unknown>) => void) | undefined;
+				setTimeout(() => {
+					frameCb?.({ type: "ready", protocol: 1, mode: "session", pid: 901 });
+				}, 5);
+				return {
+					sendLine: (line) => {
+						const req = JSON.parse(line) as { id: string; action: string };
+						if (req.action === "shutdown") return;
+						actions.push(req.action);
+						setTimeout(() => {
+							frameCb?.({
+								type: "result",
+								id: req.id,
+								ok: true,
+								data: { exitCode: 0 },
+							});
+						}, 5);
+					},
+					onFrame: (cb) => {
+						frameCb = cb;
+					},
+					onExit: () => {},
+					close: () => {},
+				};
+			},
+		});
+
+		for (const createSnapshot of [true, undefined] as const) {
+			const actions: string[] = [];
+			const { svc } = createService({
+				transport: createMockTransport(actions),
+				env: { statfs: ONE_GB_STATFS },
+			});
+			const submitted = svc.startApply({
+				source: "dnf",
+				createSnapshot,
+				allowWithoutSnapshot: true,
+				expectedCount: 1,
+			});
+			const job = await waitForJobTerminal(db, submitted.jobId);
+			expect(job.status).toBe("succeeded");
+			expect(actions).toEqual(["pkg_upgrade"]);
+			expect(db.getActionHistory(5)[0]?.rollbackRef ?? null).toBeNull();
+		}
+
+		// Direct applyWithPrivilegedSession path
+		const directActions: string[] = [];
+		const { svc: directSvc, priv: directPriv } = createService({
+			transport: createMockTransport(directActions),
+			env: { statfs: ONE_GB_STATFS },
+		});
+		db.insertJob({
+			id: "direct-low-space",
+			domain: "updates",
+			kind: "pkg_upgrade",
+			lane: "mutation",
+			lockScope: "pkg-db",
+			status: "running",
+			cancelMode: "immediate",
+			progressPct: 0,
+			argvPreview: ["dnf", "upgrade"],
+			createdAt: Date.now(),
+			startedAt: Date.now(),
+		});
+		const directCtx: JobExecutionContext = {
+			jobId: "direct-low-space",
+			signal: new AbortController().signal,
+			log: () => {},
+			setProgress: () => {},
+			setPhase: () => {},
+			deferCancel: () => {},
+		};
+		const directResult = await directPriv.runJobTask(
+			"session",
+			directCtx,
+			async (session) =>
+				directSvc.applyWithPrivilegedSession(directCtx, session, {
+					source: "dnf",
+					createSnapshot: true,
+					allowWithoutSnapshot: true,
+					expectedCount: 1,
+				}),
+		);
+		expect(directActions).toEqual(["pkg_upgrade"]);
+		expect(directResult.preSnapshotId).toBeUndefined();
+		expect(directResult.postSnapshotId).toBeUndefined();
+		expect(db.getActionHistory(5)[0]?.rollbackRef ?? null).toBeNull();
+
+		// allowWithoutSnapshot: false still rejects with LowSpace
+		const { svc: strictSvc } = createService({
+			transport: createMockTransport([]),
+			env: { statfs: ONE_GB_STATFS },
+		});
+		expect(() =>
+			strictSvc.startApply({
+				source: "dnf",
+				createSnapshot: true,
+				allowWithoutSnapshot: false,
+				expectedCount: 1,
+			}),
+		).toThrow(expect.objectContaining({ code: "LowSpace" }));
+
+		// ValidationError (zypper) and ImmutableOs still throw even with allowWithoutSnapshot: true
+		const { svc: zypperSvc } = createService({
+			caps: makeCaps({ packageManagers: ["zypper"] }),
+			env: { statfs: ONE_GB_STATFS },
+		});
+		expect(() =>
+			zypperSvc.startApply({
+				source: "zypper",
+				createSnapshot: true,
+				allowWithoutSnapshot: true,
+			}),
+		).toThrow(expect.objectContaining({ code: "ValidationError" }));
+
+		const { svc: immutableSvc } = createService({
+			caps: makeCaps({ isImmutableOs: true }),
+			env: { statfs: ONE_GB_STATFS },
+		});
+		expect(() =>
+			immutableSvc.startApply({
+				source: "dnf",
+				createSnapshot: true,
+				allowWithoutSnapshot: true,
+			}),
+		).toThrow(expect.objectContaining({ code: "ImmutableOs" }));
+	});
+
+	test("allowWithoutSnapshot falls back to pkg_upgrade when snapshot_create_pre fails non-fatally", async () => {
+		const statfsVariants = [
+			TEN_GB_STATFS,
+			() => {
+				throw new Error("statfs unavailable");
+			},
+		];
+
+		for (const statfs of statfsVariants) {
+			const actions: string[] = [];
+			const transport: HelperTransport = {
+				async spawn(): Promise<HelperProcessHandle> {
+					let frameCb: ((f: Record<string, unknown>) => void) | undefined;
+					setTimeout(() => {
+						frameCb?.({
+							type: "ready",
+							protocol: 1,
+							mode: "session",
+							pid: 902,
+						});
+					}, 5);
+					return {
+						sendLine: (line) => {
+							const req = JSON.parse(line) as { id: string; action: string };
+							if (req.action === "shutdown") return;
+							actions.push(req.action);
+							setTimeout(() => {
+								if (req.action === "snapshot_create_pre") {
+									frameCb?.({
+										type: "error",
+										id: req.id,
+										code: "CommandFailed",
+										message: "snapper pre failed",
+									});
+								} else {
+									frameCb?.({
+										type: "result",
+										id: req.id,
+										ok: true,
+										data: { exitCode: 0 },
+									});
+								}
+							}, 5);
+						},
+						onFrame: (cb) => {
+							frameCb = cb;
+						},
+						onExit: () => {},
+						close: () => {},
+					};
+				},
+			};
+
+			const { svc } = createService({
+				transport,
+				env: { statfs },
+			});
+			const job = await waitForJobTerminal(
+				db,
+				svc.startApply({
+					source: "dnf",
+					createSnapshot: true,
+					allowWithoutSnapshot: true,
+					expectedCount: 1,
+				}).jobId,
+			);
+			expect(job.status).toBe("succeeded");
+			expect(actions).toEqual(["snapshot_create_pre", "pkg_upgrade"]);
+			expect(db.getActionHistory(5)[0]?.rollbackRef ?? null).toBeNull();
+		}
+	});
+
+	test("allowWithoutSnapshot rethrows fatal privilege/cancel errors and aborts from snapshot_create_pre", async () => {
+		const fatalCodes = [
+			"PolkitDenied",
+			"AgentMissing",
+			"HelperNotInstalled",
+			"Cancelled",
+		] as const;
+
+		for (const code of fatalCodes) {
+			const actions: string[] = [];
+			const transport: HelperTransport = {
+				async spawn(): Promise<HelperProcessHandle> {
+					let frameCb: ((f: Record<string, unknown>) => void) | undefined;
+					setTimeout(() => {
+						frameCb?.({
+							type: "ready",
+							protocol: 1,
+							mode: "session",
+							pid: 903,
+						});
+					}, 5);
+					return {
+						sendLine: (line) => {
+							const req = JSON.parse(line) as { id: string; action: string };
+							if (req.action === "shutdown") return;
+							actions.push(req.action);
+							setTimeout(() => {
+								frameCb?.({
+									type: "error",
+									id: req.id,
+									code,
+									message: `${code} during pre snapshot`,
+								});
+							}, 5);
+						},
+						onFrame: (cb) => {
+							frameCb = cb;
+						},
+						onExit: () => {},
+						close: () => {},
+					};
+				},
+			};
+
+			const { svc } = createService({
+				transport,
+				env: { statfs: TEN_GB_STATFS },
+			});
+			const job = await waitForJobTerminal(
+				db,
+				svc.startApply({
+					source: "dnf",
+					createSnapshot: true,
+					allowWithoutSnapshot: true,
+					expectedCount: 1,
+				}).jobId,
+			);
+			expect(actions).toEqual(["snapshot_create_pre"]);
+			expect(db.getActionHistory(5)).toEqual([]);
+			if (code === "Cancelled") {
+				expect(job.status).toBe("cancelled");
+				expect(job.errorCode).toBeUndefined();
+			} else {
+				expect(job.status).toBe("failed");
+				expect(job.errorCode).toBe(code);
+			}
+		}
+
+		// Pre-ready exit 126 (PolkitDenied) and 127 (AgentMissing)
+		for (const [exitCode, expectedCode] of [
+			[126, "PolkitDenied"],
+			[127, "AgentMissing"],
+		] as const) {
+			const actions: string[] = [];
+			const transport: HelperTransport = {
+				async spawn(): Promise<HelperProcessHandle> {
+					let exitCb: Parameters<HelperProcessHandle["onExit"]>[0] | undefined;
+					setTimeout(() => {
+						exitCb?.(exitCode, "");
+					}, 5);
+					return {
+						sendLine: (line) => {
+							const req = JSON.parse(line) as { action: string };
+							actions.push(req.action);
+						},
+						onFrame: () => {},
+						onExit: (cb) => {
+							exitCb = cb;
+						},
+						close: () => {},
+					};
+				},
+			};
+
+			const { svc } = createService({
+				transport,
+				env: { statfs: TEN_GB_STATFS },
+			});
+			const job = await waitForJobTerminal(
+				db,
+				svc.startApply({
+					source: "dnf",
+					createSnapshot: true,
+					allowWithoutSnapshot: true,
+					expectedCount: 1,
+				}).jobId,
+			);
+			expect(actions).toEqual([]);
+			expect(db.getActionHistory(5)).toEqual([]);
+			expect(job.status).toBe("failed");
+			expect(job.errorCode).toBe(expectedCode);
+		}
+
+		// Mid-flight supervisor.cancelJob while snapshot_create_pre is pending -> CommandFailed must NOT fall back to pkg_upgrade
+		const cancelActions: string[] = [];
+		let preReqId: string | null = null;
+		let cancelFrameCb: ((f: Record<string, unknown>) => void) | undefined;
+		const cancelTransport: HelperTransport = {
+			async spawn(): Promise<HelperProcessHandle> {
+				setTimeout(() => {
+					cancelFrameCb?.({
+						type: "ready",
+						protocol: 1,
+						mode: "session",
+						pid: 904,
+					});
+				}, 5);
+				return {
+					sendLine: (line) => {
+						const req = JSON.parse(line) as { id: string; action: string };
+						if (req.action === "shutdown" || req.action === "cancel") return;
+						cancelActions.push(req.action);
+						if (req.action === "snapshot_create_pre") {
+							preReqId = req.id;
+						}
+					},
+					onFrame: (cb) => {
+						cancelFrameCb = cb;
+					},
+					onExit: () => {},
+					close: () => {},
+				};
+			},
+		};
+		const { svc: cancelSvc } = createService({
+			transport: cancelTransport,
+			env: { statfs: TEN_GB_STATFS },
+		});
+		const cancelSubmit = cancelSvc.startApply({
+			source: "dnf",
+			createSnapshot: true,
+			allowWithoutSnapshot: true,
+			expectedCount: 1,
+		});
+		while (!preReqId) {
+			await Bun.sleep(5);
+		}
+		await supervisor.cancelJob(cancelSubmit.jobId);
+		cancelFrameCb?.({
+			type: "error",
+			id: preReqId,
+			code: "CommandFailed",
+			message: "snapshot aborted",
+		});
+		const cancelledJob = await waitForJobTerminal(db, cancelSubmit.jobId);
+		expect(cancelActions).toEqual(["snapshot_create_pre"]);
+		expect(cancelledJob.status).toBe("cancelled");
+		expect(cancelledJob.errorCode).toBeUndefined();
+		expect(db.getActionHistory(5)).toEqual([]);
 	});
 });
 
