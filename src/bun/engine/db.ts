@@ -58,6 +58,7 @@ const MIGRATIONS: Array<{ version: string; sql: string }> = [
 ];
 
 const DAY_MS = 86_400_000;
+const ORDER_BY_CREATED_DESC = "ORDER BY created_at DESC, rowid DESC";
 
 const TRASH_RETENTION_MS: Record<SettingsDto["trashAutoPurge"], number | null> =
 	{
@@ -237,7 +238,7 @@ export class PruneDatabase {
 	listJobs(limit = 50): JobRecord[] {
 		const rows = this.db
 			.query(
-				"SELECT id, domain, kind, lane, lock_scope, status, cancel_mode, dedupe_key, progress_pct, phase, argv_preview_json, error_code, error_message, created_at, started_at, finished_at FROM jobs ORDER BY created_at DESC LIMIT ?",
+				`SELECT id, domain, kind, lane, lock_scope, status, cancel_mode, dedupe_key, progress_pct, phase, argv_preview_json, error_code, error_message, created_at, started_at, finished_at FROM jobs ${ORDER_BY_CREATED_DESC} LIMIT ?`,
 			)
 			.all(limit) as JobRow[];
 
@@ -389,9 +390,10 @@ export class PruneDatabase {
 	}
 
 	listTrashItems(includeResolved = false): TrashItemDto[] {
-		const query = includeResolved
-			? "SELECT id, job_id, original_path, staged_path, size_bytes, is_dir, item_count, status, created_at, expires_at, resolved_at FROM trash_items ORDER BY created_at DESC"
-			: "SELECT id, job_id, original_path, staged_path, size_bytes, is_dir, item_count, status, created_at, expires_at, resolved_at FROM trash_items WHERE status IN ('staging', 'staged') ORDER BY created_at DESC";
+		const whereClause = includeResolved
+			? ""
+			: " WHERE status IN ('staging', 'staged')";
+		const query = `SELECT id, job_id, original_path, staged_path, size_bytes, is_dir, item_count, status, created_at, expires_at, resolved_at FROM trash_items${whereClause} ${ORDER_BY_CREATED_DESC}`;
 
 		const rows = this.db.query(query).all() as Array<{
 			id: string;
@@ -459,7 +461,7 @@ export class PruneDatabase {
 	getActionHistory(limit = 100): ActionHistoryDto[] {
 		const rows = this.db
 			.query(
-				"SELECT id, job_id, domain, action_type, summary, bytes_delta, rollback_ref, inspector_json, status, created_at FROM action_history ORDER BY created_at DESC LIMIT ?",
+				`SELECT id, job_id, domain, action_type, summary, bytes_delta, rollback_ref, inspector_json, status, created_at FROM action_history ${ORDER_BY_CREATED_DESC} LIMIT ?`,
 			)
 			.all(limit) as Array<{
 			id: string;
@@ -554,7 +556,7 @@ export class PruneDatabase {
 	getLatestScanSnapshot<T>(kind: string, rootPath: string): T | null {
 		const row = this.db
 			.query(
-				"SELECT payload_json FROM scan_snapshots WHERE kind = ? AND root_path = ? ORDER BY created_at DESC LIMIT 1",
+				`SELECT payload_json FROM scan_snapshots WHERE kind = ? AND root_path = ? ${ORDER_BY_CREATED_DESC} LIMIT 1`,
 			)
 			.get(kind, rootPath) as { payload_json: string } | null;
 		if (!row) return null;
@@ -958,7 +960,7 @@ export class PruneDatabase {
 				DELETE FROM scan_snapshots
 				WHERE id NOT IN (
 					SELECT id FROM (
-						SELECT id, ROW_NUMBER() OVER (PARTITION BY kind, root_path ORDER BY created_at DESC) AS rn
+						SELECT id, ROW_NUMBER() OVER (PARTITION BY kind, root_path ${ORDER_BY_CREATED_DESC}) AS rn
 						FROM scan_snapshots
 					) WHERE rn <= 5
 				);
@@ -972,7 +974,7 @@ export class PruneDatabase {
 					 WHERE status IN ('succeeded', 'failed', 'cancelled', 'interrupted')
 					   AND created_at < ?
 					   AND id NOT IN (SELECT job_id FROM trash_items)
-					   AND id NOT IN (SELECT id FROM jobs ORDER BY created_at DESC LIMIT 500)`,
+					   AND id NOT IN (SELECT id FROM jobs ${ORDER_BY_CREATED_DESC} LIMIT 500)`,
 				)
 				.run(ninetyDaysAgo);
 		});

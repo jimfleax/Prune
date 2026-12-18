@@ -207,3 +207,216 @@ describe("Settings schema validation & PruneDatabase settings (sandboxed)", () =
 		await manager.lock({ force: true });
 	});
 });
+
+describe("PruneDatabase created_at tie-breaking (sandboxed)", () => {
+	let sandboxDir: string;
+	let dbPath: string;
+	let db: PruneDatabase | null;
+
+	const now = 1_700_000_000_000;
+
+	const makeJob = (
+		id: string,
+		createdAt: number,
+		status: "succeeded" | "queued" = "succeeded",
+	) => ({
+		id,
+		domain: "cleaner" as const,
+		kind: "clean",
+		lane: "mutation" as const,
+		status,
+		cancelMode: "immediate" as const,
+		progressPct: 100,
+		argvPreview: [],
+		createdAt,
+	});
+
+	beforeEach(() => {
+		sandboxDir = mkdtempSync("/tmp/prune-sandbox-db-");
+		writeFileSync(
+			join(sandboxDir, ".prune-test-sandbox"),
+			"PRUNE_TEST_SANDBOX_V1\n",
+		);
+		dbPath = join(sandboxDir, "prune.db");
+		db = new PruneDatabase(dbPath);
+	});
+
+	afterEach(() => {
+		db?.close();
+		db = null;
+		rmSync(sandboxDir, { recursive: true, force: true });
+	});
+
+	test("getLatestScanSnapshot, getCachedOverview, and getLatestOneTapReport return newest rowid on identical created_at ms", () => {
+		if (!db) throw new Error("db not initialized");
+		for (const seq of [1, 2, 3]) {
+			db.saveScanSnapshot(
+				"cleaner-preview",
+				"/home/user",
+				{ seq },
+				0,
+				0,
+				0,
+				now,
+			);
+			db.saveScanSnapshot("smart-scan", "system", { seq }, 0, 0, 0, now);
+			db.saveScanSnapshot("one-tap-report", "system", { seq }, 0, 0, 0, now);
+		}
+
+		expect(
+			db.getLatestScanSnapshot<{ seq: number }>(
+				"cleaner-preview",
+				"/home/user",
+			),
+		).toEqual({ seq: 3 });
+		expect(db.getCachedOverview() as unknown as { seq: number }).toEqual({
+			seq: 3,
+		});
+		expect(db.getLatestOneTapReport() as unknown as { seq: number }).toEqual({
+			seq: 3,
+		});
+	});
+
+	test("pruneRetention keeps newest 5 same-ms cleaner-preview snapshots and both updates-summary rows", () => {
+		if (!db) throw new Error("db not initialized");
+		for (let seq = 1; seq <= 7; seq++) {
+			db.saveScanSnapshot(
+				"cleaner-preview",
+				"/tmp/root",
+				{ seq },
+				0,
+				0,
+				0,
+				now,
+			);
+		}
+		for (let seq = 1; seq <= 2; seq++) {
+			db.saveScanSnapshot("updates-summary", "system", { seq }, 0, 0, 0, now);
+		}
+
+		db.pruneRetention(now);
+		db.close();
+		db = null;
+
+		const rawDb = new Database(dbPath);
+		const cleanerRows = rawDb
+			.query(
+				"SELECT payload_json FROM scan_snapshots WHERE kind = ? AND root_path = ? ORDER BY rowid ASC",
+			)
+			.all("cleaner-preview", "/tmp/root") as Array<{ payload_json: string }>;
+		const updateRows = rawDb
+			.query(
+				"SELECT payload_json FROM scan_snapshots WHERE kind = ? AND root_path = ? ORDER BY rowid ASC",
+			)
+			.all("updates-summary", "system") as Array<{ payload_json: string }>;
+		rawDb.close();
+
+		expect(cleanerRows.map((r) => JSON.parse(r.payload_json))).toEqual([
+			{ seq: 3 },
+			{ seq: 4 },
+			{ seq: 5 },
+			{ seq: 6 },
+			{ seq: 7 },
+		]);
+		expect(updateRows.map((r) => JSON.parse(r.payload_json))).toEqual([
+			{ seq: 1 },
+			{ seq: 2 },
+		]);
+	});
+
+	test("listJobs and getActionHistory return newest 3 on identical created_at ms with non-monotonic IDs", () => {
+		if (!db) throw new Error("db not initialized");
+		const ids = ["job_z", "job_m", "job_a", "job_b", "job_y"];
+		for (const id of ids) {
+			db.insertJob(makeJob(id, now));
+			db.recordActionHistory({
+				id: `act_${id}`,
+				jobId: id,
+				domain: "cleaner",
+				actionType: "clean",
+				summary: `Action ${id}`,
+				bytesDelta: 100,
+				rollbackRef: null,
+				inspector: { accountingBasis: "apparent", timestamp: now },
+				status: "succeeded",
+				createdAt: now,
+			});
+		}
+
+		expect(db.listJobs(3).map((j) => j.id)).toEqual([
+			"job_y",
+			"job_b",
+			"job_a",
+		]);
+		expect(db.getActionHistory(3).map((a) => a.id)).toEqual([
+			"act_job_y",
+			"act_job_b",
+			"act_job_a",
+		]);
+	});
+
+	test("listTrashItems(false) and listTrashItems(true) return newest-first on identical created_at ms", () => {
+		if (!db) throw new Error("db not initialized");
+		db.insertJob(makeJob("job_parent", now));
+
+		const items: Array<{
+			id: string;
+			status: "staging" | "staged" | "purged" | "restored";
+		}> = [
+			{ id: "trash_z", status: "staging" },
+			{ id: "trash_m", status: "purged" },
+			{ id: "trash_a", status: "staged" },
+			{ id: "trash_b", status: "restored" },
+			{ id: "trash_y", status: "staged" },
+		];
+		for (const item of items) {
+			db.insertTrashItem({
+				id: item.id,
+				jobId: "job_parent",
+				originalPath: `/tmp/${item.id}`,
+				stagedPath: `/tmp/staged/${item.id}`,
+				sizeBytes: 64,
+				isDir: false,
+				status: item.status,
+				createdAt: now,
+				expiresAt: now + 86_400_000,
+			});
+		}
+
+		expect(db.listTrashItems(false).map((t) => t.id)).toEqual([
+			"trash_y",
+			"trash_a",
+			"trash_z",
+		]);
+		expect(db.listTrashItems(true).map((t) => t.id)).toEqual([
+			"trash_y",
+			"trash_b",
+			"trash_a",
+			"trash_m",
+			"trash_z",
+		]);
+	});
+
+	test("pruneRetention deletes oldest same-ms terminal jobs beyond 500-row cap", () => {
+		if (!db) throw new Error("db not initialized");
+		const oldTs = now - 91 * 86_400_000;
+		for (let i = 1; i <= 502; i++) {
+			const id = `job_${String(i).padStart(3, "0")}`;
+			db.insertJob(makeJob(id, oldTs, "succeeded"));
+		}
+
+		db.pruneRetention(now);
+
+		expect(db.getJob("job_001")).toBeNull();
+		expect(db.getJob("job_002")).toBeNull();
+		expect(db.getJob("job_003")).not.toBeNull();
+		expect(db.getJob("job_502")).not.toBeNull();
+		expect(db.listJobs(5).map((j) => j.id)).toEqual([
+			"job_502",
+			"job_501",
+			"job_500",
+			"job_499",
+			"job_498",
+		]);
+	});
+});
